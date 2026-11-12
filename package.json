@@ -10,6 +10,8 @@
     "build": "vite build && tsc -p tsconfig.server.json && node -e \"require('fs').writeFileSync('dist-server/package.json', '{\\\"type\\\":\\\"commonjs\\\"}')\"",
     "start": "NODE_ENV=production node dist-server/server.js",
     "lint": "tsc -p tsconfig.server.json --noEmit",
+    "test": "tsx test_release_validation.ts",
+
     "d1:migrate": "wrangler d1 migrations apply tonygists_db",
     "d1:seed": "wrangler d1 execute tonygists_db --file=migrations/0002_seed_data.sql",
     "worker:deploy": "wrangler deploy",
