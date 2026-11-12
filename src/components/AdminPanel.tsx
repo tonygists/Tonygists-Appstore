@@ -2819,51 +2819,31 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
     setErrorMsg(null);
 
     try {
-      // 1. Chunked upload file in 1MB chunks to safely bypass HTTP 413 limits
-      const uploadedUrl = await uploadFileToLocalServer(file, (percent) => {
-        setApkUploadProgress(percent);
+      // 1. Send APK file directly to /api/apk/extract via multipart form-data
+      const formData = new FormData();
+      formData.append("apk", file);
+
+      setApkUploadProgress(30);
+      const response = await fetch("/api/apk/extract", {
+        method: "POST",
+        body: formData
       });
+      setApkUploadProgress(100);
 
-      if (!uploadedUrl) {
-        throw new Error("Failed to receive uploaded file URL from server.");
-      }
-
-      setApkUrl(uploadedUrl);
-
-      // Default fallback metadata derived from file properties
-      const fallbackName = file.name.replace(/\.apk$/i, "").replace(/[-_]+/g, " ");
-      const formattedName = fallbackName.replace(/\b\w/g, (c) => c.toUpperCase());
-      const cleanId = formattedName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-      const fallbackPackage = `com.tonygists.${cleanId.replace(/-/g, "")}`;
-
-      // Set baseline values immediately
-      if (!appName) setAppName(formattedName);
-      if (!appId) setAppId(cleanId);
-      if (!packageName) setPackageName(fallbackPackage);
-
-      // 2. Request backend to extract metadata and launcher icon from the assembled APK
-      try {
-        const response = await fetch("/api/apk/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fileUrl: uploadedUrl,
-            originalName: file.name
-          })
-        });
-
-        if (response.ok) {
-          const res = await response.json().catch(() => null);
-          if (res && res.success && res.metadata) {
-            const meta = res.metadata;
-            if (meta.appName) setAppName(meta.appName);
-            if (meta.packageName) setPackageName(meta.packageName);
-            if (meta.version || meta.versionName) setVersion(meta.version || meta.versionName);
-            if (meta.versionCode) setVersionCode(meta.versionCode);
-            if (meta.apkSize) setApkSize(meta.apkSize);
-            if (meta.minAndroid) setMinAndroid(meta.minAndroid);
-            if (meta.targetAndroid) setTargetAndroid(meta.targetAndroid);
-            if (meta.apkSha256) setCurrentApkSha256(meta.apkSha256);
+      if (response.ok) {
+        const res = await response.json().catch(() => null);
+        if (res && res.success && res.metadata) {
+          const meta = res.metadata;
+          const uploadedUrl = meta.apkUrl || `/uploads/${file.name}`;
+          setApkUrl(uploadedUrl);
+          if (meta.appName) setAppName(meta.appName);
+          if (meta.packageName) setPackageName(meta.packageName);
+          if (meta.version || meta.versionName) setVersion(meta.version || meta.versionName);
+          if (meta.versionCode) setVersionCode(meta.versionCode);
+          if (meta.apkSize) setApkSize(meta.apkSize);
+          if (meta.minAndroid) setMinAndroid(meta.minAndroid);
+          if (meta.targetAndroid) setTargetAndroid(meta.targetAndroid);
+          if (meta.apkSha256) setCurrentApkSha256(meta.apkSha256);
 
             const isWebApk = Boolean(meta.isWebApk || isWebApkPackage(meta.packageName));
             setIsWebApkDetected(isWebApk);
@@ -2943,9 +2923,6 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
             }
           }
         }
-      } catch (extractErr) {
-        console.warn("APK extraction network issue, continuing with uploaded APK file:", extractErr);
-      }
 
       setSuccessMsg("APK file uploaded, analyzed, and organized successfully!");
     } catch (err: any) {
