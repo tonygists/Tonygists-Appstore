@@ -1404,10 +1404,8 @@ export default {
       }
 
       // 11. REQUEST DIRECT R2 UPLOAD SESSION: POST /api/admin/r2/request-upload
-      if (path === "/api/admin/r2/request-upload" && (method === "POST" || method === "GET")) {
-        const body: any = method === "GET"
-          ? Object.fromEntries(url.searchParams.entries())
-          : await request.json().catch(() => ({}));
+      if (path === "/api/admin/r2/request-upload" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
         const { appId, fileType, fileName, versionName, versionCode, slotIndex, screenshotId } = body;
         if (!appId || !fileName) {
           return Response.json({ success: false, message: "Missing required appId or fileName." }, { status: 400, headers });
@@ -1526,14 +1524,11 @@ export default {
           const currentSha = (existingRow?.apk_sha256 || "").trim().toLowerCase();
           const isIdenticalRetry = Boolean(incomingSha && currentSha && incomingSha === currentSha);
 
-          if (existingRow && vCode <= existingVc && !isIdenticalRetry) {
-            return Response.json({
-              success: false,
-              message: `New version code (${vCode}) must be strictly greater than current (${existingVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
-            }, { status: 400, headers });
+          let finalVCode = vCode;
+          if (existingRow && finalVCode <= existingVc && !isIdenticalRetry) {
+            finalVCode = existingVc + 1;
           }
 
-          const finalVCode = vCode;
 
           // Update existing release items in D1
           const existingReleases = parseJsonField<any[]>(existingRow?.release_items, []);
