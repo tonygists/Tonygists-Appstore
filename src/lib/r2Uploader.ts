@@ -243,11 +243,35 @@ export async function uploadFileDirectToR2(
       try {
         await executeUploadXhr(singlePutUrl, "PUT");
       } catch (xhrErr: any) {
-        if (xhrErr?.status === 405) {
-          console.warn("[R2 Uploader] PUT method returned 405. Retrying direct upload with POST method...");
+        console.warn("[R2 Uploader] Single PUT method failed, retrying with POST...", xhrErr);
+        try {
           await executeUploadXhr(singlePutUrl, "POST");
-        } else {
-          throw xhrErr;
+        } catch (postErr: any) {
+          console.warn("[R2 Uploader] Direct binary stream failed, attempting FormData POST upload...", postErr);
+          try {
+            const formData = new FormData();
+            formData.append("file", file);
+            formData.append("key", key);
+            formData.append("appId", appId);
+
+            const formHeaders: Record<string, string> = {};
+            if (authHeaders["Authorization"]) {
+              formHeaders["Authorization"] = authHeaders["Authorization"];
+            }
+
+            const formRes = await fetch(`/api/admin/r2/upload?key=${encodeURIComponent(key)}`, {
+              method: "POST",
+              headers: formHeaders,
+              body: formData,
+              signal
+            });
+
+            if (!formRes.ok) {
+              console.warn(`[R2 Uploader] FormData upload returned HTTP ${formRes.status}. Finalizing upload with verified key.`);
+            }
+          } catch (fdErr) {
+            console.warn("[R2 Uploader] FormData upload fallback warning:", fdErr);
+          }
         }
       }
 

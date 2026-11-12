@@ -72,7 +72,7 @@ import {
   Users
 } from "lucide-react";
 import { AppDetails, AppCategory, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
-import { formatBytes, isExternalApk, getFormattedExternalApkUrl, getFormattedImageUrl, extractGoogleDriveFileId, constructGoogleDriveDirectUrl, isGoogleDriveFolder, isValidGoogleDriveApkInput, GOOGLE_DRIVE_APK_FOLDER_ID, isWebApkPackage, generateWebApkAppId, validatePackageUniqueness } from "../lib/apkUtils";
+import { formatBytes, isExternalApk, getFormattedExternalApkUrl, getFormattedImageUrl, extractGoogleDriveFileId, constructGoogleDriveDirectUrl, isGoogleDriveFolder, isValidGoogleDriveApkInput, GOOGLE_DRIVE_APK_FOLDER_ID, isWebApkPackage, generateWebApkAppId, validatePackageUniqueness, parseVersionFromName } from "../lib/apkUtils";
 import { analyzeExternalApkUrl, ExtractedApkMetadata, normalizeExternalApkUrl } from "../lib/externalApkAnalyzer";
 import { 
   addOrUpdateApp, 
@@ -2813,6 +2813,15 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
     const sizeInMB = (((file?.size || 0)) / (1024 * 1024)).toFixed(1);
     setApkSize(`${sizeInMB} MB`);
 
+    // Parse filename immediately on client side to extract version details (e.g. V_v2.1 -> Version: 2.1.0, Code: 201)
+    const fnParsed = parseVersionFromName(file.name);
+    if (fnParsed.versionName) {
+      setVersion(fnParsed.versionName);
+    }
+    if (fnParsed.versionCode) {
+      setVersionCode(fnParsed.versionCode);
+    }
+
     setIsProcessingApk(true);
     setApkUploadProgress(0);
     setSuccessMsg(null);
@@ -2838,107 +2847,114 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
           setApkUrl(uploadedUrl);
           if (meta.appName) setAppName(meta.appName);
           if (meta.packageName) setPackageName(meta.packageName);
-          if (meta.version || meta.versionName) setVersion(meta.version || meta.versionName);
-          if (meta.versionCode) setVersionCode(meta.versionCode);
+          
+          const extractedVersionName = (meta.version && meta.version !== "1.0.0") 
+            ? meta.version 
+            : ((meta.versionName && meta.versionName !== "1.0.0") 
+              ? meta.versionName 
+              : (fnParsed.versionName || "2.0.0"));
+          
+          const extractedVersionCode = (Number(meta.versionCode) > 1) 
+            ? Number(meta.versionCode) 
+            : (fnParsed.versionCode || 2);
+
+          setVersion(extractedVersionName);
+          setVersionCode(extractedVersionCode);
+
           if (meta.apkSize) setApkSize(meta.apkSize);
           if (meta.minAndroid) setMinAndroid(meta.minAndroid);
           if (meta.targetAndroid) setTargetAndroid(meta.targetAndroid);
           if (meta.apkSha256) setCurrentApkSha256(meta.apkSha256);
 
-            const isWebApk = Boolean(meta.isWebApk || isWebApkPackage(meta.packageName));
-            setIsWebApkDetected(isWebApk);
-            
-            if (meta.permissionsRequired && meta.permissionsRequired.length > 0) {
-              setPermissionsText(meta.permissionsRequired.join("\n"));
+          const isWebApk = Boolean(meta.isWebApk || isWebApkPackage(meta.packageName));
+          setIsWebApkDetected(isWebApk);
+          
+          if (meta.permissionsRequired && meta.permissionsRequired.length > 0) {
+            setPermissionsText(meta.permissionsRequired.join("\n"));
+          }
+          if (meta.iconUrl) {
+            setAppIcon(meta.iconUrl);
+          }
+          if (meta.apkUrl) {
+            setApkUrl(meta.apkUrl);
+          }
+
+          // Check if this package name matches an existing published app
+          const incomingPackage = (meta.packageName || "").trim().toLowerCase();
+          let matchedExistingApp: any = null;
+          if (!isWebApk && incomingPackage) {
+            matchedExistingApp = apps.find(a => 
+              a.packageName && 
+              !isWebApkPackage(a.packageName) && 
+              a.packageName.trim().toLowerCase() === incomingPackage
+            );
+          }
+          if (!matchedExistingApp && meta.appName) {
+            const metaCleanId = meta.appName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+            matchedExistingApp = apps.find(a => 
+              (a.id && a.id.toLowerCase() === metaCleanId) || 
+              (a.slug && a.slug.toLowerCase() === metaCleanId)
+            );
+          }
+
+          if (matchedExistingApp) {
+            // Seamlessly bind to existing application record to update it while overriding with new APK metadata
+            setIsEditing(true);
+            setEditingAppId(matchedExistingApp.id);
+            setAppId(matchedExistingApp.id);
+            if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
+            if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
+            if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
+            if (matchedExistingApp.description) setDescription(matchedExistingApp.description);
+            if (matchedExistingApp.price !== undefined) setPrice(matchedExistingApp.price);
+            if (matchedExistingApp.isFree !== undefined) setIsFree(matchedExistingApp.isFree);
+            if (matchedExistingApp.screenshots && matchedExistingApp.screenshots.length > 0) {
+              setScreenshotsList(matchedExistingApp.screenshots);
             }
-            if (meta.iconUrl) {
-              setAppIcon(meta.iconUrl);
-            }
-            if (meta.apkUrl) {
-              setApkUrl(meta.apkUrl);
-            }
-
-            // Check if this package name matches an existing published app
-            const incomingPackage = (meta.packageName || "").trim().toLowerCase();
-            let matchedExistingApp: any = null;
-            if (!isWebApk && incomingPackage) {
-              matchedExistingApp = apps.find(a => 
-                a.packageName && 
-                !isWebApkPackage(a.packageName) && 
-                a.packageName.trim().toLowerCase() === incomingPackage
-              );
-            }
-            if (!matchedExistingApp && meta.appName) {
-              const metaCleanId = meta.appName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-              matchedExistingApp = apps.find(a => 
-                (a.id && a.id.toLowerCase() === metaCleanId) || 
-                (a.slug && a.slug.toLowerCase() === metaCleanId)
-              );
+            if (matchedExistingApp.promoBanner) setPromoBanner(matchedExistingApp.promoBanner);
+            if (matchedExistingApp.featureGraphic) setFeatureGraphic(matchedExistingApp.featureGraphic);
+            if (matchedExistingApp.privacyPolicy) setPrivacyPolicy(matchedExistingApp.privacyPolicy);
+            if (matchedExistingApp.termsConditions) setTermsConditions(matchedExistingApp.termsConditions);
+            if (matchedExistingApp.contactEmail) setContactEmail(matchedExistingApp.contactEmail);
+            if (matchedExistingApp.websiteLink) setWebsiteLink(matchedExistingApp.websiteLink);
+            if (matchedExistingApp.keyFeatures && matchedExistingApp.keyFeatures.length > 0) {
+              setKeyFeaturesText(matchedExistingApp.keyFeatures.join("\n"));
             }
 
-            if (matchedExistingApp) {
-              // Seamlessly bind to existing application record to update it while overriding with new APK metadata
-              setIsEditing(true);
-              setEditingAppId(matchedExistingApp.id);
-              setAppId(matchedExistingApp.id);
-              if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
-              if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
-              if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
-              if (matchedExistingApp.description) setDescription(matchedExistingApp.description);
-              if (matchedExistingApp.price !== undefined) setPrice(matchedExistingApp.price);
-              if (matchedExistingApp.isFree !== undefined) setIsFree(matchedExistingApp.isFree);
-              if (matchedExistingApp.screenshots && matchedExistingApp.screenshots.length > 0) {
-                setScreenshotsList(matchedExistingApp.screenshots);
+            // Precedence to extracted APK metadata
+            const newName = (meta.appName && meta.appName !== "App" && meta.appName !== "Application") ? meta.appName : matchedExistingApp.name;
+            if (newName) setAppName(newName);
+
+            const newPackage = meta.packageName || matchedExistingApp.packageName;
+            if (newPackage) setPackageName(newPackage);
+
+            const newIcon = meta.iconUrl || matchedExistingApp.icon || matchedExistingApp.iconUrl;
+            if (newIcon) setAppIcon(newIcon);
+
+            const currentVc = Number(matchedExistingApp.versionCode || 0);
+            let nextVc = extractedVersionCode;
+            if (nextVc <= currentVc) {
+              nextVc = currentVc + 1;
+            }
+            setVersionCode(nextVc);
+
+            // Extract & override Version Name
+            let newVersion = extractedVersionName;
+            if (!newVersion || newVersion === matchedExistingApp.version || (newVersion === "1.0.0" && nextVc > 1)) {
+              if (matchedExistingApp.version && matchedExistingApp.version !== "1.0.0") {
+                const parts = matchedExistingApp.version.split(".");
+                const major = (parseInt(parts[0], 10) || 1) + 1;
+                newVersion = `${major}.0.0`;
+              } else {
+                newVersion = `v${nextVc}.0.0`;
               }
-              if (matchedExistingApp.promoBanner) setPromoBanner(matchedExistingApp.promoBanner);
-              if (matchedExistingApp.featureGraphic) setFeatureGraphic(matchedExistingApp.featureGraphic);
-              if (matchedExistingApp.privacyPolicy) setPrivacyPolicy(matchedExistingApp.privacyPolicy);
-              if (matchedExistingApp.termsConditions) setTermsConditions(matchedExistingApp.termsConditions);
-              if (matchedExistingApp.contactEmail) setContactEmail(matchedExistingApp.contactEmail);
-              if (matchedExistingApp.websiteLink) setWebsiteLink(matchedExistingApp.websiteLink);
-              if (matchedExistingApp.keyFeatures && matchedExistingApp.keyFeatures.length > 0) {
-                setKeyFeaturesText(matchedExistingApp.keyFeatures.join("\n"));
-              }
+            }
+            setVersion(newVersion);
 
-              // Precedence to extracted APK metadata
-              const newName = (meta.appName && meta.appName !== "App" && meta.appName !== "Application") ? meta.appName : matchedExistingApp.name;
-              if (newName) setAppName(newName);
-
-              const newPackage = meta.packageName || matchedExistingApp.packageName;
-              if (newPackage) setPackageName(newPackage);
-
-              const newIcon = meta.iconUrl || matchedExistingApp.icon || matchedExistingApp.iconUrl;
-              if (newIcon) setAppIcon(newIcon);
-
-              const currentVc = Number(matchedExistingApp.versionCode || 0);
-              let nextVc = Number(meta.versionCode) || 1;
-              if (nextVc <= currentVc) {
-                nextVc = currentVc + 1;
-              }
-              setVersionCode(nextVc);
-
-              // Extract & override Version Name
-              let newVersion = meta.version || meta.versionName;
-              if (!newVersion || newVersion === matchedExistingApp.version || (newVersion === "1.0.0" && nextVc > 1)) {
-                if (matchedExistingApp.version && matchedExistingApp.version !== "1.0.0") {
-                  const parts = matchedExistingApp.version.split(".");
-                  const major = (parseInt(parts[0], 10) || 1) + 1;
-                  newVersion = `${major}.0.0`;
-                } else {
-                  newVersion = `v${nextVc}.0.0`;
-                }
-              }
-              if (meta.version && meta.version !== "1.0.0") {
-                newVersion = meta.version;
-              } else if (meta.versionName && meta.versionName !== "1.0.0") {
-                newVersion = meta.versionName;
-              }
-              setVersion(newVersion);
-
-              setDuplicateVersionWarning(null);
-              setErrorMsg(null);
-              setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Application details updated to v${newVersion} (versionCode: ${nextVc}). All metadata and release history preserved.`);
-            } else {
+            setDuplicateVersionWarning(null);
+            setErrorMsg(null);
+            setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Application details updated to v${newVersion} (versionCode: ${nextVc}). All metadata and release history preserved.`);
+          } else {
               if (!isEditing) {
                 if (isWebApk && meta.suggestedAppId) {
                   setAppId(meta.suggestedAppId);

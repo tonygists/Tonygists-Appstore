@@ -67,27 +67,31 @@ import {
 } from "./src/lib/permissions";
 
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
-  if (!filename) return {};
-  const matches = [
-    filename.match(/[vV](?:er(?:sion)?)?[_-]?(\d+(?:\.\d+)+)/),
-    filename.match(/[vV](\d+(?:\.\d+)*)/),
-    filename.match(/[\._-]v?(\d+\.\d+\.\d+)/i),
-    filename.match(/[\._-]v?(\d+\.\d+)/i),
-    filename.match(/_v_v(\d+)/i)
+  if (!filename || typeof filename !== "string") return {};
+  const cleanName = filename.replace(/\.apk$/i, "").trim();
+  const versionPatterns = [
+    /[vV][_-]?[vV]?[_-]?(\d+(?:[\._]\d+)+)/,
+    /[vV][_-]?[vV]?[_-]?(\d+)/,
+    /version[_-]?(\d+(?:[\._]\d+)*)/i,
+    /[\._-][vV]?(\d+[\._]\d+(?:[\._]\d+)*)/i,
+    /[\._-][vV](\d+)/i
   ];
-  for (const match of matches) {
+  for (const pattern of versionPatterns) {
+    const match = cleanName.match(pattern);
     if (match && match[1]) {
-      const vName = match[1];
-      const parts = vName.split('.').map(p => parseInt(p, 10) || 0);
+      let rawVer = match[1].replace(/_/g, ".");
+      const parts = rawVer.split(".").map(p => parseInt(p, 10) || 0);
       let vCode = 1;
       if (parts.length === 1) {
         vCode = parts[0];
+        rawVer = `${parts[0]}.0.0`;
       } else if (parts.length === 2) {
         vCode = parts[0] * 100 + parts[1];
+        rawVer = `${parts[0]}.${parts[1]}.0`;
       } else if (parts.length >= 3) {
         vCode = parts[0] * 10000 + parts[1] * 100 + parts[2];
       }
-      return { versionName: vName, versionCode: vCode };
+      return { versionName: rawVer, versionCode: vCode };
     }
   }
   return {};

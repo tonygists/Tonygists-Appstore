@@ -325,17 +325,59 @@ export function formatBytes(bytes?: number | string | null, decimals: number = 1
 
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ["B", "KB", "MB", "GB", "TB"];
-
   const i = Math.floor(Math.log(num) / Math.log(k));
   if (i <= 0) {
     return `${Math.round(num)} B`;
   }
   const unitIndex = Math.min(i, sizes.length - 1);
   const val = num / Math.pow(k, unitIndex);
-
   const formatted = val % 1 === 0 ? val.toString() : val.toFixed(dm);
   return `${formatted} ${sizes[unitIndex]}`;
 }
+
+/**
+ * Parses version name and integer version code from APK filenames.
+ * Handles patterns such as:
+ * - Tonygists_Radio_P_tonygists.radio_V_v2.1.apk -> versionName: "2.1.0", versionCode: 201
+ * - Facebook_Lite_v340.0.0.8.apk -> versionName: "340.0.0.8", versionCode: 3400000
+ * - Telegram_v10.2.1.apk -> versionName: "10.2.1", versionCode: 100201
+ * - App_v2.apk -> versionName: "2.0.0", versionCode: 2
+ */
+export function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
+  if (!filename || typeof filename !== "string") return {};
+
+  const cleanName = filename.replace(/\.apk$/i, "").trim();
+
+  // Regex patterns ordered from specific to general
+  const versionPatterns = [
+    /[vV][_-]?[vV]?[_-]?(\d+(?:[\._]\d+)+)/, // matches V_v2.1, v2.1, V-v2.1, v2_1
+    /[vV][_-]?[vV]?[_-]?(\d+)/,               // matches V_v2, v2, V2
+    /version[_-]?(\d+(?:[\._]\d+)*)/i,       // matches version2.1, version_2
+    /[\._-][vV]?(\d+[\._]\d+(?:[\._]\d+)*)/i, // matches _2.1, .2.1, -2.1.0
+    /[\._-][vV](\d+)/i                       // matches _v2, -v2
+  ];
+
+  for (const pattern of versionPatterns) {
+    const match = cleanName.match(pattern);
+    if (match && match[1]) {
+      let rawVer = match[1].replace(/_/g, ".");
+      const parts = rawVer.split(".").map(p => parseInt(p, 10) || 0);
+      let vCode = 1;
+      if (parts.length === 1) {
+        vCode = parts[0];
+        rawVer = `${parts[0]}.0.0`;
+      } else if (parts.length === 2) {
+        vCode = parts[0] * 100 + parts[1];
+        rawVer = `${parts[0]}.${parts[1]}.0`;
+      } else if (parts.length >= 3) {
+        vCode = parts[0] * 10000 + parts[1] * 100 + parts[2];
+      }
+      return { versionName: rawVer, versionCode: vCode };
+    }
+  }
+
+  return {};
+}
+
 
 
