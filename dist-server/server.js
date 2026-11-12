@@ -7636,11 +7636,14 @@ async function startServer() {
         }
     });
     // 2. Direct Browser-to-R2 Upload Session Request (supports Single PUT and S3 Multipart Uploads)
-    app.post("/api/admin/r2/request-upload", requirePermission("publishApps"), async (req, res) => {
+    app.all("/api/admin/r2/request-upload", requirePermission("publishApps"), async (req, res) => {
         try {
+            if (req.method !== "POST" && req.method !== "GET")
+                return res.status(405).json({ success: false, message: "Use POST or GET to initialize an R2 upload." });
             if (!r2Client)
                 throw new Error("Cloudflare R2 Client is not configured on the server.");
-            const { appId, fileType, fileName, fileSize = 0, mimeType, versionName, versionCode, packageName } = req.body;
+            const input = req.method === "GET" ? req.query : req.body;
+            const { appId, fileType, fileName, fileSize = 0, mimeType, versionName, versionCode, packageName } = input;
             if (!appId || !fileName) {
                 return res.status(400).json({ success: false, message: "Missing required appId or fileName." });
             }
@@ -7648,7 +7651,7 @@ async function startServer() {
             const cleanFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
             const ext = path_1.default.extname(cleanFileName).toLowerCase() || (fileType === "apk" ? ".apk" : ".png");
             const cleanExt = ext.replace(/^\./, "") || (fileType === "apk" ? "apk" : "png");
-            const slotNum = req.body.slotIndex !== undefined ? Number(req.body.slotIndex) : (req.body.slot || 1);
+            const slotNum = input.slotIndex !== undefined ? Number(input.slotIndex) : (input.slot || 1);
             let objectKey = "";
             switch (fileType) {
                 case "icon":

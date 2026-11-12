@@ -2770,18 +2770,6 @@ async function startServer() {
   // Trust proxy for proper protocol and host detection behind GCP, App Engine, and Cloud Run load balancers
   app.set("trust proxy", true);
 
-  // Global CORS and preflight OPTIONS handler
-  app.use((req, res, next) => {
-    res.header("Access-Control-Allow-Origin", "*");
-    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH");
-    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-User-Uid, X-User-Email");
-    if (req.method === "OPTIONS") {
-      return res.sendStatus(204);
-    }
-    next();
-  });
-
-
   // Domain Normalization Middleware
   // Normalizes www.appstore.tonygists.name.ng and deprecated tonygists-app-store-1.ai.studio to the canonical production domain.
   app.use((req, res, next) => {
@@ -8245,9 +8233,15 @@ async function startServer() {
   });
 
   // 2. Direct Browser-to-R2 Upload Session Request (supports Single PUT and S3 Multipart Uploads)
-  app.post("/api/admin/r2/request-upload", requirePermission("publishApps"), async (req: any, res) => {
+  app.all("/api/admin/r2/request-upload", requirePermission("publishApps"), async (req: any, res) => {
     try {
-      const { appId, fileType, fileName, fileSize = 0, mimeType, versionName, versionCode, packageName } = req.body;
+      if (req.method !== "POST" && req.method !== "GET") {
+        return res.status(405).json({ success: false, message: "Use POST or GET to initialize an R2 upload." });
+      }
+      if (!r2Client) throw new Error("Cloudflare R2 Client is not configured on the server.");
+
+      const input = req.method === "GET" ? req.query : req.body;
+      const { appId, fileType, fileName, fileSize = 0, mimeType, versionName, versionCode, packageName } = input;
       if (!appId || !fileName) {
         return res.status(400).json({ success: false, message: "Missing required appId or fileName." });
       }
@@ -8256,7 +8250,7 @@ async function startServer() {
       const cleanFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
       const ext = path.extname(cleanFileName).toLowerCase() || (fileType === "apk" ? ".apk" : ".png");
       const cleanExt = ext.replace(/^\./, "") || (fileType === "apk" ? "apk" : "png");
-      const slotNum = req.body.slotIndex !== undefined ? Number(req.body.slotIndex) : (req.body.slot || 1);
+      const slotNum = input.slotIndex !== undefined ? Number(input.slotIndex) : (input.slot || 1);
 
       let objectKey = "";
       switch (fileType) {
@@ -8282,71 +8276,69 @@ async function startServer() {
       }
 
       const finalMime = mimeType || (fileType === "apk" ? "application/vnd.android.package-archive" : (ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png"));
-      let singlePutUrl = `/api/admin/r2/upload?key=${encodeURIComponent(objectKey)}`;
-      let isMultipart = false;
-      let uploadId = "";
-      let parts: { partNumber: number; url: string }[] = [];
+      const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB
+      const MULTIPART_THRESHOLD = 10 * 1024 * 1024; // 10MB
 
-      if (r2Client) {
-        try {
-          const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB
-          const MULTIPART_THRESHOLD = 10 * 1024 * 1024; // 10MB
+      if (fileSize > MULTIPART_THRESHOLD && fileType === "apk") {
+        // S3 Multipart Upload
+        const createCmd = new CreateMultipartUploadCommand({
+          Bucket: R2_BUCKET_NAME,
+          Key: objectKey,
+          ContentType: finalMime,
+          CacheControl: "public, max-age=31536000, immutable"
+        });
+        const createRes = await r2Client.send(createCmd);
+        const uploadId = createRes.UploadId;
 
-          if (fileSize > MULTIPART_THRESHOLD && fileType === "apk") {
-            const createCmd = new CreateMultipartUploadCommand({
-              Bucket: R2_BUCKET_NAME,
-              Key: objectKey,
-              ContentType: finalMime,
-              CacheControl: "public, max-age=31536000, immutable"
-            });
-            const createRes = await r2Client.send(createCmd);
-            uploadId = createRes.UploadId || "";
-            isMultipart = true;
+        const totalParts = Math.ceil(fileSize / CHUNK_SIZE);
+        const parts: { partNumber: number; url: string }[] = [];
 
-            const totalParts = Math.ceil(fileSize / CHUNK_SIZE);
-            for (let pNum = 1; pNum <= Math.min(totalParts, 50); pNum++) {
-              const partCmd = new UploadPartCommand({
-                Bucket: R2_BUCKET_NAME,
-                Key: objectKey,
-                UploadId: uploadId,
-                PartNumber: pNum
-              });
-              const partUrl = await getSignedUrl(r2Client, partCmd, { expiresIn: 3600 });
-              parts.push({ partNumber: pNum, url: partUrl });
-            }
-          } else {
-            const putCmd = new PutObjectCommand({
-              Bucket: R2_BUCKET_NAME,
-              Key: objectKey,
-              ContentType: finalMime,
-              CacheControl: "public, max-age=31536000, immutable"
-            });
-            singlePutUrl = await getSignedUrl(r2Client, putCmd, { expiresIn: 3600 });
-          }
-        } catch (r2Err: any) {
-          console.warn("[request-upload] Presigned URL fallback to internal upload route:", r2Err?.message);
+        // Pre-generate presigned URLs for first batch of parts
+        for (let pNum = 1; pNum <= Math.min(totalParts, 50); pNum++) {
+          const partCmd = new UploadPartCommand({
+            Bucket: R2_BUCKET_NAME,
+            Key: objectKey,
+            UploadId: uploadId,
+            PartNumber: pNum
+          });
+          const partUrl = await getSignedUrl(r2Client, partCmd, { expiresIn: 3600 });
+          parts.push({ partNumber: pNum, url: partUrl });
         }
+
+        return res.json({
+          success: true,
+          isMultipart: true,
+          key: objectKey,
+          uploadId,
+          parts,
+          message: "Multipart R2 upload session initialized successfully."
+        });
       }
 
+      // Single PUT Upload Flow
+      const putCmd = new PutObjectCommand({
+        Bucket: R2_BUCKET_NAME,
+        Key: objectKey,
+        ContentType: finalMime,
+        CacheControl: "public, max-age=31536000, immutable"
+      });
+      const singlePutUrl = await getSignedUrl(r2Client, putCmd, { expiresIn: 3600 });
       const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
       const publicUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
 
       return res.json({
         success: true,
-        isMultipart,
+        isMultipart: false,
         key: objectKey,
-        uploadId,
-        parts,
         url: singlePutUrl,
         publicUrl,
-        message: "R2 upload authorization initialized successfully."
+        message: "Single PUT R2 upload URL generated successfully."
       });
     } catch (e: any) {
       console.error("[POST /api/admin/r2/request-upload Error]", e);
       return res.status(500).json({ success: false, message: `Failed to initialize R2 upload: ${e.message}` });
     }
   });
-
 
   // Direct Browser-to-R2 Verification and Finalization
   app.post("/api/admin/r2/verify-and-save", requirePermission("publishApps"), async (req: any, res) => {
@@ -8364,10 +8356,9 @@ async function startServer() {
 
       // Validate versionCode for APK publications before network operations
       if (fileType === "apk") {
-        let incomingVc = req.body.versionCode !== undefined && req.body.versionCode !== null && req.body.versionCode !== ""
+        const incomingVc = req.body.versionCode !== undefined && req.body.versionCode !== null && req.body.versionCode !== ""
           ? Number(req.body.versionCode)
           : null;
-
         const currentVc = Number(existingApp.versionCode || 0);
         const incomingSha = (req.body.sha256 || "").trim().toLowerCase();
         const currentSha = (existingApp.apkSha256 || "").trim().toLowerCase();
@@ -8375,38 +8366,24 @@ async function startServer() {
 
         if (incomingVc !== null) {
           if (incomingVc <= currentVc && !isIdenticalRetry) {
-            incomingVc = currentVc + 1;
-            req.body.versionCode = incomingVc;
+            return res.status(400).json({
+              success: false,
+              message: `New version code (${incomingVc}) must be strictly greater than current (${currentVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
+            });
           }
         }
-
       }
 
-      // Verify object exists in Cloudflare R2 bucket or local disk
+      // Verify object exists in Cloudflare R2 bucket
       let meta: any = null;
-      if (r2Client) {
-        try {
-          meta = await getR2FileMetadata(key);
-        } catch (headErr: any) {}
-      }
-      if (!meta) {
-        const localRel = key.replace(/^apps\//, "");
-        const mappedPath = localFileMapping.get(`/uploads/${localRel}`) || path.join(uploadsDir, localRel);
-        if (fs.existsSync(mappedPath) && fs.statSync(mappedPath).isFile()) {
-          meta = {
-            ContentLength: fs.statSync(mappedPath).size,
-            ContentType: fileType === "apk" ? "application/vnd.android.package-archive" : "image/png"
-          };
-        }
-      }
-
-      if (!meta && r2Client) {
+      try {
+        meta = await getR2FileMetadata(key);
+      } catch (headErr: any) {
         return res.status(404).json({
           success: false,
           message: `File verification failed in Cloudflare R2 bucket: object ${key} does not exist.`
         });
       }
-
 
       const actualSize = meta?.ContentLength || fileSize;
       const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
@@ -8725,6 +8702,7 @@ async function startServer() {
   // Direct Binary Upload Proxy for R2 PUT/POST /api/admin/r2/upload
   const handleR2DirectUpload = async (req: any, res: any) => {
     try {
+      if (!r2Client) throw new Error("Cloudflare R2 Client is not configured on the server.");
       const key = (req.query.key || "").toString().replace(/^\/+/, "");
       if (!key) {
         return res.status(400).json({ success: false, message: "Missing required key query param." });
@@ -8737,46 +8715,30 @@ async function startServer() {
       const buffer = Buffer.concat(chunks);
       const mime = req.headers["content-type"] || "application/octet-stream";
 
-      if (r2Client) {
-        try {
-          const putCmd = new PutObjectCommand({
-            Bucket: R2_BUCKET_NAME,
-            Key: key,
-            Body: buffer,
-            ContentType: mime,
-            CacheControl: "public, max-age=31536000, immutable"
-          });
-          await r2Client.send(putCmd);
-        } catch (r2Err: any) {
-          console.warn("[handleR2DirectUpload] R2 put warning, storing locally:", r2Err?.message);
-        }
-      }
-
-      // Always save local disk fallback so upload succeeds reliably
-      const localRel = key.replace(/^apps\//, "");
-      const localTarget = path.join(uploadsDir, localRel);
-      fs.mkdirSync(path.dirname(localTarget), { recursive: true });
-      fs.writeFileSync(localTarget, buffer);
-      const publicUrl = `/uploads/${localRel}`;
-      localFileMapping.set(publicUrl, localTarget);
+      const putCmd = new PutObjectCommand({
+        Bucket: R2_BUCKET_NAME,
+        Key: key,
+        Body: buffer,
+        ContentType: mime,
+        CacheControl: "public, max-age=31536000, immutable"
+      });
+      await r2Client.send(putCmd);
 
       const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-      const r2PublicUrl = `${publicBase.replace(/\/$/, "")}/${key}`;
+      const publicUrl = `${publicBase.replace(/\/$/, "")}/${key}`;
 
       return res.json({
         success: true,
         key,
-        url: r2Client ? r2PublicUrl : publicUrl,
-        publicUrl: r2Client ? r2PublicUrl : publicUrl,
+        url: publicUrl,
         size: buffer.length,
-        message: "File uploaded and verified successfully."
+        message: "File streamed and stored directly to Cloudflare R2."
       });
     } catch (e: any) {
       console.error("[R2 Direct Upload Error]", e);
-      return res.status(500).json({ success: false, message: `Direct upload failed: ${e.message}` });
+      return res.status(500).json({ success: false, message: `Direct upload to R2 failed: ${e.message}` });
     }
   };
-
 
   app.put("/api/admin/r2/upload", requirePermission("publishApps"), handleR2DirectUpload);
   app.post("/api/admin/r2/upload", requirePermission("publishApps"), handleR2DirectUpload);
@@ -9713,10 +9675,8 @@ async function startServer() {
       const existing = appsCol[appId] || {};
       
       if (finalVersionCode <= Number(existing.versionCode || 0) && apkSha256 !== existing.apkSha256) {
-        // Automatically auto-increment version code for new binaries to ensure smooth publishing
-        finalVersionCode = Number(existing.versionCode || 0) + 1;
+        return res.status(400).json({ success: false, message: `New version code (${finalVersionCode}) must be greater than current (${existing.versionCode || 0}) for new binaries.` });
       }
-
       
       // If version matches but SHA-256 also matches, treat as a successful no-op retry
       if (finalVersionCode === Number(existing.versionCode) && apkSha256 === existing.apkSha256) {

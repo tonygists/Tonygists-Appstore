@@ -2903,15 +2903,9 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
               if (!meta.iconUrl && (matchedExistingApp.icon || matchedExistingApp.iconUrl)) {
                 setAppIcon(matchedExistingApp.icon || matchedExistingApp.iconUrl);
               }
-              const currentVc = Number(matchedExistingApp.versionCode || 0);
-              let nextVc = meta.versionCode || 1;
-              if (nextVc <= currentVc) {
-                nextVc = currentVc + 1;
-              }
-              setVersionCode(nextVc);
               setDuplicateVersionWarning(null);
               setErrorMsg(null);
-              setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Preparing release update to v${meta.version || meta.versionName || "new"} (versionCode: ${nextVc}). All metadata and release history preserved.`);
+              setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Preparing release update to v${meta.version || meta.versionName || "new"} (versionCode: ${meta.versionCode || 1}). All metadata and release history preserved.`);
             } else {
               if (!isEditing) {
                 if (isWebApk && meta.suggestedAppId) {
@@ -3145,12 +3139,11 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
       );
 
       if (apkFile && targetVc !== null) {
-        if (targetVc <= currentPublishedVc && !isIdenticalSha) {
-          const autoVc = currentPublishedVc + 1;
-          setVersionCode(autoVc);
+        if (targetVc < currentPublishedVc) {
+          setErrorMsg(`New version code (${targetVc}) must be greater than or equal to current (${currentPublishedVc}). Please increment versionCode or maintain current code to update the release binary.`);
+          return;
         }
       }
-
     }
 
     setIsPublishing(true);
@@ -7066,7 +7059,7 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                   const isNewApp = !targetAppRef;
                   const isIncrementedRelease = targetAppRef && targetVc !== null && targetVc > currentPublishedVc;
                   const isIdenticalRetry = targetAppRef && targetVc !== null && targetVc === currentPublishedVc && isIdenticalSha;
-                  const isAutoIncrementedVc = targetAppRef && apkFile && targetVc !== null && targetVc <= currentPublishedVc && !isIdenticalSha;
+                  const isBlockedVersionCode = targetAppRef && apkFile && targetVc !== null && targetVc <= currentPublishedVc && !isIdenticalSha;
 
                   return (
                     <div className="p-4 rounded-2xl border transition-all text-xs space-y-3 bg-white dark:bg-slate-900 shadow-xs border-slate-200 dark:border-slate-800" id="release-validation-diagnostic-card">
@@ -7090,9 +7083,9 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                             <span className="px-2.5 py-1 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/60 rounded-full font-bold text-[10px] flex items-center gap-1">
                               <CheckCircle2 className="h-3 w-3" /> Identical Retry Allowed (SHA-256 match)
                             </span>
-                          ) : isAutoIncrementedVc ? (
-                            <span className="px-2.5 py-1 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60 rounded-full font-bold text-[10px] flex items-center gap-1">
-                              <CheckCircle2 className="h-3 w-3" /> Ready to Publish: Auto-incrementing versionCode ({currentPublishedVc} → {currentPublishedVc + 1})
+                          ) : isBlockedVersionCode ? (
+                            <span className="px-2.5 py-1 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/60 rounded-full font-bold text-[10px] flex items-center gap-1">
+                              <AlertTriangle className="h-3 w-3" /> Publication Blocked: versionCode {targetVc} ≤ current {currentPublishedVc}
                             </span>
                           ) : (
                             <span className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 rounded-full font-bold text-[10px]">
@@ -7129,7 +7122,7 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                             v{targetVer}
                           </span>
                           <span className="text-[10px] font-mono text-slate-500 block">
-                            versionCode: <strong className="text-indigo-600 dark:text-indigo-400">{targetVc !== null ? (isAutoIncrementedVc ? `${targetVc} → ${currentPublishedVc + 1}` : targetVc) : "Unspecified"}</strong>
+                            versionCode: <strong className="text-indigo-600 dark:text-indigo-400">{targetVc !== null ? targetVc : "Unspecified"}</strong>
                           </span>
                         </div>
 
@@ -7144,18 +7137,20 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                         </div>
                       </div>
 
-                      {isAutoIncrementedVc && (
-                        <div className="p-3 bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 rounded-xl text-indigo-900 dark:text-indigo-200 space-y-1">
-                          <div className="font-bold flex items-center gap-1.5 text-xs">
-                            <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
-                            <span>Automatic Version Code Auto-Increment Active</span>
+                      {isBlockedVersionCode && (
+                        <div className="p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 rounded-xl text-rose-800 dark:text-rose-200 space-y-1">
+                          <div className="font-black flex items-center gap-1.5 text-xs">
+                            <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+                            <span>Action Required to Publish: Increment Android Version Code</span>
                           </div>
                           <p className="text-[11px] leading-relaxed">
-                            The current published release is at <strong>versionCode {currentPublishedVc}</strong>. This update will automatically publish as <strong>versionCode {currentPublishedVc + 1}</strong> to ensure smooth Android store release updates.
+                            The published release for this application is already at <strong>versionCode {currentPublishedVc}</strong>. Android releases require a strictly increasing integer version code (e.g. <strong>{currentPublishedVc + 1}</strong>).
+                          </p>
+                          <p className="text-[10px] font-mono bg-white/60 dark:bg-slate-900/60 p-2 rounded-lg border border-rose-200/50 dark:border-rose-800/50">
+                            Build fix: in your Android project's <code>build.gradle</code>, update <code>defaultConfig &#123; versionCode {currentPublishedVc + 1} &#125;</code> (or in <code>AndroidManifest.xml</code>: <code>android:versionCode="{currentPublishedVc + 1}"</code>) before building a new release APK.
                           </p>
                         </div>
                       )}
-
 
                       {isIdenticalRetry && (
                         <div className="p-3 bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900/60 rounded-xl text-sky-800 dark:text-sky-200 space-y-0.5">

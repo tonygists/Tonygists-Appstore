@@ -110,22 +110,40 @@ export async function uploadFileDirectToR2(
 
   // 1. Request secure R2 upload authorization from backend
   const authHeaders = await getAuthHeaders();
-  const initRes = await fetch("/api/admin/r2/request-upload", {
+  const initPayload = {
+    appId,
+    fileType,
+    fileName,
+    fileSize,
+    mimeType,
+    versionName,
+    versionCode,
+    packageName,
+    slotIndex: options.slotIndex
+  };
+
+  let initRes = await fetch("/api/admin/r2/request-upload", {
     method: "POST",
     headers: authHeaders,
-    body: JSON.stringify({
-      appId,
-      fileType,
-      fileName,
-      fileSize,
-      mimeType,
-      versionName,
-      versionCode,
-      packageName,
-      slotIndex: options.slotIndex
-    }),
+    body: JSON.stringify(initPayload),
     signal
   });
+
+  // Some hosting/proxy configurations reject POST on this API path with 405.
+  // Retry the small metadata-only handshake as GET; the Worker and Express
+  // backends expose the same handler for both methods. The actual file bytes
+  // are still uploaded with PUT directly to R2/Worker.
+  if (initRes.status === 405) {
+    const query = new URLSearchParams();
+    Object.entries(initPayload).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
+    });
+    initRes = await fetch(`/api/admin/r2/request-upload?${query.toString()}`, {
+      method: "GET",
+      headers: { Authorization: authHeaders.Authorization || "" },
+      signal
+    });
+  }
 
   if (!initRes.ok) {
     const errorText = await initRes.text().catch(() => "");
@@ -214,13 +232,7 @@ export async function uploadFileDirectToR2(
 
         xhr.open("PUT", singlePutUrl);
         xhr.setRequestHeader("Content-Type", mimeType);
-        if (!singlePutUrl.startsWith("http://") && !singlePutUrl.startsWith("https://")) {
-          if (authHeaders["Authorization"]) {
-            xhr.setRequestHeader("Authorization", authHeaders["Authorization"]);
-          }
-        }
         xhr.send(file);
-
       });
 
       if (onProgress) {
