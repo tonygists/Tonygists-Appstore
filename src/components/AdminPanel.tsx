@@ -2877,11 +2877,10 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
             }
 
             if (matchedExistingApp) {
-              // Seamlessly bind to existing application record to update it
+              // Seamlessly bind to existing application record to update it while overriding with new APK metadata
               setIsEditing(true);
               setEditingAppId(matchedExistingApp.id);
               setAppId(matchedExistingApp.id);
-              if (matchedExistingApp.name) setAppName(matchedExistingApp.name);
               if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
               if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
               if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
@@ -2900,18 +2899,45 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
               if (matchedExistingApp.keyFeatures && matchedExistingApp.keyFeatures.length > 0) {
                 setKeyFeaturesText(matchedExistingApp.keyFeatures.join("\n"));
               }
-              if (!meta.iconUrl && (matchedExistingApp.icon || matchedExistingApp.iconUrl)) {
-                setAppIcon(matchedExistingApp.icon || matchedExistingApp.iconUrl);
-              }
+
+              // Precedence to extracted APK metadata
+              const newName = (meta.appName && meta.appName !== "App" && meta.appName !== "Application") ? meta.appName : matchedExistingApp.name;
+              if (newName) setAppName(newName);
+
+              const newPackage = meta.packageName || matchedExistingApp.packageName;
+              if (newPackage) setPackageName(newPackage);
+
+              const newIcon = meta.iconUrl || matchedExistingApp.icon || matchedExistingApp.iconUrl;
+              if (newIcon) setAppIcon(newIcon);
+
               const currentVc = Number(matchedExistingApp.versionCode || 0);
-              let nextVc = meta.versionCode || 1;
+              let nextVc = Number(meta.versionCode) || 1;
               if (nextVc <= currentVc) {
                 nextVc = currentVc + 1;
               }
               setVersionCode(nextVc);
+
+              // Extract & override Version Name
+              let newVersion = meta.version || meta.versionName;
+              if (!newVersion || newVersion === matchedExistingApp.version || (newVersion === "1.0.0" && nextVc > 1)) {
+                if (matchedExistingApp.version && matchedExistingApp.version !== "1.0.0") {
+                  const parts = matchedExistingApp.version.split(".");
+                  const major = (parseInt(parts[0], 10) || 1) + 1;
+                  newVersion = `${major}.0.0`;
+                } else {
+                  newVersion = `v${nextVc}.0.0`;
+                }
+              }
+              if (meta.version && meta.version !== "1.0.0") {
+                newVersion = meta.version;
+              } else if (meta.versionName && meta.versionName !== "1.0.0") {
+                newVersion = meta.versionName;
+              }
+              setVersion(newVersion);
+
               setDuplicateVersionWarning(null);
               setErrorMsg(null);
-              setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Preparing release update to v${meta.version || meta.versionName || "new"} (versionCode: ${nextVc}). All metadata and release history preserved.`);
+              setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Application details updated to v${newVersion} (versionCode: ${nextVc}). All metadata and release history preserved.`);
             } else {
               if (!isEditing) {
                 if (isWebApk && meta.suggestedAppId) {
