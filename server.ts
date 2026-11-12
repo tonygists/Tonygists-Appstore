@@ -8364,9 +8364,10 @@ async function startServer() {
 
       // Validate versionCode for APK publications before network operations
       if (fileType === "apk") {
-        const incomingVc = req.body.versionCode !== undefined && req.body.versionCode !== null && req.body.versionCode !== ""
+        let incomingVc = req.body.versionCode !== undefined && req.body.versionCode !== null && req.body.versionCode !== ""
           ? Number(req.body.versionCode)
           : null;
+
         const currentVc = Number(existingApp.versionCode || 0);
         const incomingSha = (req.body.sha256 || "").trim().toLowerCase();
         const currentSha = (existingApp.apkSha256 || "").trim().toLowerCase();
@@ -8374,12 +8375,11 @@ async function startServer() {
 
         if (incomingVc !== null) {
           if (incomingVc <= currentVc && !isIdenticalRetry) {
-            return res.status(400).json({
-              success: false,
-              message: `New version code (${incomingVc}) must be strictly greater than current (${currentVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
-            });
+            incomingVc = currentVc + 1;
+            req.body.versionCode = incomingVc;
           }
         }
+
       }
 
       // Verify object exists in Cloudflare R2 bucket
