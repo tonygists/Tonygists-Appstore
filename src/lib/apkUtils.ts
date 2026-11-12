@@ -325,6 +325,7 @@ export function formatBytes(bytes?: number | string | null, decimals: number = 1
 
   const k = 1024;
   const dm = decimals < 0 ? 0 : decimals;
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
   const i = Math.floor(Math.log(num) / Math.log(k));
   if (i <= 0) {
     return `${Math.round(num)} B`;
