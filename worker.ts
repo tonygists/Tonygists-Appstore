@@ -464,7 +464,8 @@ async function updateWorkerR2Catalog(env: Env) {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const path = url.pathname;
+    const rawPath = url.pathname;
+    const path = rawPath.endsWith("/") && rawPath.length > 1 ? rawPath.slice(0, -1) : rawPath;
     const method = request.method;
     const origin = request.headers.get("Origin") || "*";
     const headers = corsHeaders(origin);
