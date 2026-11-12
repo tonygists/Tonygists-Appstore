@@ -66,6 +66,34 @@ import {
   hasUserPermission
 } from "./src/lib/permissions";
 
+function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
+  if (!filename) return {};
+  const matches = [
+    filename.match(/[vV](?:er(?:sion)?)?[_-]?(\d+(?:\.\d+)+)/),
+    filename.match(/[vV](\d+(?:\.\d+)*)/),
+    filename.match(/[\._-]v?(\d+\.\d+\.\d+)/i),
+    filename.match(/[\._-]v?(\d+\.\d+)/i),
+    filename.match(/_v_v(\d+)/i)
+  ];
+  for (const match of matches) {
+    if (match && match[1]) {
+      const vName = match[1];
+      const parts = vName.split('.').map(p => parseInt(p, 10) || 0);
+      let vCode = 1;
+      if (parts.length === 1) {
+        vCode = parts[0];
+      } else if (parts.length === 2) {
+        vCode = parts[0] * 100 + parts[1];
+      } else if (parts.length >= 3) {
+        vCode = parts[0] * 10000 + parts[1] * 100 + parts[2];
+      }
+      return { versionName: vName, versionCode: vCode };
+    }
+  }
+  return {};
+}
+
+
 // Load firebase-applet-config.json securely and initialize firebase-admin SDK
 let firebaseConfigJson: any = {};
 try {
@@ -3551,8 +3579,22 @@ async function startServer() {
 
       const packageName = safeString(result.package, `com.tonygists.${originalName.toLowerCase().replace(/[^a-z0-9]/g, "")}`);
       const isWebApk = isWebApkPackage(packageName);
-      const versionName = safeString(result.versionName, "1.0.0");
-      const versionCode = safeNumber(result.versionCode, 1);
+      const filenameVersion = parseVersionFromName(originalName);
+      const rawVersionName = safeString(result.versionName, "1.0.0");
+      const rawVersionCode = safeNumber(result.versionCode, 1);
+
+      let versionName = rawVersionName;
+      let versionCode = rawVersionCode;
+
+      if ((rawVersionName === "1.0.0" || rawVersionCode <= 1) && filenameVersion.versionName) {
+        versionName = filenameVersion.versionName;
+        versionCode = filenameVersion.versionCode || rawVersionCode;
+      }
+      if (filenameVersion.versionName && filenameVersion.versionName !== "1.0.0" && filenameVersion.versionName !== "1.0") {
+        versionName = filenameVersion.versionName;
+        versionCode = Math.max(rawVersionCode, filenameVersion.versionCode || 1);
+      }
+
 
       const minSdkNum = result.usesSdk?.minSdkVersion;
       const targetSdkNum = result.usesSdk?.targetSdkVersion;
@@ -9606,9 +9648,20 @@ async function startServer() {
         console.warn("[R2 APK Upload] Parsing manifest failed, using fallbacks:", parserErr?.message);
       }
 
-      // Ensure we have a valid versionCode
-      const finalVersionCode = parsedVersionCode || (versionCode ? parseInt(versionCode, 10) : 1);
-      const finalVersionName = parsedVersionName || versionName || "1.0.0";
+      // Ensure we have a valid versionCode & versionName with robust filename fallback
+      const filenameVersion = parseVersionFromName(origName || bodyName);
+      let finalVersionName = parsedVersionName || versionName || "1.0.0";
+      let finalVersionCode = parsedVersionCode || (versionCode ? parseInt(versionCode, 10) : 1);
+
+      if ((finalVersionName === "1.0.0" || finalVersionCode <= 1) && filenameVersion.versionName) {
+        finalVersionName = filenameVersion.versionName;
+        finalVersionCode = filenameVersion.versionCode || finalVersionCode;
+      }
+      if (filenameVersion.versionName && filenameVersion.versionName !== "1.0.0" && filenameVersion.versionName !== "1.0") {
+        finalVersionName = filenameVersion.versionName;
+        finalVersionCode = Math.max(finalVersionCode, filenameVersion.versionCode || 1);
+      }
+
 
       const fileBuffer = fs.readFileSync(sourcePath);
       const apkSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
