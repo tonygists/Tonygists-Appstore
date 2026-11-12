@@ -1,0 +1,71 @@
+{
+  "id": "tonygists-radio",
+  "averageRating": 4.8,
+  "screenshots": [
+    "/uploads/1785343499471-2qc80sumr.jpg",
+    "/uploads/1785343551761-i9pe10asu.jpg",
+    "/uploads/1785343612477-2gve7ryq9.jpg",
+    "/uploads/1785343628462-nlohuyg4q.jpg"
+  ],
+  "privacyPolicy": "https://tonygists.com/privacy",
+  "isFree": true,
+  "versionCode": 1,
+  "dataSafety": [
+    "No data shared with third parties",
+    "All traffic encrypted in transit"
+  ],
+  "keyFeatures": [
+    "Intuitive Material Design Interface",
+    "Offline Mode & Fast Performance",
+    "Low Battery & Memory Usage",
+    "Regular Feature Updates & Bug Fixes"
+  ],
+  "featureGraphic": "/uploads/1785343679900-hhk4x8t03.jpg",
+  "isFeatured": false,
+  "minAndroid": "Android 7.0 (Nougat)",
+  "verifiedDeveloper": true,
+  "version": "1.0.0",
+  "name": "Tonygists Radio",
+  "shortDescription": "Tonygists Radio - official Android release by Tonygists. Fast, secure, and fully optimized.",
+  "downloadsCount": 1012,
+  "icon": "/uploads/1785343472671-3ewmjo7tw.jpg",
+  "targetAndroid": "Android 14 (U)",
+  "published": true,
+  "contactEmail": "support@tonygists.name.ng",
+  "initialReleaseDate": "July 25, 2026",
+  "createdAt": "2026-07-25T10:00:00Z",
+  "developer": "Tonygists",
+  "packageName": "com.tonygists.tonygistsradio",
+  "websiteLink": "https://www.tonygists.name.ng",
+  "price": 0,
+  "description": "Tonygists Radio is built by Tonygists to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+  "category": "Entertainment",
+  "lastUpdated": "July 25, 2026",
+  "changelog": "• Initial official Android store release.\n• Performance optimizations and bug fixes.",
+  "releaseItems": [
+    {
+      "changelog": "Initial release",
+      "versionCode": 1,
+      "versionName": "1.0.0",
+      "whatsNew": "Initial release",
+      "apkStoragePath": "apps/tonygists-radio/apk/app.apk",
+      "apkDownloadUrl": "/uploads/1785343456418-ufqab56il.apk",
+      "id": "v-1-0-0-tonygists-radio",
+      "releaseDate": "July 25, 2026",
+      "appId": "tonygists-radio",
+      "apkSize": "18.5 MB"
+    }
+  ],
+  "visibility": "public",
+  "reviewsCount": 42,
+  "termsConditions": "https://tonygists.com/terms",
+  "promoBanner": "/uploads/1785343679900-hhk4x8t03.jpg",
+  "permissionsRequired": [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE"
+  ],
+  "iconUrl": "/uploads/1785343472671-3ewmjo7tw.jpg",
+  "apkSize": "18.5 MB",
+  "apkUrl": "/uploads/1785343456418-ufqab56il.apk",
+  "updatedAt": "2026-07-25T10:00:00Z"
+}

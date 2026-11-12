@@ -1,0 +1,315 @@
+FETCHING APPS USING CLIENT SDK...
+FOUND APPS COUNT: 38
+APP ID: chatify
+NAME: Chatify Messenger
+DEVELOPER: Quantum Software Solutions
+ICON: https://images.unsplash.com/photo-1611746872915-64382b5c76da?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1546054454-aa26e2b734c7?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1557200134-90327ee9fafa?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1611746872915-64382b5c76da?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1546054454-aa26e2b734c7?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: cleaner-booster
+NAME: Tonygists Cleaner & Booster
+DEVELOPER: Tonygists
+ICON: https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1544256718-3bcf237f3974?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1518770660439-4636190af475?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1550751827-4bd374c3f58b?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1518770660439-4636190af475?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: honest-creatives
+NAME: Honest Creatives
+DEVELOPER: Honest Creatives
+ICON: /uploads/1784971759271-u5wft47ym.png
+SCREENSHOTS: ["/uploads/1784970347875-ls3h90sza.jpeg","/uploads/1784970439762-1ixbsfr07.jpeg","/uploads/1784970562049-cz4bw7fqo.jpeg","/uploads/1784970666882-802ogynwq.jpeg","/uploads/1784970734739-22k9drhy3.jpeg","/uploads/1784971522299-pzpsrd88j.jpeg","/uploads/1784971563950-cfd6eyhms.jpeg"]
+PROMO BANNER: /uploads/1784970788527-xlt7wqb59.webp
+APK: /uploads/1784971506602-rcj05w5ii.apk
+=====================================
+APP ID: media-player
+NAME: TG Media Player Pro
+DEVELOPER: Tonygists
+ICON: https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1511512578047-dfb367046420?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: pixelart
+NAME: PixelArt Editor Pro
+DEVELOPER: RetroLabs
+ICON: https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1563089145-599997674d42?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1550751827-4bd374c3f58b?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: smes
+NAME: SMES
+DEVELOPER: Tonygists
+ICON: /uploads/1785023528630-gktchtvki.png
+SCREENSHOTS: ["/uploads/1785023655765-puoqbcsk5.jpg","/uploads/1785023686747-9hih8uli7.jpg","/uploads/1785023862858-nwg3wubvl.jpg","/uploads/1785023898762-n2yx1uioh.jpg","/uploads/1785023921967-e5mpdx0ez.jpg","/uploads/1785023979892-pbgcw289x.jpg"]
+PROMO BANNER: /uploads/1785023996818-johzcdizc.png
+APK: /uploads/1785023512119-asqf7w5q8.apk
+=====================================
+APP ID: tg-chess
+NAME: TG Chess
+DEVELOPER: Tonygists
+ICON: /uploads/1784972628943-pz1ij0g6v.jpg
+SCREENSHOTS: ["/uploads/1784972654197-fnd06s17e.jpg","/uploads/1784972733454-vg7lox36i.jpg","/uploads/1784972808935-mvgw7s25o.jpg","/uploads/1784972854570-deubuthqi.jpg"]
+PROMO BANNER: /uploads/1784972930016-monvx8ugy.jpg
+APK: /uploads/1784972613245-7bzsvfvsi.apk
+=====================================
+APP ID: tg-church-management-platform
+NAME: Tony Gists Church Management Platform
+DEVELOPER: Tonygists
+ICON: /uploads/1785496886069-yh0w398n4.jpg
+SCREENSHOTS: ["/uploads/1785496916906-2a7wyr8ay.jpg","/uploads/1785496937938-r7ypruc12.jpg","/uploads/1785496964059-qpz0hs9km.jpg","/uploads/1785497001065-y78qh7x1i.jpg","/uploads/1785497016925-v16evydxf.jpg"]
+PROMO BANNER: /uploads/1785497076749-wbkugbz7z.png
+APK: /uploads/1785496869731-1riclatmu.apk
+=====================================
+APP ID: tg-multiplication
+NAME: TG Multiplication
+DEVELOPER: Tonygists
+ICON: /uploads/1785022856958-69zqcwx0j.jpg
+SCREENSHOTS: ["/uploads/1785022873944-bowec730k.jpg","/uploads/1785022920967-0sg8i0ngq.jpg","/uploads/1785022987576-u9yfcn554.jpg","/uploads/1785023037922-njanwrra3.jpg","/uploads/1785023061826-gpt626q4z.jpg","/uploads/1785023077923-k6bq9zntf.jpg","/uploads/1785023101863-491ndmi5t.jpg"]
+PROMO BANNER: /uploads/1785023160258-oni1a19xv.jpg
+APK: /uploads/1785022840793-bsly8o4cq.apk
+=====================================
+APP ID: tg-pic-enhancer
+NAME: Tony Gists Pic Enhancer
+DEVELOPER: Tonygists
+ICON: /uploads/1785025232976-gh71jgd1j.jpg
+SCREENSHOTS: ["/uploads/1785025273586-pitciytf4.jpg","/uploads/1785025369859-jddyq57x5.jpg","/uploads/1785025431545-rzb8e3igu.jpg","/uploads/1785025459225-1f5j0ny67.jpg"]
+PROMO BANNER: /uploads/1785025507223-xo8znycmj.png
+APK: /uploads/1785025217326-0n82xdi24.apk
+=====================================
+APP ID: tg-picture-reseizer
+NAME: Tony Gists Picture Reseizer
+DEVELOPER: Tonygists
+ICON: /uploads/1784971096702-i7cras082.jpg
+SCREENSHOTS: ["/uploads/1784971131153-qd4viojli.jpg","/uploads/1784971263381-ni7u2l8s4.jpg","/uploads/1784971340939-kyj7fio8y.jpg","/uploads/1784971448906-6ms1v57h3.jpg","/uploads/1784971512479-i5mlu41r3.jpg"]
+PROMO BANNER: /uploads/1784971564516-nf4lk3rqb.jpg
+APK: /uploads/1784971081230-1umg3r41p.apk
+=====================================
+APP ID: tg-typing-speed
+NAME: TG Typing Speed
+DEVELOPER: Tonygists
+ICON: /uploads/1785155659029-ywx2ouwzz.jpg
+SCREENSHOTS: ["/uploads/1785024774048-7uxtjm7mf.jpg","/uploads/1785024845958-gog47km58.jpg","/uploads/1785024931872-7m4bgdjd3.jpg","/uploads/1785024958465-vifto8q9w.jpg"]
+PROMO BANNER: /uploads/1785025018924-u9sqo58by.jpg
+APK: /uploads/1785155642805-3ag6y8mg9.apk
+=====================================
+APP ID: tg-word-pdf
+NAME: Tony Gists Word PDF
+DEVELOPER: Tonygists
+ICON: /uploads/1785406455818-lflb7rh1n.png
+SCREENSHOTS: ["/uploads/1785146981955-pnfdio7xx.jpg","/uploads/1785147210059-6ab5nm4j9.jpg","/uploads/1785147356097-bguko9uae.jpg","/uploads/1785147431951-vibi5nyoo.jpg"]
+PROMO BANNER: /uploads/1785147567324-ze799xab3.jpg
+APK: /uploads/1785406436389-7fw3ffubs.apk
+=====================================
+APP ID: tonygists-2fa
+NAME: Tonygists 2FA
+DEVELOPER: Tonygists
+ICON: /uploads/1785018601012-lszc4s0my.jpg
+SCREENSHOTS: ["/uploads/1784967959151-gbxw6828f.jpg","/uploads/1784968003075-44owpgsvb.jpg","/uploads/1784968076598-tirgf4mwa.jpg","/uploads/1784968112345-8osr8qaqn.jpg","/uploads/1784968197379-fcrd9sry4.jpg"]
+PROMO BANNER: /uploads/1784968239053-7ulpbqj75.jpg
+APK: /uploads/1785018584952-3d0193f0k.apk
+=====================================
+APP ID: tonygists-afrobeats-news
+NAME: Tonygists Afrobeats & News - Davido, Burna Boy, Asaba Odogwu
+DEVELOPER: Tonygists
+ICON: https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: tonygists-bible
+NAME: Tonygists Bible
+DEVELOPER: Tonygists
+ICON: /uploads/1785323588087-1ohgl60ro.jpg
+SCREENSHOTS: ["/uploads/1784963800801-jedv14504.jpg","/uploads/1784963822005-wjo0s03d4.jpg","/uploads/1784963866768-bbxo6u1ke.jpg","/uploads/1784963892814-otk9xzbsk.jpg"]
+PROMO BANNER: /uploads/1784963911240-zmcanzxe6.jpg
+APK: /uploads/1785323572555-mncmdgf8k.apk
+=====================================
+APP ID: tonygists-bible-quiz
+NAME: Tonygists Bible Quiz
+DEVELOPER: Tonygists
+ICON: /uploads/1785022167321-hbq2iohli.jpg
+SCREENSHOTS: ["/uploads/1785022190967-wpgxvkwrd.jpg","/uploads/1785022207816-5lolnfwev.jpg","/uploads/1785022233002-8obqpdici.jpg","/uploads/1785022270030-48sxsmr4l.jpg"]
+PROMO BANNER: /uploads/1785022291116-qtzvp1ckk.jpg
+APK: /uploads/1785022151043-s57j0stjn.apk
+=====================================
+APP ID: tonygists-browser
+NAME: TonyGists Browser
+DEVELOPER: Tonygists
+ICON: /uploads/1785491054030-pwver92vq.png
+SCREENSHOTS: ["/uploads/1784964592565-rjk4zk039.jpg","/uploads/1784964618695-y83zhsmau.jpg","/uploads/1784964648584-8zloq47u0.jpg","/uploads/1784964672385-ytmc98d8o.jpg","/uploads/1784964689775-b5d2jsg97.jpg"]
+PROMO BANNER: /uploads/1784964706812-43tkl472l.jpg
+APK: /uploads/1785491037907-z7ahu4k0j.apk
+=====================================
+APP ID: tonygists-call-blocker
+NAME: Tonygists Call Blocker
+DEVELOPER: Tonygists
+ICON: /uploads/1784968678081-a5jaikrzf.jpg
+SCREENSHOTS: ["/uploads/1784968702075-ysvo4gh34.jpg","/uploads/1784968724187-0s9dw3j36.jpg","/uploads/1784968755098-lic1u4i2c.jpg","/uploads/1784968772413-ckrssbdby.jpg","/uploads/1784968830152-2s3t76639.jpg"]
+PROMO BANNER: /uploads/1784968859293-o7xdxxuo9.jpg
+APK: /uploads/1784968662209-3zpu5uo5e.apk
+=====================================
+APP ID: tonygists-collage-maker
+NAME: Tonygists Collage Maker
+DEVELOPER: Tonygists
+ICON: /uploads/1784971854480-pxj9t2lv2.jpg
+SCREENSHOTS: ["/uploads/1784971992642-owp2cf0dl.jpg","/uploads/1784972111794-d03kbej8b.jpg","/uploads/1784972178988-uta13rf33.jpg","/uploads/1784972223934-iqz1md9h1.jpg"]
+PROMO BANNER: /uploads/1784972361946-c8g75ovbk.jpg
+APK: /uploads/1784971838256-617lc3lwp.apk
+=====================================
+APP ID: tonygists-converter
+NAME: Tonygists File and Media Converter
+DEVELOPER: Tonygists
+ICON: /uploads/1785342321054-2xhlwxft1.jpg
+SCREENSHOTS: ["/uploads/1785342339649-lwdt9d737.jpg","/uploads/1785342355647-5wz9uf9tl.jpg","/uploads/1785342403257-dey8zz26z.jpg","/uploads/1785342458653-doqwux70z.png"]
+PROMO BANNER: /uploads/1785342479170-682n4kna4.png
+APK: /uploads/1785342304702-842jrulg9.apk
+=====================================
+APP ID: tonygists-hyperdrive
+NAME: Tonygists Hyperdrive
+DEVELOPER: Tonygists
+ICON: /uploads/1785018170659-j77hm7l3s.jpg
+SCREENSHOTS: ["/uploads/1785018240923-i4514jnpe.jpg","/uploads/1785018294056-jei9a8l6i.jpg","/uploads/1785018310191-scr8kn898.jpg","/uploads/1785018358497-lmpkcyyrh.jpg","/uploads/1785018438709-v1rtrs6m2.jpg"]
+PROMO BANNER: /uploads/1785018455703-tq43nzzjm.jpg
+APK: /uploads/1785018154416-j60pf6qtx.apk
+=====================================
+APP ID: tonygists-kids-abc-learning
+NAME: Tonygists Kids ABC Learning
+DEVELOPER: Tonygists
+ICON: /uploads/1785156791891-3rkus0yhg.jpg
+SCREENSHOTS: ["/uploads/1785156932703-56uyl1eox.jpg","/uploads/1785157048718-3yycge0u5.jpg","/uploads/1785157227859-56fm602r9.jpg","/uploads/1785157495285-6mlf1w0ty.jpg"]
+PROMO BANNER: /uploads/1785157738431-sfi5eid9l.jpg
+APK: /uploads/1785156775462-57g9jjm3q.apk
+=====================================
+APP ID: tonygists-location-tracker
+NAME: TonyGists Location Tracker
+DEVELOPER: Tonygists
+ICON: /uploads/1784967528048-kh6te7pg2.jpg
+SCREENSHOTS: ["/uploads/1784967545234-ik32qd1j9.jpg","/uploads/1784967631260-o1ca6hovw.jpg","/uploads/1784967654647-6rjx5jpyq.jpg","/uploads/1784967701890-77xsidydm.jpg","/uploads/1784967717880-2ieqpswy3.jpg"]
+PROMO BANNER: /uploads/1784967733629-9xzam0h4i.jpg
+APK: /uploads/1784967512312-8zc025won.apk
+=====================================
+APP ID: tonygists-mail
+NAME: TonyGists Mail
+DEVELOPER: Tonygists
+ICON: /uploads/1785323897415-59enfkmyb.png
+SCREENSHOTS: ["/uploads/1784969861996-n0l2ulup9.jpg","/uploads/1784969909356-zokr7qyez.jpg","/uploads/1784969927046-xgi7ns68j.jpg","/uploads/1784969954105-uepy5ibil.png"]
+PROMO BANNER: /uploads/1784970035730-fnbcowgma.png
+APK: /uploads/1785323869613-e23pnqeuy.apk
+=====================================
+APP ID: tonygists-math-challenge
+NAME: Tonygists Math Challenge
+DEVELOPER: Tonygists
+ICON: /uploads/1785161626756-666pj72n7.jpg
+SCREENSHOTS: ["/uploads/1785161664615-1eb8qfzhd.jpg","/uploads/1785161776751-1yss9whjy.jpg","/uploads/1785161870951-f5zsb3frj.jpg","/uploads/1785162030920-ssm2qhmuo.jpg","/uploads/1785162212910-ai882awme.jpg"]
+PROMO BANNER: /uploads/1785162382072-vhpso5pj0.jpg
+APK: /uploads/1785161610282-9wy84ibbb.apk
+=====================================
+APP ID: tonygists-memory
+NAME: Tonygists Memory
+DEVELOPER: Tonygists
+ICON: /uploads/1785160640775-qss81te2q.jpg
+SCREENSHOTS: ["/uploads/1785160683644-bbi1fcxvc.jpg","/uploads/1785160910614-djef1xz63.jpg","/uploads/1785161040613-a6up28r2z.jpg","/uploads/1785161183606-midyqc8mv.jpg"]
+PROMO BANNER: /uploads/1785161347873-qyzsslfrd.jpg
+APK: /uploads/1785160624321-w48ze5rik.apk
+=====================================
+APP ID: tonygists-multi-currency-converter
+NAME: Tonygists Multi-Currency Converter
+DEVELOPER: Tonygists
+ICON: /uploads/1784969244095-e5tcluyzh.jpg
+SCREENSHOTS: ["/uploads/1784969268117-do70l6h1i.jpg","/uploads/1784969337159-a0jth0fwj.jpg","/uploads/1784969373216-9gp3xcbq1.jpg","/uploads/1784969424461-mcgyfwu30.jpg","/uploads/1784969450086-sc7ix0fqk.jpg","/uploads/1784969513124-xgq1s6n55.jpg","/uploads/1784969546521-21cn032d6.jpg"]
+PROMO BANNER: /uploads/1784969563017-6vke1xfxx.jpg
+APK: /uploads/1784969227781-s61uq3cog.apk
+=====================================
+APP ID: tonygists-puzzle-game
+NAME: Tonygists Puzzle Game
+DEVELOPER: Tonygists
+ICON: /uploads/1785146495318-bh2v3u2oi.jpg
+SCREENSHOTS: ["/uploads/1785146541361-bwoiarfqz.jpg","/uploads/1785146610139-kmwuk2n1u.jpg","/uploads/1785146692528-4tauhti67.jpg","/uploads/1785146825938-9d1ed3bf1.jpg","/uploads/1785146918930-m12203bbl.jpg"]
+PROMO BANNER: /uploads/1785147059055-bo2r113wv.png
+APK: /uploads/1785146479280-c5mxuxu2c.apk
+=====================================
+APP ID: tonygists-qr-code-scanner
+NAME: Tonygists QR Code Scanner
+DEVELOPER: Tonygists
+ICON: /uploads/1785142393527-mavqltie7.jpg
+SCREENSHOTS: ["/uploads/1785142497136-1188mfbdp.jpg","/uploads/1785142599357-gkal0w8k4.jpg","/uploads/1785142763122-3v84of5h4.jpg","/uploads/1785142883221-5l1bes249.jpg","/uploads/1785142921133-c92k34eh4.jpg"]
+PROMO BANNER: /uploads/1785142991310-egaicrscp.jpg
+APK: /uploads/1785142377756-a8sm30knu.apk
+=====================================
+APP ID: tonygists-radio
+NAME: Tonygists Radio
+DEVELOPER: Tonygists
+ICON: /uploads/1785343472671-3ewmjo7tw.jpg
+SCREENSHOTS: ["/uploads/1785343499471-2qc80sumr.jpg","/uploads/1785343551761-i9pe10asu.jpg","/uploads/1785343612477-2gve7ryq9.jpg","/uploads/1785343628462-nlohuyg4q.jpg"]
+PROMO BANNER: /uploads/1785343679900-hhk4x8t03.jpg
+APK: /uploads/1785343456418-ufqab56il.apk
+=====================================
+APP ID: tonygists-social
+NAME: Tonygists Social
+DEVELOPER: Tonygists
+ICON: /uploads/1785158886917-91l7jdmlo.jpg
+SCREENSHOTS: ["/uploads/1785159041660-65luhio9z.jpg","/uploads/1785159140657-wz6taj50l.jpg","/uploads/1785159329787-0724litsc.jpg","/uploads/1785159505784-atoflnpfc.jpg"]
+PROMO BANNER: /uploads/1785159612377-mcj9vsz66.jpg
+APK: /uploads/1785158871135-sa5tuh099.apk
+=====================================
+APP ID: tonygists-special
+NAME: Tonygists Special
+DEVELOPER: Tonygists
+ICON: /uploads/1785153857227-b54q8jv9q.jpg
+SCREENSHOTS: ["/uploads/1785153882800-jhhhv35au.jpg","/uploads/1785153946778-nu4ho4mbj.jpg","/uploads/1785153996777-i0wi1m5bt.jpg","/uploads/1785154012893-uu1dv928r.jpg","/uploads/1785154067780-mrzngaugx.jpg","/uploads/1785154083794-lpun1wlf4.jpg","/uploads/1785154099777-n3vtmd0ca.jpg","/uploads/1785154115788-2n64llt6q.jpg"]
+PROMO BANNER: /uploads/1785154132338-shd3hqwfr.jpg
+APK: /uploads/1785153840843-qy59nqov2.apk
+=====================================
+APP ID: tonygists-store
+NAME: Tonygists Store
+DEVELOPER: Tonygists
+ICON: /uploads/1785017865490-c63aruqk1.jpg
+SCREENSHOTS: ["/uploads/1785017881890-du7x4738u.jpg","/uploads/1785017898155-33hs3by6m.jpg","/uploads/1785017914063-l6yrvj0hb.jpg","/uploads/1785017929911-4ofhstoum.jpg","/uploads/1785017946980-drwsxe7i0.jpg"]
+PROMO BANNER: /uploads/1785017963415-tanxau92j.jpg
+APK: /uploads/1785017849031-q1qb0omi1.apk
+=====================================
+APP ID: tonygists-twitter-social
+NAME: Tonygists Social & Twitter Trends
+DEVELOPER: Tonygists
+ICON: https://images.unsplash.com/photo-1611605698335-8b1569810432?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1611605698335-8b1569810432?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+APP ID: tonygists-video-call
+NAME: TonyGists Video Call
+DEVELOPER: Tonygists
+ICON: /uploads/1785491874190-nuoh1tqpx.jpg
+SCREENSHOTS: ["/uploads/1785410729260-2lsq7jha8.jpg","/uploads/1785410811843-p1y2bfjpj.jpg","/uploads/1785410828479-f2zqdpb59.jpg","/uploads/1785410848299-0441s8mvd.jpg"]
+PROMO BANNER: /uploads/1785410876758-we5egqzny.png
+APK: /uploads/1785491857660-oew64f7y7.apk
+=====================================
+APP ID: tonygists-whot
+NAME: Tonygists Whot
+DEVELOPER: Tonygists
+ICON: /uploads/1784970210123-u79twdseq.jpg
+SCREENSHOTS: ["/uploads/1784970262982-xtxk1y5hd.jpg","/uploads/1784970356005-jlgvcokix.jpg","/uploads/1784970443369-h2t7p1ouj.jpg","/uploads/1784970561871-pgq1r0nd7.jpg","/uploads/1784970669995-80zpzj4q3.jpg"]
+PROMO BANNER: /uploads/1784970736129-ipxgpm8x2.jpg
+APK: /uploads/1784970194271-pppqbnb7s.apk
+=====================================
+APP ID: vpn-pro
+NAME: Tonygists Secure VPN
+DEVELOPER: Tonygists
+ICON: https://images.unsplash.com/photo-1563986768609-322da13575f3?w=300&auto=format&fit=crop&q=80
+SCREENSHOTS: ["https://images.unsplash.com/photo-1563986768609-322da13575f3?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=800&auto=format&fit=crop&q=60","https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=800&auto=format&fit=crop&q=60"]
+PROMO BANNER: https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1200&auto=format&fit=crop&q=80
+APK: undefined
+=====================================
+DELETED APPS:
+- ID: chatify
+- ID: cleaner-booster
+- ID: media-player
+- ID: pixelart
+- ID: tonygists-afrobeats-news
+- ID: tonygists-mfm-olukoya
+- ID: tonygists-twitter-social
+- ID: vpn-pro

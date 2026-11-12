@@ -1,0 +1,372 @@
+{
+  "sample-test-app": {
+    "id": "sample-test-app",
+    "deletedAt": "2026-10-01T03:41:20.000Z"
+  },
+  "test-case-1": {
+    "id": "test-case-1",
+    "deletedAt": "2026-10-01T03:41:20.000Z"
+  },
+  "test-case-2": {
+    "id": "test-case-2",
+    "deletedAt": "2026-10-01T03:41:20.000Z"
+  },
+  "tonygists_call_blocker": {
+    "id": "tonygists_call_blocker",
+    "deletedAt": "2026-10-01T03:41:20.000Z"
+  },
+  "verify_test_1791186676166": {
+    "id": "verify_test_1791186676166",
+    "deletedAt": "2026-10-05T07:51:17.030Z"
+  },
+  "media-player": {
+    "id": "media-player",
+    "name": "TG Media Player Pro",
+    "developer": "Tonygists",
+    "icon": "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=300&auto=format&fit=crop&q=80",
+    "screenshots": [
+      "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1511512578047-dfb367046420?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1598488035139-bdbb2231ce04?w=800&auto=format&fit=crop&q=60"
+    ],
+    "promoBanner": "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1200&auto=format&fit=crop&q=80",
+    "apkUrl": "undefined",
+    "iconUrl": "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=300&auto=format&fit=crop&q=80",
+    "featureGraphic": "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=1200&auto=format&fit=crop&q=80",
+    "category": "Entertainment",
+    "isFree": true,
+    "price": 0,
+    "published": true,
+    "visibility": "public",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "minAndroid": "Android 7.0 (Nougat)",
+    "targetAndroid": "Android 14 (U)",
+    "apkSize": "18.5 MB",
+    "averageRating": 4.8,
+    "reviewsCount": 28,
+    "downloadsCount": 84321,
+    "verifiedDeveloper": true,
+    "createdAt": "2026-07-25T10:00:00Z",
+    "lastUpdated": "July 25, 2026",
+    "initialReleaseDate": "July 25, 2026",
+    "packageName": "com.tonygists.mediaplayer",
+    "shortDescription": "TG Media Player Pro - official Android release by Tonygists. Fast, secure, and fully optimized.",
+    "description": "TG Media Player Pro is built by Tonygists to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+    "keyFeatures": [
+      "Intuitive Material Design 3 Interface",
+      "Offline Mode & High Speed Performance",
+      "Battery Saver and Memory Optimization",
+      "End-to-End Privacy with Zero Unnecessary Permissions"
+    ],
+    "changelog": "• Official Android store release.\n• Performance optimizations and latest security patches.",
+    "permissionsRequired": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "dataSafety": [
+      "No data shared with third parties",
+      "All network traffic is strictly encrypted"
+    ],
+    "privacyPolicy": "https://tonygists.com/privacy",
+    "termsConditions": "https://tonygists.com/terms",
+    "contactEmail": "support@tonygists.name.ng",
+    "websiteLink": "https://www.tonygists.name.ng",
+    "releaseItems": [
+      {
+        "id": "v-1-0-0-media-player",
+        "appId": "media-player",
+        "versionName": "1.0.0",
+        "versionCode": 1,
+        "releaseDate": "July 25, 2026",
+        "apkStoragePath": "apps/media-player/apk/app.apk",
+        "apkDownloadUrl": "https://tonygists.com/apks/media-player.apk",
+        "apkSize": "18.5 MB",
+        "whatsNew": "Official Release",
+        "changelog": "Official Release"
+      }
+    ],
+    "isFeatured": false,
+    "status": "published"
+  },
+  "pixelart": {
+    "id": "pixelart",
+    "name": "PixelArt Editor Pro",
+    "developer": "RetroLabs",
+    "icon": "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=300&auto=format&fit=crop&q=80",
+    "screenshots": [
+      "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1563089145-599997674d42?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1550751827-4bd374c3f58b?w=800&auto=format&fit=crop&q=60"
+    ],
+    "promoBanner": "https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?w=1200&auto=format&fit=crop&q=80",
+    "apkUrl": "undefined",
+    "iconUrl": "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=300&auto=format&fit=crop&q=80",
+    "featureGraphic": "https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?w=1200&auto=format&fit=crop&q=80",
+    "category": "Tools",
+    "isFree": true,
+    "price": 0,
+    "published": true,
+    "visibility": "public",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "minAndroid": "Android 7.0 (Nougat)",
+    "targetAndroid": "Android 14 (U)",
+    "apkSize": "18.5 MB",
+    "averageRating": 4.8,
+    "reviewsCount": 58,
+    "downloadsCount": 1521,
+    "verifiedDeveloper": true,
+    "createdAt": "2026-07-25T10:00:00Z",
+    "lastUpdated": "July 25, 2026",
+    "initialReleaseDate": "July 25, 2026",
+    "packageName": "com.retrolabs.pixelart",
+    "shortDescription": "PixelArt Editor Pro - official Android release by RetroLabs. Fast, secure, and fully optimized.",
+    "description": "PixelArt Editor Pro is built by RetroLabs to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+    "keyFeatures": [
+      "Intuitive Material Design 3 Interface",
+      "Offline Mode & High Speed Performance",
+      "Battery Saver and Memory Optimization",
+      "End-to-End Privacy with Zero Unnecessary Permissions"
+    ],
+    "changelog": "• Official Android store release.\n• Performance optimizations and latest security patches.",
+    "permissionsRequired": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "dataSafety": [
+      "No data shared with third parties",
+      "All network traffic is strictly encrypted"
+    ],
+    "privacyPolicy": "https://tonygists.com/privacy",
+    "termsConditions": "https://tonygists.com/terms",
+    "contactEmail": "support@tonygists.name.ng",
+    "websiteLink": "https://www.tonygists.name.ng",
+    "releaseItems": [
+      {
+        "id": "v-1-0-0-pixelart",
+        "appId": "pixelart",
+        "versionName": "1.0.0",
+        "versionCode": 1,
+        "releaseDate": "July 25, 2026",
+        "apkStoragePath": "apps/pixelart/apk/app.apk",
+        "apkDownloadUrl": "https://tonygists.com/apks/pixelart.apk",
+        "apkSize": "18.5 MB",
+        "whatsNew": "Official Release",
+        "changelog": "Official Release"
+      }
+    ],
+    "isFeatured": false,
+    "status": "published"
+  },
+  "tonygists-afrobeats-news": {
+    "id": "tonygists-afrobeats-news",
+    "name": "Tonygists Afrobeats & News - Davido, Burna Boy, Asaba Odogwu",
+    "developer": "Tonygists",
+    "icon": "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=300&auto=format&fit=crop&q=80",
+    "screenshots": [
+      "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=800&auto=format&fit=crop&q=60"
+    ],
+    "promoBanner": "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=1200&auto=format&fit=crop&q=80",
+    "apkUrl": "undefined",
+    "iconUrl": "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=300&auto=format&fit=crop&q=80",
+    "featureGraphic": "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=1200&auto=format&fit=crop&q=80",
+    "category": "Entertainment",
+    "isFree": true,
+    "price": 0,
+    "published": true,
+    "visibility": "public",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "minAndroid": "Android 7.0 (Nougat)",
+    "targetAndroid": "Android 14 (U)",
+    "apkSize": "18.5 MB",
+    "averageRating": 4.8,
+    "reviewsCount": 48,
+    "downloadsCount": 215001,
+    "verifiedDeveloper": true,
+    "createdAt": "2026-07-25T10:00:00Z",
+    "lastUpdated": "July 25, 2026",
+    "initialReleaseDate": "July 25, 2026",
+    "packageName": "com.tonygists.tonygistsafrobeatsnews",
+    "shortDescription": "Tonygists Afrobeats & News - Davido, Burna Boy, Asaba Odogwu - official Android release by Tonygists. Fast, secure, and fully optimized.",
+    "description": "Tonygists Afrobeats & News - Davido, Burna Boy, Asaba Odogwu is built by Tonygists to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+    "keyFeatures": [
+      "Intuitive Material Design 3 Interface",
+      "Offline Mode & High Speed Performance",
+      "Battery Saver and Memory Optimization",
+      "End-to-End Privacy with Zero Unnecessary Permissions"
+    ],
+    "changelog": "• Official Android store release.\n• Performance optimizations and latest security patches.",
+    "permissionsRequired": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "dataSafety": [
+      "No data shared with third parties",
+      "All network traffic is strictly encrypted"
+    ],
+    "privacyPolicy": "https://tonygists.com/privacy",
+    "termsConditions": "https://tonygists.com/terms",
+    "contactEmail": "support@tonygists.name.ng",
+    "websiteLink": "https://www.tonygists.name.ng",
+    "releaseItems": [
+      {
+        "id": "v-1-0-0-tonygists-afrobeats-news",
+        "appId": "tonygists-afrobeats-news",
+        "versionName": "1.0.0",
+        "versionCode": 1,
+        "releaseDate": "July 25, 2026",
+        "apkStoragePath": "apps/tonygists-afrobeats-news/apk/app.apk",
+        "apkDownloadUrl": "https://tonygists.com/apks/tonygists-afrobeats-news.apk",
+        "apkSize": "18.5 MB",
+        "whatsNew": "Official Release",
+        "changelog": "Official Release"
+      }
+    ],
+    "isFeatured": false,
+    "status": "published"
+  },
+  "tonygists-twitter-social": {
+    "id": "tonygists-twitter-social",
+    "name": "Tonygists Social & Twitter Trends",
+    "developer": "Tonygists",
+    "icon": "https://images.unsplash.com/photo-1611605698335-8b1569810432?w=300&auto=format&fit=crop&q=80",
+    "screenshots": [
+      "https://images.unsplash.com/photo-1611605698335-8b1569810432?w=800&auto=format&fit=crop&q=60"
+    ],
+    "promoBanner": "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=1200&auto=format&fit=crop&q=80",
+    "apkUrl": "undefined",
+    "iconUrl": "https://images.unsplash.com/photo-1611605698335-8b1569810432?w=300&auto=format&fit=crop&q=80",
+    "featureGraphic": "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=1200&auto=format&fit=crop&q=80",
+    "category": "Social & Communication",
+    "isFree": true,
+    "price": 0,
+    "published": true,
+    "visibility": "public",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "minAndroid": "Android 7.0 (Nougat)",
+    "targetAndroid": "Android 14 (U)",
+    "apkSize": "18.5 MB",
+    "averageRating": 4.8,
+    "reviewsCount": 34,
+    "downloadsCount": 98401,
+    "verifiedDeveloper": true,
+    "createdAt": "2026-07-25T10:00:00Z",
+    "lastUpdated": "July 25, 2026",
+    "initialReleaseDate": "July 25, 2026",
+    "packageName": "com.tonygists.tonygiststwittersocial",
+    "shortDescription": "Tonygists Social & Twitter Trends - official Android release by Tonygists. Fast, secure, and fully optimized.",
+    "description": "Tonygists Social & Twitter Trends is built by Tonygists to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+    "keyFeatures": [
+      "Intuitive Material Design 3 Interface",
+      "Offline Mode & High Speed Performance",
+      "Battery Saver and Memory Optimization",
+      "End-to-End Privacy with Zero Unnecessary Permissions"
+    ],
+    "changelog": "• Official Android store release.\n• Performance optimizations and latest security patches.",
+    "permissionsRequired": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "dataSafety": [
+      "No data shared with third parties",
+      "All network traffic is strictly encrypted"
+    ],
+    "privacyPolicy": "https://tonygists.com/privacy",
+    "termsConditions": "https://tonygists.com/terms",
+    "contactEmail": "support@tonygists.name.ng",
+    "websiteLink": "https://www.tonygists.name.ng",
+    "releaseItems": [
+      {
+        "id": "v-1-0-0-tonygists-twitter-social",
+        "appId": "tonygists-twitter-social",
+        "versionName": "1.0.0",
+        "versionCode": 1,
+        "releaseDate": "July 25, 2026",
+        "apkStoragePath": "apps/tonygists-twitter-social/apk/app.apk",
+        "apkDownloadUrl": "https://tonygists.com/apks/tonygists-twitter-social.apk",
+        "apkSize": "18.5 MB",
+        "whatsNew": "Official Release",
+        "changelog": "Official Release"
+      }
+    ],
+    "isFeatured": false,
+    "status": "published"
+  },
+  "vpn-pro": {
+    "id": "vpn-pro",
+    "name": "Tonygists Secure VPN",
+    "developer": "Tonygists",
+    "icon": "https://images.unsplash.com/photo-1563986768609-322da13575f3?w=300&auto=format&fit=crop&q=80",
+    "screenshots": [
+      "https://images.unsplash.com/photo-1563986768609-322da13575f3?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=800&auto=format&fit=crop&q=60",
+      "https://images.unsplash.com/photo-1526374965328-7f61d4dc18c5?w=800&auto=format&fit=crop&q=60"
+    ],
+    "promoBanner": "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1200&auto=format&fit=crop&q=80",
+    "apkUrl": "undefined",
+    "iconUrl": "https://images.unsplash.com/photo-1563986768609-322da13575f3?w=300&auto=format&fit=crop&q=80",
+    "featureGraphic": "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1200&auto=format&fit=crop&q=80",
+    "category": "Utilities",
+    "isFree": true,
+    "price": 0,
+    "published": true,
+    "visibility": "public",
+    "version": "1.0.0",
+    "versionCode": 1,
+    "minAndroid": "Android 7.0 (Nougat)",
+    "targetAndroid": "Android 14 (U)",
+    "apkSize": "18.5 MB",
+    "averageRating": 4.8,
+    "reviewsCount": 28,
+    "downloadsCount": 14206,
+    "verifiedDeveloper": true,
+    "createdAt": "2026-07-25T10:00:00Z",
+    "lastUpdated": "July 25, 2026",
+    "initialReleaseDate": "July 25, 2026",
+    "packageName": "com.tonygists.vpnpro",
+    "shortDescription": "Tonygists Secure VPN - official Android release by Tonygists. Fast, secure, and fully optimized.",
+    "description": "Tonygists Secure VPN is built by Tonygists to deliver a seamless and intuitive user experience on Android. Featuring top-notch performance, secure data handling, and rich native functionality.",
+    "keyFeatures": [
+      "Intuitive Material Design 3 Interface",
+      "Offline Mode & High Speed Performance",
+      "Battery Saver and Memory Optimization",
+      "End-to-End Privacy with Zero Unnecessary Permissions"
+    ],
+    "changelog": "• Official Android store release.\n• Performance optimizations and latest security patches.",
+    "permissionsRequired": [
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE"
+    ],
+    "dataSafety": [
+      "No data shared with third parties",
+      "All network traffic is strictly encrypted"
+    ],
+    "privacyPolicy": "https://tonygists.com/privacy",
+    "termsConditions": "https://tonygists.com/terms",
+    "contactEmail": "support@tonygists.name.ng",
+    "websiteLink": "https://www.tonygists.name.ng",
+    "releaseItems": [
+      {
+        "id": "v-1-0-0-vpn-pro",
+        "appId": "vpn-pro",
+        "versionName": "1.0.0",
+        "versionCode": 1,
+        "releaseDate": "July 25, 2026",
+        "apkStoragePath": "apps/vpn-pro/apk/app.apk",
+        "apkDownloadUrl": "https://tonygists.com/apks/vpn-pro.apk",
+        "apkSize": "18.5 MB",
+        "whatsNew": "Official Release",
+        "changelog": "Official Release"
+      }
+    ],
+    "isFeatured": false,
+    "status": "published"
+  }
+}

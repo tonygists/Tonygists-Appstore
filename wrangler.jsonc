@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json.schemastore.org/wrangler.json",
+  "name": "tonygists-appstore",
+  "main": "worker.ts",
+  "compatibility_date": "2024-06-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tonygists_db",
+      "database_id": "72d464e5-75a6-4375-a039-d9a5083c69b7"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "APPS_BUCKET",
+      "bucket_name": "tonygists-apps"
+    },
+    {
+      "binding": "BUCKET",
+      "bucket_name": "tonygists-apps"
+    }
+  ],
+  "vars": {
+    "R2_PUBLIC_URL": "https://download.tonygists.name.ng"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Tonygists App Store",
+  "description": "An elegant, production-ready online marketplace for downloading Android APK applications developed by Tonygists and approved developers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

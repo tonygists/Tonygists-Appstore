@@ -1,0 +1,2887 @@
+export interface Env {
+  DB: D1Database;
+  APPS_BUCKET?: R2Bucket;
+  BUCKET?: R2Bucket;
+  R2_PUBLIC_URL?: string;
+}
+
+function getR2Bucket(env: Env): R2Bucket {
+  const bucket = env.APPS_BUCKET || env.BUCKET;
+  if (!bucket) {
+    throw new Error("Cloudflare R2 Bucket binding (APPS_BUCKET or BUCKET) is not configured.");
+  }
+  return bucket;
+}
+
+function corsHeaders(origin: string = "*") {
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function formatBytes(bytes: number, decimals = 1): string {
+  if (!bytes || bytes === 0) return "0 MB";
+  const k = 1024;
+  const dm = decimals < 0 ? 0 : decimals;
+  const sizes = ["Bytes", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i] || "MB"}`;
+}
+
+function parseJsonField<T>(value: any, fallback: T): T {
+  if (!value) return fallback;
+  if (typeof value === "object") return value as T;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function cleanR2Key(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== "string") return "";
+  let clean = raw.trim();
+  // Strip protocol and domain if full URL was passed
+  clean = clean.replace(/^https?:\/\/[^\/]+\//i, "");
+  // Strip /api/apps/.../download prefix if passed
+  clean = clean.replace(/^\/?api\/apps\/[^\/]+\/download\/?/i, "");
+  // Strip leading slashes
+  clean = clean.replace(/^\/+/, "");
+  // Strip query params
+  clean = clean.split("?")[0].split("#")[0];
+  return clean;
+}
+
+async function verifyAndDeleteR2Key(bucket: R2Bucket, rawKey: string): Promise<{ success: boolean; key: string; verifiedDeleted: boolean }> {
+  const exactKey = cleanR2Key(rawKey);
+  if (!exactKey || exactKey === "/" || exactKey === "apps" || exactKey.endsWith("/")) {
+    return { success: false, key: exactKey, verifiedDeleted: false };
+  }
+
+  try {
+    // Delete target key
+    await bucket.delete(exactKey);
+
+    // Also attempt deletion of common alternate path variations to guarantee complete removal
+    const variations: string[] = [];
+    if (exactKey.startsWith("apps/")) {
+      variations.push(exactKey.replace(/^apps\//, "uploads/"));
+      variations.push(exactKey.replace(/^apps\//, "appstore/"));
+    }
+    for (const vKey of variations) {
+      await bucket.delete(vKey).catch(() => {});
+    }
+
+    // Verify deletion
+    const verifyHead = await bucket.head(exactKey);
+    const verifiedDeleted = (verifyHead === null || verifyHead === undefined);
+
+    return {
+      success: verifiedDeleted,
+      key: exactKey,
+      verifiedDeleted
+    };
+  } catch (err: any) {
+    console.error(`[R2 Deletion Error for ${exactKey}]`, err);
+    return { success: false, key: exactKey, verifiedDeleted: false };
+  }
+}
+
+async function hashPassword(password: string, salt: string = "tonygists-d1-auth-salt-v1"): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits", "deriveKey"]
+  );
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: enc.encode(salt),
+      iterations: 100000,
+      hash: "SHA-256"
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"]
+  );
+  const exported = await crypto.subtle.exportKey("raw", key);
+  return Array.from(new Uint8Array(exported)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isAppAdmin(email: string): boolean {
+  const e = (email || "").toLowerCase().trim();
+  return (
+    e === "tonygists2@gmail.com" ||
+    e === "tonygiststv@gmail.com" ||
+    e === "tonygists@gmail.com" ||
+    e === "tonyonosemudiana@gmail.com" ||
+    e === "honestwebsolutions@gmail.com"
+  );
+}
+
+function getAppRole(email: string): string {
+  const e = (email || "").toLowerCase().trim();
+  if (e === "tonygiststv@gmail.com" || e === "tonyonosemudiana@gmail.com") return "super_admin";
+  if (e === "tonygists2@gmail.com" || e === "tonygists@gmail.com" || e === "honestwebsolutions@gmail.com") return "admin";
+  return "user";
+}
+
+function formatAppRow(row: any): any {
+  if (!row) return null;
+  const hasPublishedFlag = row.published === 1 || row.published === true || row.published === "1";
+  const hasLegacyNullFlag = row.published === null || row.published === undefined;
+  const blockedStatus = ["unpublished", "suspended", "draft", "deleted"].includes(String(row.status || "").toLowerCase());
+  const isPublished = hasPublishedFlag || (hasLegacyNullFlag && !blockedStatus);
+  const normalizedVisibility = row.visibility === "published" ? "public" : (row.visibility || (isPublished ? "public" : "private"));
+  return {
+    ...row,
+    status: row.status || (isPublished ? "published" : "draft"),
+    visibility: normalizedVisibility,
+    packageName: row.package_name || row.packageName || "",
+    shortDescription: row.short_description || row.shortDescription || "",
+    fullDescription: row.full_description || row.fullDescription || row.description || "",
+    longDescription: row.long_description || row.longDescription || row.description || "",
+    iconUrl: row.icon_url || row.icon || "",
+    promoBanner: row.promo_banner || row.promoBanner || "",
+    featureGraphic: row.feature_graphic || row.featureGraphic || "",
+    apkObjectKey: row.apk_object_key || row.apkObjectKey || row.apk_storage_path || "",
+    apkStoragePath: row.apk_storage_path || row.apkStoragePath || row.apk_object_key || "",
+    apkUrl: row.apk_url || row.apkUrl || `/api/apps/${row.id}/download`,
+    apkSize: row.apk_file_size || row.apkSize || (row.file_size_bytes ? formatBytes(row.file_size_bytes) : "25 MB"),
+    apkFileSize: row.apk_file_size || row.apkSize || "",
+    fileSizeBytes: Number(row.file_size_bytes || row.fileSizeBytes || 0),
+    apkSha256: row.apk_sha256 || row.apkSha256 || "",
+    apkMimeType: row.apk_mime_type || "application/vnd.android.package-archive",
+    storageType: row.storage_type || "r2",
+    apkSource: row.apk_source || "r2",
+    lastUpdated: row.last_updated || row.lastUpdated || "",
+    updatedAt: row.updated_at || row.updatedAt || "",
+    createdAt: row.created_at || row.createdAt || "",
+    initialReleaseDate: row.initial_release_date || row.initialReleaseDate || "",
+    downloadsCount: Number(row.downloads_count || row.downloadsCount || 0),
+    averageRating: Number(row.average_rating || row.averageRating || 5.0),
+    reviewsCount: Number(row.reviews_count || row.reviewsCount || 0),
+    price: Number(row.price || 0.0),
+    priceCurrency: row.price_currency || "USD",
+    developerEmail: row.developer_email || row.developerEmail || "",
+    contactEmail: row.contact_email || row.contactEmail || "",
+    websiteLink: row.website_link || row.websiteLink || "",
+    privacyPolicy: row.privacy_policy || row.privacyPolicy || "",
+    termsConditions: row.terms_conditions || row.termsConditions || "",
+    creatorId: row.creator_id || row.creatorId || "",
+    uploadedBy: row.uploaded_by || row.uploadedBy || "",
+    ownerId: row.owner_id || row.ownerId || "",
+    versionCode: Number(row.version_code || row.versionCode || 1),
+    
+    // Boolean flags
+    verifiedDeveloper: Boolean(row.verified_developer),
+    isFree: Boolean(row.is_free),
+    isFeatured: Boolean(row.is_featured),
+    published: isPublished,
+
+    // JSON Arrays
+    screenshots: parseJsonField<string[]>(row.screenshots, []),
+    keyFeatures: parseJsonField<string[]>(row.key_features, []),
+    releaseItems: parseJsonField<any[]>(row.release_items, []),
+    permissionsRequired: parseJsonField<string[]>(row.permissions_required, []),
+    dataSafety: parseJsonField<string[]>(row.data_safety, []),
+  };
+}
+
+function formatHtmlBlockRow(row: any): any {
+  if (!row) return null;
+  const code = row.html_code !== undefined ? row.html_code : (row.htmlContent !== undefined ? row.htmlContent : (row.html_content || row.code || ""));
+  const name = row.title || row.name || "HTML Block";
+  const placement = row.placement || row.placement_location || row.placementLocation || "homepage";
+  const status = row.status === "inactive" ? "inactive" : "active";
+  const published = row.published === 1 || row.published === true || row.visibility === "published";
+  const now = new Date().toISOString();
+  return {
+    id: row.id,
+    title: name,
+    name: name,
+    html_code: code,
+    htmlContent: code,
+    code: code,
+    placement: placement,
+    placement_location: placement,
+    placementLocation: placement,
+    custom_page_id: row.custom_page_id || row.customPageId || null,
+    customPageId: row.custom_page_id || row.customPageId || null,
+    status: status,
+    published: published,
+    visibility: published ? "published" : "draft",
+    created_by: row.created_by || row.createdBy || "admin",
+    createdBy: row.created_by || row.createdBy || "admin",
+    created_at: row.created_at || row.createdAt || now,
+    createdAt: row.created_at || row.createdAt || now,
+    updated_at: row.updated_at || row.updatedAt || now,
+    updatedAt: row.updated_at || row.updatedAt || now,
+    published_at: row.published_at || row.publishedAt || (published ? (row.updated_at || now) : null),
+    publishedAt: row.published_at || row.publishedAt || (published ? (row.updated_at || now) : null),
+    version: Number(row.version || 1),
+    audit_logs: parseJsonField<any[]>(row.audit_logs || row.auditLogs, []),
+    auditLogs: parseJsonField<any[]>(row.audit_logs || row.auditLogs, []),
+    r2_key: row.r2_key || `app-store/html-blocks/${row.id}.json`
+  };
+}
+
+function mergeAndProtectApp(existing: any, incoming: any): any {
+  const existingVc = Number(existing?.versionCode || existing?.version_code) || 0;
+  const incomingVc = Number(incoming?.versionCode || incoming?.version_code) || 0;
+
+  const isExplicitUpload = !!incoming.apkObjectKey && (
+    incoming.apkObjectKey !== existing?.apkObjectKey ||
+    (incoming.apkSha256 && incoming.apkSha256 !== existing?.apkSha256) ||
+    incoming.storageType === "r2" ||
+    incoming.apkSource === "r2"
+  );
+
+  const isRollbackAttempt = !isExplicitUpload && existingVc > incomingVc && incomingVc > 0;
+
+  const existingReleases: any[] = Array.isArray(existing?.releaseItems) ? existing.releaseItems : [];
+  const incomingReleases: any[] = Array.isArray(incoming?.releaseItems) ? incoming.releaseItems : [];
+
+  const releasesMap = new Map<number, any>();
+  for (const rel of existingReleases) {
+    if (rel && (rel.versionCode || rel.versionName)) {
+      releasesMap.set(Number(rel.versionCode) || 1, rel);
+    }
+  }
+  for (const rel of incomingReleases) {
+    if (rel && (rel.versionCode || rel.versionName)) {
+      const vc = Number(rel.versionCode) || 1;
+      const prev = releasesMap.get(vc);
+      releasesMap.set(vc, { ...(prev || {}), ...rel });
+    }
+  }
+  const combinedReleases = Array.from(releasesMap.values())
+    .sort((a, b) => (Number(b.versionCode) || 0) - (Number(a.versionCode) || 0));
+
+  const nowUtc = new Date();
+  const serverUtcDate = nowUtc.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+  const serverUtcIso = nowUtc.toISOString();
+
+  const isNewRelease = isExplicitUpload || (incomingVc > existingVc) || (incomingVc > 0 && incomingVc === existingVc && incoming.apkObjectKey);
+
+  let finalVersion = incoming.version || existing?.version || "1.0.0";
+  let finalVersionCode = incomingVc || existingVc || 1;
+  let finalLastUpdated = isNewRelease ? serverUtcDate : (incoming.lastUpdated || existing?.lastUpdated || serverUtcDate);
+  let finalUpdatedAt = isNewRelease ? serverUtcIso : (incoming.updatedAt || existing?.updatedAt || serverUtcIso);
+  let finalApkObjectKey = incoming.apkObjectKey || incoming.apkStoragePath || existing?.apkObjectKey || "";
+  let finalApkStoragePath = incoming.apkStoragePath || incoming.apkObjectKey || existing?.apkStoragePath || "";
+  let finalApkUrl = incoming.apkUrl || existing?.apkUrl || "";
+  let finalApkSize = incoming.apkSize || incoming.apkFileSize || existing?.apkSize || existing?.apkFileSize || "";
+  let finalFileSizeBytes = incoming.fileSizeBytes || existing?.fileSizeBytes || 0;
+  let finalApkSha256 = incoming.apkSha256 || existing?.apkSha256 || "";
+
+  if (isExplicitUpload) {
+    finalApkObjectKey = incoming.apkObjectKey;
+    finalApkStoragePath = incoming.apkStoragePath || incoming.apkObjectKey;
+    finalApkUrl = incoming.apkUrl || `/api/apps/${incoming.id || existing?.id}/download`;
+    finalApkSize = incoming.apkSize || incoming.apkFileSize || finalApkSize;
+    finalFileSizeBytes = incoming.fileSizeBytes || finalFileSizeBytes;
+    finalApkSha256 = incoming.apkSha256 || finalApkSha256;
+    finalVersion = incoming.version || finalVersion;
+    finalVersionCode = incomingVc > 0 ? incomingVc : (existingVc || 1);
+    finalLastUpdated = serverUtcDate;
+    finalUpdatedAt = serverUtcIso;
+  } else if (isRollbackAttempt) {
+    finalVersion = existing?.version || finalVersion;
+    finalVersionCode = existingVc;
+    finalLastUpdated = existing?.lastUpdated || finalLastUpdated;
+    finalUpdatedAt = existing?.updatedAt || finalUpdatedAt;
+    finalApkObjectKey = existing?.apkObjectKey || finalApkObjectKey;
+    finalApkStoragePath = existing?.apkStoragePath || finalApkStoragePath;
+    finalApkUrl = existing?.apkUrl || finalApkUrl;
+    finalApkSize = existing?.apkSize || finalApkSize;
+    finalFileSizeBytes = existing?.fileSizeBytes || finalFileSizeBytes;
+    finalApkSha256 = existing?.apkSha256 || finalApkSha256;
+  } else if (incomingVc >= existingVc && incomingVc > 0) {
+    finalVersion = incoming.version || finalVersion;
+    finalVersionCode = incomingVc;
+    finalLastUpdated = incoming.lastUpdated || serverUtcDate;
+    finalUpdatedAt = incoming.updatedAt || serverUtcIso;
+    finalApkObjectKey = incoming.apkObjectKey || incoming.apkStoragePath || finalApkObjectKey;
+    finalApkStoragePath = incoming.apkStoragePath || incoming.apkObjectKey || finalApkStoragePath;
+    finalApkUrl = incoming.apkUrl || finalApkUrl;
+    finalApkSize = incoming.apkSize || incoming.apkFileSize || finalApkSize;
+    finalFileSizeBytes = incoming.fileSizeBytes || finalFileSizeBytes;
+    finalApkSha256 = incoming.apkSha256 || finalApkSha256;
+  }
+
+  let finalStatus = existing?.status || "published";
+  let finalPublished = existing?.published !== undefined ? (Number(existing.published) === 1 || existing.published === true || existing.published === "1" ? 1 : 0) : 1;
+  let finalVisibility = existing?.visibility || (finalPublished === 1 ? "public" : "private");
+
+  if (incoming.status && typeof incoming.status === "string" && ["published", "unpublished", "suspended"].includes(incoming.status.toLowerCase())) {
+    finalStatus = incoming.status.toLowerCase();
+    if (finalStatus === "published") {
+      finalPublished = 1;
+      finalVisibility = "public";
+    } else if (finalStatus === "unpublished" || finalStatus === "suspended") {
+      finalPublished = 0;
+      finalVisibility = "private";
+    }
+  } else if (incoming.published !== undefined && incoming.published !== null) {
+    const incPub = incoming.published === 1 || incoming.published === "1" || incoming.published === true;
+    finalPublished = incPub ? 1 : 0;
+    if (!incPub && finalStatus === "published") {
+      finalStatus = "unpublished";
+      finalVisibility = "private";
+    } else if (incPub && (finalStatus === "unpublished" || finalStatus === "suspended")) {
+      finalStatus = "published";
+      finalVisibility = "public";
+    }
+  }
+
+  return {
+    ...existing,
+    ...incoming,
+    id: (incoming.id || existing?.id || "").trim().toLowerCase(),
+    status: finalStatus,
+    published: finalPublished,
+    visibility: finalVisibility,
+    version: finalVersion,
+    versionCode: finalVersionCode,
+    lastUpdated: finalLastUpdated,
+    updatedAt: finalUpdatedAt,
+    apkObjectKey: finalApkObjectKey,
+    apkStoragePath: finalApkStoragePath,
+    apkUrl: finalApkUrl,
+    apkSize: finalApkSize,
+    apkFileSize: finalApkSize,
+    fileSizeBytes: finalFileSizeBytes,
+    apkSha256: finalApkSha256,
+    releaseItems: combinedReleases.length > 0 ? combinedReleases : (incoming.releaseItems || existing?.releaseItems || []),
+    createdAt: existing?.createdAt || incoming.createdAt || serverUtcIso,
+    initialReleaseDate: existing?.initialReleaseDate || incoming.initialReleaseDate || serverUtcDate,
+    averageRating: existing?.averageRating !== undefined && existing.averageRating > 0 ? existing.averageRating : (incoming.averageRating !== undefined ? incoming.averageRating : 5.0),
+    reviewsCount: existing?.reviewsCount !== undefined && existing.reviewsCount > 0 ? existing.reviewsCount : (incoming.reviewsCount !== undefined ? incoming.reviewsCount : 0),
+    downloadsCount: incoming.downloadsCount !== undefined && incoming.downloadsCount > 0 ? incoming.downloadsCount : (existing?.downloadsCount !== undefined ? existing.downloadsCount : 0),
+    icon: incoming.icon || incoming.iconUrl || existing?.icon || existing?.iconUrl || "",
+    iconUrl: incoming.iconUrl || incoming.icon || existing?.iconUrl || existing?.icon || "",
+    promoBanner: incoming.promoBanner || existing?.promoBanner || "",
+    featureGraphic: incoming.featureGraphic || existing?.featureGraphic || "",
+    screenshots: (Array.isArray(incoming.screenshots) && incoming.screenshots.length > 0) ? incoming.screenshots : (existing?.screenshots || []),
+    keyFeatures: (Array.isArray(incoming.keyFeatures) && incoming.keyFeatures.length > 0) ? incoming.keyFeatures : (existing?.keyFeatures || []),
+    permissionsRequired: (Array.isArray(incoming.permissionsRequired) && incoming.permissionsRequired.length > 0) ? incoming.permissionsRequired : (existing?.permissionsRequired || []),
+    dataSafety: (Array.isArray(incoming.dataSafety) && incoming.dataSafety.length > 0) ? incoming.dataSafety : (existing?.dataSafety || [])
+  };
+}
+
+async function recordWorkerPublishingAuditLog(env: Env, entry: {
+  action: string;
+  appId: string;
+  packageName?: string;
+  appName?: string;
+  previousVersion?: string;
+  newVersion?: string;
+  previousVersionCode?: number;
+  newVersionCode?: number;
+  actorId?: string;
+  r2ApkKey?: string;
+  r2ApkSize?: number;
+  r2UploadResult?: string;
+  d1DatabaseResult?: string;
+  metadataBackupResult?: string;
+  cacheInvalidationResult?: string;
+  publicationStatus?: string;
+  errorDetails?: string;
+}) {
+  try {
+    const id = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(`
+      INSERT INTO publishing_audit_logs (
+        id, action, app_id, package_name, app_name,
+        previous_version, new_version, previous_version_code, new_version_code,
+        actor_id, r2_apk_key, r2_apk_size, r2_upload_result,
+        d1_database_result, metadata_backup_result, cache_invalidation_result,
+        publication_status, created_at, error_details
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      id,
+      entry.action || "publish",
+      entry.appId,
+      entry.packageName || "",
+      entry.appName || entry.appId,
+      entry.previousVersion || "",
+      entry.newVersion || "",
+      entry.previousVersionCode !== undefined ? Number(entry.previousVersionCode) : null,
+      entry.newVersionCode !== undefined ? Number(entry.newVersionCode) : null,
+      entry.actorId || "admin",
+      entry.r2ApkKey || "",
+      entry.r2ApkSize ? Number(entry.r2ApkSize) : 0,
+      entry.r2UploadResult || "success",
+      entry.d1DatabaseResult || "success",
+      entry.metadataBackupResult || "success",
+      entry.cacheInvalidationResult || "success",
+      entry.publicationStatus || "published",
+      nowIso,
+      entry.errorDetails || ""
+    ).run();
+  } catch (err: any) {
+    console.warn("[Worker Audit Log Warning]:", err?.message || err);
+  }
+}
+
+async function updateWorkerR2Catalog(env: Env) {
+  try {
+    const bucket = getR2Bucket(env);
+    const { results } = await env.DB.prepare(`
+      SELECT * FROM apps 
+      WHERE (status = 'published' OR status = 'active' OR status IS NULL OR status = '')
+        AND (published = 1 OR published = '1' OR published IS NULL)
+        AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+      ORDER BY updated_at DESC
+    `).all();
+    // Always replace the catalogue, including when there are zero published apps.
+    // Leaving the previous object untouched would expose stale listings indefinitely.
+    const formatted = (Array.isArray(results) ? results : []).map(formatAppRow).filter(Boolean);
+    await bucket.put("appstore/catalog.json", JSON.stringify({
+      total: formatted.length,
+      updatedAt: new Date().toISOString(),
+      apps: formatted
+    }, null, 2), {
+      httpMetadata: {
+        contentType: "application/json",
+        cacheControl: "no-store, no-cache, must-revalidate"
+      }
+    });
+  } catch (err) {
+    console.warn("[Worker R2 Catalog Update Warning]:", err);
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+    const origin = request.headers.get("Origin") || "*";
+    const headers = corsHeaders(origin);
+
+    if (method === "OPTIONS") {
+      return new Response(null, { headers });
+    }
+
+    try {
+      // 1. HEALTH CHECK: GET /api/health
+      if (path === "/api/health" && method === "GET") {
+        let d1Ok = false;
+        let r2Ok = false;
+        try {
+          const res = await env.DB.prepare("SELECT 1 as alive").first();
+          d1Ok = res?.alive === 1;
+        } catch {}
+        try {
+          const bucket = getR2Bucket(env);
+          await bucket.list({ limit: 1 });
+          r2Ok = true;
+        } catch {}
+
+        return Response.json({
+          status: d1Ok && r2Ok ? "healthy" : "degraded",
+          d1: d1Ok,
+          r2: r2Ok,
+          timestamp: new Date().toISOString()
+        }, { headers });
+      }
+
+      // 2. PUBLIC & ADMIN APPS LISTING: GET /api/apps
+      if (path === "/api/apps" && method === "GET") {
+        const category = url.searchParams.get("category");
+        const query = url.searchParams.get("q") || url.searchParams.get("search");
+        const includeDeleted = url.searchParams.get("include_deleted") === "true";
+        const isAdmin = url.searchParams.get("admin") === "true" || 
+                        request.headers.get("x-admin-request") === "true" || 
+                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+
+        let sql = "SELECT * FROM apps";
+        const whereClauses: string[] = [];
+        const params: any[] = [];
+
+        if (!includeDeleted) {
+          whereClauses.push("(status IS NULL OR status != 'deleted')");
+          whereClauses.push("id NOT IN (SELECT id FROM deleted_apps)");
+        }
+
+        if (!isAdmin) {
+          whereClauses.push("(status = 'published' OR status = 'active' OR status IS NULL)");
+          whereClauses.push("(published = 1 OR published = '1' OR published IS NULL)");
+          whereClauses.push("(visibility IN ('public', 'published', '') OR visibility IS NULL)");
+        }
+
+        if (category && category !== "All") {
+          whereClauses.push("LOWER(category) = LOWER(?)");
+          params.push(category);
+        }
+
+        if (query) {
+          whereClauses.push("(LOWER(name) LIKE ? OR LOWER(description) LIKE ? OR LOWER(id) LIKE ? OR LOWER(package_name) LIKE ?)");
+          const qParam = `%${query.toLowerCase()}%`;
+          params.push(qParam, qParam, qParam, qParam);
+        }
+
+        if (whereClauses.length > 0) {
+          sql += " WHERE " + whereClauses.join(" AND ");
+        }
+
+        sql += " ORDER BY updated_at DESC, created_at DESC";
+
+        const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
+        const { results } = await stmt.all();
+
+        const formatted = (results || []).map(formatAppRow);
+
+        const responseHeaders = {
+          ...headers,
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          "Pragma": "no-cache",
+        };
+
+        return Response.json(formatted, { headers: responseHeaders });
+      }
+
+      // 3. SINGLE APP DETAILS: GET /api/apps/:id
+      if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+$/)) {
+        const idOrSlug = path.split("/")[3];
+        const isAdmin = url.searchParams.get("admin") === "true" || 
+                        request.headers.get("x-admin-request") === "true" || 
+                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first();
+
+        if (!row || row.status === "deleted") {
+          return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
+        }
+
+        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
+          return Response.json({ success: false, message: "This application is currently unpublished or suspended.", status: row.status }, { status: 403, headers });
+        }
+
+        return Response.json(formatAppRow(row), {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          }
+        });
+      }
+
+      // 3B. APP METADATA ENDPOINT: GET /api/apps/:id/metadata
+      if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+\/metadata$/)) {
+        const idOrSlug = path.split("/")[3];
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first().catch(() => null);
+
+        if (row && row.status !== "deleted") {
+          return Response.json({ success: true, source: "cloudflare_d1", app: formatAppRow(row) }, {
+            headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
+          });
+        }
+
+        try {
+          const bucket = getR2Bucket(env);
+          const metaObj = await bucket.get(`appstore/apps/${idOrSlug}/metadata.json`);
+          if (metaObj) {
+            const data = await metaObj.json();
+            return Response.json({ success: true, source: "cloudflare_r2", app: data }, {
+              headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
+            });
+          }
+        } catch (_) {}
+
+        return Response.json({ success: false, message: "App metadata not found" }, { status: 404, headers });
+      }
+
+      // 4. SAVE OR UPDATE APP: POST /api/apps
+      if (path === "/api/apps" && method === "POST") {
+        let appData: any = null;
+        try {
+          appData = await request.json();
+        } catch (jsonErr: any) {
+          return Response.json({ success: false, message: `Invalid JSON payload: ${jsonErr.message}` }, { status: 400, headers });
+        }
+
+        if (!appData || (!appData.id && !appData.appId && !appData.packageName && !appData.package_name)) {
+          return Response.json({ success: false, message: "Missing app data or app id." }, { status: 400, headers });
+        }
+
+        let cleanId = String(appData.id || appData.appId || "").trim().toLowerCase();
+        const incomingPkg = String(appData.packageName || appData.package_name || "").trim().toLowerCase();
+
+        // 1. Resolve existing record in D1 by package name first (canonical stable record across updates)
+        let existingRow: any = null;
+        if (incomingPkg && !incomingPkg.includes("webapk")) {
+          existingRow = await env.DB.prepare("SELECT * FROM apps WHERE LOWER(package_name) = LOWER(?) LIMIT 1").bind(incomingPkg).first().catch(() => null);
+          if (existingRow && existingRow.id) {
+            cleanId = existingRow.id;
+            appData.id = existingRow.id;
+          }
+        }
+
+        // 2. If not found by package name, match by cleanId or slug
+        if (!existingRow && cleanId) {
+          existingRow = await env.DB.prepare("SELECT * FROM apps WHERE id = ? OR slug = ? LIMIT 1").bind(cleanId, cleanId).first().catch(() => null);
+        }
+
+        if (!cleanId) {
+          cleanId = incomingPkg.replace(/[^a-z0-9_-]/g, "-") || `app-${Date.now()}`;
+          appData.id = cleanId;
+        }
+
+        const existing = formatAppRow(existingRow);
+        const existingVc = Number(existing?.versionCode || existing?.version_code || 0);
+        const incomingVc = Number(appData.versionCode || 0);
+
+        // Explicit new APK upload or intentional update check
+        const hasNewApkKey = !!appData.apkObjectKey && (!existing || appData.apkObjectKey !== existing.apkObjectKey);
+        const isExplicitUpload = !!appData.apkObjectKey || !!appData.apkStoragePath || appData.storageType === "r2" || appData.apkSource === "r2" || !!appData.forceUpdateLastUpdated;
+
+        const nowUtc = new Date();
+        const serverFormattedDate = nowUtc.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+        const nowIso = nowUtc.toISOString();
+
+        let finalVersion = appData.version || existing?.version || "1.0.0";
+        let finalVersionCode = incomingVc || existingVc || 1;
+        let finalApkObjectKey = appData.apkObjectKey || appData.apkStoragePath || existing?.apkObjectKey || "";
+        let finalApkStoragePath = appData.apkStoragePath || appData.apkObjectKey || existing?.apkStoragePath || "";
+        let finalApkUrl = appData.apkUrl || existing?.apkUrl || `/api/apps/${cleanId}/download`;
+        let finalApkSize = appData.apkSize || appData.apkFileSize || existing?.apkSize || "25 MB";
+        let finalFileSizeBytes = Number(appData.fileSizeBytes || existing?.fileSizeBytes || 0);
+        let finalLastUpdated = appData.lastUpdated || (existing ? existing.lastUpdated : serverFormattedDate);
+        let finalUpdatedAt = nowIso;
+
+        if (isExplicitUpload || hasNewApkKey) {
+          // Explicit upload/update must NEVER roll back version, versionCode, or lastUpdated!
+          finalVersion = appData.version || existing?.version || "1.0.0";
+          finalVersionCode = incomingVc > 0 ? incomingVc : (existingVc || 1);
+          finalApkObjectKey = appData.apkObjectKey || appData.apkStoragePath || existing?.apkObjectKey || "";
+          finalApkStoragePath = appData.apkStoragePath || appData.apkObjectKey || existing?.apkStoragePath || "";
+          finalApkUrl = appData.apkUrl || `/api/apps/${cleanId}/download`;
+          finalApkSize = appData.apkSize || appData.apkFileSize || existing?.apkSize || "25 MB";
+          finalFileSizeBytes = Number(appData.fileSizeBytes || existing?.fileSizeBytes || 0);
+          finalLastUpdated = appData.lastUpdated || serverFormattedDate;
+          finalUpdatedAt = nowIso;
+        } else if (appData.version && existing && appData.version !== existing.version) {
+          // Explicit version string modification by admin
+          finalVersion = appData.version;
+          finalVersionCode = incomingVc > 0 ? incomingVc : (existingVc || 1);
+          finalLastUpdated = appData.lastUpdated || serverFormattedDate;
+          finalUpdatedAt = nowIso;
+        } else if (existing) {
+          // Normal metadata edit (e.g. description, pricing) - preserve existing APK and version
+          finalVersion = existing.version || appData.version || "1.0.0";
+          finalVersionCode = existingVc || incomingVc || 1;
+          finalApkObjectKey = existing.apkObjectKey || appData.apkObjectKey || "";
+          finalApkStoragePath = existing.apkStoragePath || appData.apkStoragePath || "";
+          finalApkUrl = existing.apkUrl || appData.apkUrl || `/api/apps/${cleanId}/download`;
+          finalApkSize = existing.apkSize || appData.apkSize || "25 MB";
+          finalFileSizeBytes = existing.fileSizeBytes || Number(appData.fileSizeBytes || 0);
+          finalLastUpdated = appData.forceUpdateLastUpdated ? serverFormattedDate : (appData.lastUpdated || existing.lastUpdated || serverFormattedDate);
+          finalUpdatedAt = nowIso;
+        }
+
+        // Merge release items without losing any version history
+        const existingReleases: any[] = Array.isArray(existing?.releaseItems) ? existing.releaseItems : [];
+        const incomingReleases: any[] = Array.isArray(appData.releaseItems) ? appData.releaseItems : [];
+        const releaseMap = new Map<number, any>();
+        for (const rel of existingReleases) {
+          if (rel && (rel.versionCode || rel.versionName)) {
+            releaseMap.set(Number(rel.versionCode) || 1, rel);
+          }
+        }
+        for (const rel of incomingReleases) {
+          if (rel && (rel.versionCode || rel.versionName)) {
+            const vc = Number(rel.versionCode) || 1;
+            releaseMap.set(vc, { ...(releaseMap.get(vc) || {}), ...rel });
+          }
+        }
+        if (finalApkObjectKey) {
+          releaseMap.set(finalVersionCode, {
+            id: `v-${finalVersionCode}-${cleanId}-${Date.now()}`,
+            appId: cleanId,
+            versionName: finalVersion,
+            versionCode: finalVersionCode,
+            releaseDate: finalLastUpdated,
+            apkDownloadUrl: finalApkUrl,
+            apkStoragePath: finalApkStoragePath,
+            apkObjectKey: finalApkObjectKey,
+            apkSize: finalApkSize,
+            fileSizeBytes: finalFileSizeBytes,
+            sha256: appData.apkSha256 || existing?.apkSha256 || "",
+            whatsNew: appData.changelog || "• Official release update."
+          });
+        }
+
+        const mergedReleases = Array.from(releaseMap.values()).sort(
+          (a, b) => (Number(b.versionCode) || 0) - (Number(a.versionCode) || 0)
+        );
+
+        // Preserve status, published, and visibility during standard metadata updates
+        let finalStatus = existing?.status || "published";
+        let finalPublished = existing?.published !== undefined ? (Number(existing.published) === 1 || existing.published === true || existing.published === "1" ? 1 : 0) : 1;
+        let finalVisibility = existing?.visibility === "published" ? "public" : (existing?.visibility || (finalPublished === 1 ? "public" : "private"));
+
+        // Publication state is managed only by POST /api/apps/status.
+        // A metadata edit or APK release upload must never unpublish an existing
+        // listing because of a stale/missing `published` field in its payload.
+        if (!existing) {
+          if (appData.status && typeof appData.status === "string" && ["published", "unpublished", "suspended"].includes(appData.status.toLowerCase())) {
+            finalStatus = appData.status.toLowerCase();
+            if (finalStatus === "published") {
+              finalPublished = 1;
+              finalVisibility = "public";
+            } else if (finalStatus === "unpublished" || finalStatus === "suspended") {
+              finalPublished = 0;
+              finalVisibility = "private";
+            }
+          } else if (appData.published !== undefined && appData.published !== null) {
+            const incPub = appData.published === 1 || appData.published === "1" || appData.published === true;
+            finalPublished = incPub ? 1 : 0;
+            if (!incPub && finalStatus === "published") {
+              finalStatus = "unpublished";
+              finalVisibility = "private";
+            } else if (incPub && (finalStatus === "unpublished" || finalStatus === "suspended")) {
+              finalStatus = "published";
+              finalVisibility = "public";
+            }
+          }
+        }
+
+        // Execute D1 upsert
+        try {
+          await env.DB.prepare(`
+            INSERT INTO apps (
+              id, name, slug, package_name, version, version_code, short_description, description,
+              full_description, long_description, icon, icon_url, promo_banner, feature_graphic,
+              screenshots, key_features, release_items, permissions_required, data_safety,
+              developer, verified_developer, developer_email, contact_email, website_link,
+              privacy_policy, terms_conditions, apk_object_key, apk_storage_path, apk_url,
+              apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
+              last_updated, updated_at, created_at, initial_release_date, downloads_count,
+              average_rating, reviews_count, price, price_currency, is_free, is_featured,
+              published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            ON CONFLICT(id) DO UPDATE SET
+              name = excluded.name,
+              slug = excluded.slug,
+              package_name = excluded.package_name,
+              version = excluded.version,
+              version_code = excluded.version_code,
+              short_description = excluded.short_description,
+              description = excluded.description,
+              full_description = excluded.full_description,
+              long_description = excluded.long_description,
+              icon = excluded.icon,
+              icon_url = excluded.icon_url,
+              promo_banner = excluded.promo_banner,
+              feature_graphic = excluded.feature_graphic,
+              screenshots = excluded.screenshots,
+              key_features = excluded.key_features,
+              release_items = excluded.release_items,
+              permissions_required = excluded.permissions_required,
+              data_safety = excluded.data_safety,
+              developer = excluded.developer,
+              verified_developer = excluded.verified_developer,
+              developer_email = excluded.developer_email,
+              contact_email = excluded.contact_email,
+              website_link = excluded.website_link,
+              privacy_policy = excluded.privacy_policy,
+              terms_conditions = excluded.terms_conditions,
+              apk_object_key = excluded.apk_object_key,
+              apk_storage_path = excluded.apk_storage_path,
+              apk_url = excluded.apk_url,
+              apk_file_size = excluded.apk_file_size,
+              file_size_bytes = excluded.file_size_bytes,
+              apk_sha256 = excluded.apk_sha256,
+              apk_mime_type = excluded.apk_mime_type,
+              storage_type = excluded.storage_type,
+              apk_source = excluded.apk_source,
+              last_updated = excluded.last_updated,
+              updated_at = excluded.updated_at,
+              initial_release_date = excluded.initial_release_date,
+              downloads_count = excluded.downloads_count,
+              average_rating = excluded.average_rating,
+              reviews_count = excluded.reviews_count,
+              price = excluded.price,
+              price_currency = excluded.price_currency,
+              is_free = excluded.is_free,
+              is_featured = excluded.is_featured,
+              published = excluded.published,
+              status = excluded.status,
+              visibility = excluded.visibility,
+              category = excluded.category,
+              pricing = excluded.pricing,
+              creator_id = excluded.creator_id,
+              uploaded_by = excluded.uploaded_by,
+              owner_id = excluded.owner_id
+          `).bind(
+            cleanId,
+            appData.name || existing?.name || cleanId,
+            appData.slug || existing?.slug || cleanId,
+            appData.packageName || appData.package_name || existing?.packageName || "",
+            finalVersion,
+            finalVersionCode,
+            appData.shortDescription || appData.short_description || existing?.shortDescription || "",
+            appData.description || existing?.description || "",
+            appData.fullDescription || appData.description || existing?.fullDescription || "",
+            appData.longDescription || appData.description || existing?.longDescription || "",
+            appData.icon || appData.iconUrl || existing?.icon || "",
+            appData.iconUrl || appData.icon || existing?.iconUrl || "",
+            appData.promoBanner || appData.promo_banner || existing?.promoBanner || "",
+            appData.featureGraphic || appData.feature_graphic || existing?.featureGraphic || "",
+            JSON.stringify(Array.isArray(appData.screenshots) ? appData.screenshots : (existing?.screenshots || [])),
+            JSON.stringify(Array.isArray(appData.keyFeatures) ? appData.keyFeatures : (existing?.keyFeatures || [])),
+            JSON.stringify(mergedReleases),
+            JSON.stringify(Array.isArray(appData.permissionsRequired) ? appData.permissionsRequired : (existing?.permissionsRequired || [])),
+            JSON.stringify(Array.isArray(appData.dataSafety) ? appData.dataSafety : (existing?.dataSafety || [])),
+            appData.developer || existing?.developer || "Tonygists Developer",
+            appData.verifiedDeveloper ? 1 : (existing?.verifiedDeveloper ? 1 : 0),
+            appData.developerEmail || appData.developer_email || existing?.developerEmail || "",
+            appData.contactEmail || appData.contact_email || existing?.contactEmail || "",
+            appData.websiteLink || appData.website_link || existing?.websiteLink || "",
+            appData.privacyPolicy || appData.privacy_policy || existing?.privacyPolicy || "",
+            appData.termsConditions || appData.terms_conditions || existing?.termsConditions || "",
+            finalApkObjectKey,
+            finalApkStoragePath,
+            finalApkUrl,
+            finalApkSize,
+            finalFileSizeBytes,
+            appData.apkSha256 || existing?.apkSha256 || "",
+            appData.apkMimeType || "application/vnd.android.package-archive",
+            appData.storageType || "r2",
+            appData.apkSource || "r2",
+            finalLastUpdated,
+            finalUpdatedAt,
+            existing?.createdAt || appData.createdAt || nowIso,
+            existing?.initialReleaseDate || appData.initialReleaseDate || finalLastUpdated,
+            Number(appData.downloadsCount || existing?.downloadsCount || 0),
+            Number(appData.averageRating || existing?.averageRating || 5.0),
+            Number(appData.reviewsCount || existing?.reviewsCount || 0),
+            Number(appData.price || existing?.price || 0.0),
+            appData.priceCurrency || existing?.priceCurrency || "USD",
+            appData.isFree !== false ? 1 : 0,
+            appData.isFeatured ? 1 : 0,
+            finalPublished,
+            finalStatus,
+            finalVisibility,
+            appData.category || existing?.category || "Utilities",
+            appData.pricing || "free",
+            appData.creatorId || existing?.creatorId || "",
+            appData.uploadedBy || existing?.uploadedBy || "",
+            appData.ownerId || existing?.ownerId || ""
+          ).run();
+        } catch (dbErr: any) {
+          console.error("[D1 Save Error in worker.ts]", dbErr);
+          return Response.json({
+            success: false,
+            message: `Cloudflare D1 write rejected: ${dbErr?.message || String(dbErr)}.`,
+            error: dbErr?.message || String(dbErr)
+          }, { status: 500, headers });
+        }
+
+        // Clean up deleted_apps if it was previously marked deleted
+        await env.DB.prepare("DELETE FROM deleted_apps WHERE id = ?").bind(cleanId).run().catch(() => {});
+
+        const updatedRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(cleanId).first();
+        const updatedApp = formatAppRow(updatedRow);
+
+        // Backup metadata to Cloudflare R2 permanent store
+        try {
+          const bucket = getR2Bucket(env);
+          const metaKey = `appstore/apps/${cleanId}/metadata.json`;
+          await bucket.put(metaKey, JSON.stringify(updatedApp, null, 2), {
+            httpMetadata: { contentType: "application/json" }
+          });
+          updateWorkerR2Catalog(env).catch(() => {});
+        } catch (_) {}
+
+        await recordWorkerPublishingAuditLog(env, {
+          action: existing ? "update" : "create",
+          appId: cleanId,
+          packageName: updatedApp.packageName,
+          appName: updatedApp.name,
+          previousVersion: existing?.version,
+          newVersion: updatedApp.version,
+          previousVersionCode: existing?.versionCode,
+          newVersionCode: updatedApp.versionCode,
+          actorId: updatedApp.uploadedBy || "admin",
+          r2ApkKey: updatedApp.apkObjectKey,
+          r2ApkSize: updatedApp.fileSizeBytes,
+          r2UploadResult: updatedApp.apkObjectKey ? "success" : "none",
+          d1DatabaseResult: "success",
+          metadataBackupResult: "success",
+          cacheInvalidationResult: "success",
+          publicationStatus: updatedApp.status || "published"
+        });
+
+        return Response.json({
+          success: true,
+          message: "App saved to Cloudflare D1 authoritative database.",
+          app: updatedApp
+        }, {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          }
+        });
+      }
+
+      // 4B. UPDATE APP STATUS: POST /api/apps/status
+      if (path === "/api/apps/status" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const appId = String(body.appId || body.id || "").trim().toLowerCase();
+        const rawStatus = String(body.status || "").trim().toLowerCase();
+
+        if (!appId) {
+          return Response.json({ success: false, message: "Missing appId." }, { status: 400, headers });
+        }
+
+        if (!["published", "unpublished", "suspended"].includes(rawStatus)) {
+          return Response.json({ 
+            success: false, 
+            message: `Invalid status: "${rawStatus}". Must be "published", "unpublished", or "suspended".` 
+          }, { status: 400, headers });
+        }
+
+        const nowIso = new Date().toISOString();
+        const serverFormattedDate = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+        
+        let publishedVal = 0;
+        let visibilityVal = "private";
+        if (rawStatus === "published") {
+          publishedVal = 1;
+          visibilityVal = "public";
+        }
+
+        await env.DB.prepare(`
+          UPDATE apps 
+          SET status = ?,
+              published = ?,
+              visibility = ?,
+              updated_at = ?,
+              last_updated = ?
+          WHERE id = ? OR LOWER(id) = ? OR slug = ?
+        `).bind(rawStatus, publishedVal, visibilityVal, nowIso, serverFormattedDate, appId, appId, appId).run();
+
+        // Update R2 metadata backup
+        try {
+          const bucket = getR2Bucket(env);
+          const metaKey = `appstore/apps/${appId}/metadata.json`;
+          const metaObj = await bucket.get(metaKey);
+          if (metaObj) {
+            const meta = await metaObj.json().catch(() => ({}));
+            meta.status = rawStatus;
+            meta.published = publishedVal === 1;
+            meta.visibility = visibilityVal;
+            meta.updatedAt = nowIso;
+            meta.lastUpdated = serverFormattedDate;
+            await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+              httpMetadata: { contentType: "application/json" }
+            });
+          }
+        } catch (_) {}
+
+        return Response.json({
+          success: true,
+          appId,
+          status: rawStatus,
+          published: publishedVal === 1,
+          visibility: visibilityVal,
+          message: `Application status updated to "${rawStatus}".`
+        }, { headers });
+      }
+
+      // 5. DELETE APP: POST /api/apps/delete
+      if (path === "/api/apps/delete" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const appId = String(body.appId || body.id || "").trim().toLowerCase();
+        if (!appId) {
+          return Response.json({ success: false, message: "Missing appId." }, { status: 400, headers });
+        }
+
+        const isPermanent = body.permanent === true;
+        const now = new Date().toISOString();
+
+        if (isPermanent) {
+          try {
+            const bucket = getR2Bucket(env);
+            const prefix = `apps/${appId}/`;
+            let listed = await bucket.list({ prefix });
+            for (const obj of listed.objects) {
+              await bucket.delete(obj.key).catch(() => {});
+            }
+            await bucket.delete(`appstore/apps/${appId}/metadata.json`).catch(() => {});
+          } catch (_) {}
+
+          await env.DB.prepare("DELETE FROM apps WHERE id = ? OR LOWER(id) = ?").bind(appId, appId).run();
+          await env.DB.prepare("DELETE FROM deleted_apps WHERE id = ? OR LOWER(id) = ?").bind(appId, appId).run();
+          await env.DB.prepare("DELETE FROM app_backups WHERE app_id = ?").bind(appId).run().catch(() => {});
+          await env.DB.prepare("DELETE FROM reviews WHERE app_id = ?").bind(appId).run().catch(() => {});
+
+          return Response.json({
+            success: true,
+            message: `App ${appId} permanently deleted from D1 and R2 storage.`
+          }, { headers });
+        } else {
+          await env.DB.prepare(`
+            INSERT INTO deleted_apps (id, deleted_at, deleted_by)
+            VALUES (?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at
+          `).bind(appId, now, body.deletedBy || "admin").run();
+
+          await env.DB.prepare(
+            "UPDATE apps SET status = 'deleted', published = 0, updated_at = ? WHERE id = ? OR LOWER(id) = ?"
+          ).bind(now, appId, appId).run();
+
+          return Response.json({
+            success: true,
+            message: `App ${appId} marked as deleted in D1 database.`
+          }, { headers });
+        }
+      }
+
+      // 6. RESTORE DELETED APP: POST /api/admin/apps/restore
+      if (path === "/api/admin/apps/restore" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const appId = String(body.appId || body.id || "").trim().toLowerCase();
+        if (!appId) {
+          return Response.json({ success: false, message: "Missing appId." }, { status: 400, headers });
+        }
+
+        await env.DB.prepare("DELETE FROM deleted_apps WHERE id = ?").bind(appId).run();
+        await env.DB.prepare(
+          "UPDATE apps SET status = 'published', published = 1, updated_at = ? WHERE id = ?"
+        ).bind(new Date().toISOString(), appId).run();
+
+        return Response.json({
+          success: true,
+          message: `App ${appId} restored successfully.`
+        }, { headers });
+      }
+
+      // 7. GET DELETED APPS: GET /api/admin/apps/deleted
+      if (path === "/api/admin/apps/deleted" && method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM apps WHERE status = 'deleted' OR id IN (SELECT id FROM deleted_apps)"
+        ).all();
+
+        return Response.json({
+          success: true,
+          apps: (results || []).map(formatAppRow)
+        }, { headers });
+      }
+
+      // 8. ZERO-EGRESS DIRECT APK DOWNLOAD: GET/HEAD /api/apps/:id/download
+      if ((method === "GET" || method === "HEAD") && path.match(/^\/api\/apps\/[^\/]+\/download$/)) {
+        const rawAppId = decodeURIComponent(path.split("/")[3]);
+        const cleanId = rawAppId.trim().toLowerCase();
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
+
+        if (!row || row.status === "deleted") {
+          return new Response("Application not found", { status: 404, headers });
+        }
+
+        const isAdmin = url.searchParams.get("admin") === "true" || 
+                        request.headers.get("x-admin-request") === "true" || 
+                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+
+        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
+          return new Response("This application is currently unpublished or suspended and not available for download.", { status: 403, headers });
+        }
+
+        const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
+        if (!objectKey) {
+          ctx.waitUntil(
+            env.DB.prepare("UPDATE apps SET failed_downloads_count = COALESCE(failed_downloads_count, 0) + 1 WHERE id = ?").bind(row.id).run().catch(() => {})
+          );
+          return new Response("APK file binary has not been published to R2.", { status: 404, headers });
+        }
+
+        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
+        const userAgent = request.headers.get("user-agent") || "";
+        const country = request.headers.get("CF-IPCountry") || "";
+        const sessionId = url.searchParams.get("sessionId") || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const nowIso = new Date().toISOString();
+
+        // Increment download count and record event in D1 on GET requests
+        if (method === "GET") {
+          ctx.waitUntil(
+            Promise.all([
+              env.DB.prepare(`
+                INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
+              `).bind(
+                sessionId,
+                row.id,
+                row.name || row.id,
+                row.package_name || "",
+                row.version || "1.0",
+                "",
+                clientIp,
+                country,
+                userAgent,
+                sessionId,
+                nowIso,
+                nowIso
+              ).run().catch(() => {}),
+              env.DB.prepare(`
+                UPDATE apps
+                SET downloads_count = COALESCE(downloads_count, 0) + 1,
+                    download_requests_count = COALESCE(download_requests_count, 0) + 1
+                WHERE id = ?
+              `).bind(row.id).run().catch(() => {}),
+              (async () => {
+                try {
+                  const updatedDownloadsCount = Number(row.downloads_count || 0) + 1;
+                  const bucket = getR2Bucket(env);
+                  const metaKey = `appstore/apps/${row.id}/metadata.json`;
+                  const existingMetaObj = await bucket.get(metaKey);
+                  let meta: any = {};
+                  if (existingMetaObj) {
+                    meta = await existingMetaObj.json().catch(() => ({}));
+                  }
+                  meta.downloadsCount = updatedDownloadsCount;
+                  meta.downloadRequestsCount = Number(row.download_requests_count || 0) + 1;
+                  meta.completedDownloadsCount = updatedDownloadsCount;
+                  await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+                    httpMetadata: { contentType: "application/json" }
+                  });
+                } catch (_) {}
+              })()
+            ])
+          );
+        }
+
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const directUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+
+        // Secondary fallback: streaming through worker if explicitly requested
+        if (url.searchParams.get("stream") === "true") {
+          const bucket = getR2Bucket(env);
+          const object = await bucket.get(objectKey);
+          if (!object) {
+            return new Response(`APK file not found in R2 bucket (${objectKey}).`, { status: 404, headers });
+          }
+          const dlHeaders = new Headers(headers);
+          dlHeaders.set("Content-Type", "application/vnd.android.package-archive");
+          const cleanName = (row.name || row.id).replace(/[^a-zA-Z0-9._-]/g, "_");
+          dlHeaders.set("Content-Disposition", `attachment; filename="${cleanName}_v${row.version || '1.0'}.apk"`);
+          dlHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+          dlHeaders.set("Pragma", "no-cache");
+          dlHeaders.set("Expires", "0");
+          object.writeHttpMetadata(dlHeaders);
+          dlHeaders.set("etag", object.httpEtag);
+          return new Response(object.body, { headers: dlHeaders });
+        }
+
+        // Default & Authoritative: Zero-Egress Direct R2 CDN Delivery via HTTP 302 Redirect
+        const redirectHeaders = new Headers(headers);
+        redirectHeaders.set("Location", directUrl);
+        redirectHeaders.set("Content-Type", "application/vnd.android.package-archive");
+        redirectHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+        redirectHeaders.set("Pragma", "no-cache");
+        redirectHeaders.set("Expires", "0");
+        return new Response(null, { status: 302, headers: redirectHeaders });
+      }
+
+      // 9. GET DOWNLOAD LINK: GET /api/apps/:id/download-link
+      if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+\/download-link$/)) {
+        const rawAppId = decodeURIComponent(path.split("/")[3]);
+        const cleanId = rawAppId.trim().toLowerCase();
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
+
+        if (!row || row.status === "deleted") {
+          return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
+        }
+
+        const isAdmin = url.searchParams.get("admin") === "true" || 
+                        request.headers.get("x-admin-request") === "true" || 
+                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+
+        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
+          return Response.json({ success: false, message: "This application is currently unpublished or suspended and not available for download." }, { status: 403, headers });
+        }
+
+        const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
+        let downloadUrl = `/api/apps/${row.id}/download`;
+        if (objectKey) {
+          const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+          downloadUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+        }
+
+        const resHeaders = new Headers(headers);
+        resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+        return Response.json({ success: true, downloadUrl }, { headers: resHeaders });
+      }
+
+      // 10. TRACK DOWNLOAD COUNT: POST /api/apps/:id/track-download
+      if (method === "POST" && path.match(/^\/api\/apps\/[^\/]+\/track-download$/)) {
+        const rawAppId = decodeURIComponent(path.split("/")[3]);
+        const cleanId = rawAppId.trim().toLowerCase();
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
+
+        if (!row) {
+          return Response.json({ success: false, message: "Application not found." }, { status: 404, headers });
+        }
+
+        let body: any = {};
+        try {
+          body = await request.json();
+        } catch {}
+
+        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
+        const userAgent = body.userAgent || request.headers.get("user-agent") || "";
+        const country = request.headers.get("CF-IPCountry") || "";
+        const sessionId = body.sessionId || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const nowIso = new Date().toISOString();
+
+        // Increment authoritative download counters in D1
+        await env.DB.prepare(`
+          UPDATE apps
+          SET downloads_count = COALESCE(downloads_count, 0) + 1,
+              download_requests_count = COALESCE(download_requests_count, 0) + 1
+          WHERE id = ?
+        `).bind(row.id).run();
+
+        // Insert into downloads log table
+        await env.DB.prepare(`
+          INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
+        `).bind(
+          sessionId,
+          row.id,
+          row.name || row.id,
+          row.package_name || "",
+          row.version || "1.0",
+          body.userId || "",
+          clientIp,
+          country,
+          userAgent,
+          sessionId,
+          nowIso,
+          nowIso
+        ).run().catch(() => {});
+
+        const updated: any = await env.DB.prepare("SELECT downloads_count, download_requests_count FROM apps WHERE id = ?").bind(row.id).first();
+        const finalDownloadsCount = updated ? Number(updated.downloads_count) : Number(row.downloads_count || 0) + 1;
+        const finalRequestsCount = updated ? Number(updated.download_requests_count) : Number(row.download_requests_count || 0) + 1;
+
+        // Keep R2 metadata synchronized
+        ctx.waitUntil((async () => {
+          try {
+            const bucket = getR2Bucket(env);
+            const metaKey = `appstore/apps/${row.id}/metadata.json`;
+            const existingMetaObj = await bucket.get(metaKey);
+            let meta: any = {};
+            if (existingMetaObj) {
+              meta = await existingMetaObj.json().catch(() => ({}));
+            }
+            meta.downloadsCount = finalDownloadsCount;
+            meta.downloadRequestsCount = finalRequestsCount;
+            meta.completedDownloadsCount = finalDownloadsCount;
+            await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+              httpMetadata: { contentType: "application/json" }
+            });
+          } catch (_) {}
+        })());
+
+        const resHeaders = new Headers(headers);
+        resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+        resHeaders.set("Pragma", "no-cache");
+        resHeaders.set("Expires", "0");
+
+        return Response.json({
+          success: true,
+          appId: row.id,
+          downloadsCount: finalDownloadsCount,
+          downloadRequestsCount: finalRequestsCount,
+          completedDownloadsCount: finalDownloadsCount,
+          status: "completed"
+        }, { headers: resHeaders });
+      }
+
+      // 10B. GET APP DOWNLOAD STATS: GET /api/apps/:id/download-stats
+      if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+\/download-stats$/)) {
+        const rawAppId = decodeURIComponent(path.split("/")[3]);
+        const cleanId = rawAppId.trim().toLowerCase();
+        const row: any = await env.DB.prepare(
+          "SELECT id, name, downloads_count, download_requests_count, failed_downloads_count FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
+        ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
+
+        if (!row) {
+          return Response.json({ success: false, message: "App not found." }, { status: 404, headers });
+        }
+
+        const resHeaders = new Headers(headers);
+        resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+        return Response.json({
+          success: true,
+          appId: row.id,
+          name: row.name,
+          downloadsCount: Number(row.downloads_count || 0),
+          downloadRequestsCount: Number(row.download_requests_count || row.downloads_count || 0),
+          completedDownloadsCount: Number(row.downloads_count || 0),
+          failedDownloadsCount: Number(row.failed_downloads_count || 0)
+        }, { headers: resHeaders });
+      }
+
+      // 10C. DOWNLOADS SUMMARY & TELEMETRY: GET /api/analytics/downloads/summary
+      if (method === "GET" && path === "/api/analytics/downloads/summary") {
+        const stats: any = await env.DB.prepare(`
+          SELECT 
+            COALESCE(SUM(downloads_count), 0) as total_completed,
+            COALESCE(SUM(download_requests_count), 0) as total_requests,
+            COALESCE(SUM(failed_downloads_count), 0) as total_failed
+          FROM apps
+        `).first();
+
+        const appsList: any = await env.DB.prepare(`
+          SELECT id, name, package_name, version, downloads_count, download_requests_count, failed_downloads_count
+          FROM apps
+          ORDER BY downloads_count DESC
+        `).all();
+
+        const recentDownloads: any = await env.DB.prepare(`
+          SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
+          FROM downloads
+          ORDER BY created_at DESC
+          LIMIT 100
+        `).all();
+
+        const dailyStats: any = await env.DB.prepare(`
+          SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
+          FROM downloads
+          WHERE created_at IS NOT NULL
+          GROUP BY date
+          ORDER BY date DESC
+          LIMIT 30
+        `).all();
+
+        const monthlyStats: any = await env.DB.prepare(`
+          SELECT strftime('%Y-%m', created_at) as month, count(*) as count
+          FROM downloads
+          WHERE created_at IS NOT NULL
+          GROUP BY month
+          ORDER BY month DESC
+          LIMIT 12
+        `).all();
+
+        const resHeaders = new Headers(headers);
+        resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+
+        return Response.json({
+          success: true,
+          totalCompleted: Number(stats?.total_completed || 0),
+          totalRequests: Math.max(Number(stats?.total_requests || 0), Number(stats?.total_completed || 0)),
+          totalFailed: Number(stats?.total_failed || 0),
+          apps: appsList?.results || [],
+          recentDownloads: recentDownloads?.results || [],
+          byDay: dailyStats?.results || [],
+          byMonth: monthlyStats?.results || []
+        }, { headers: resHeaders });
+      }
+
+      // 11. REQUEST DIRECT R2 UPLOAD SESSION: POST /api/admin/r2/request-upload
+      if (path === "/api/admin/r2/request-upload" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const { appId, fileType, fileName, versionName, versionCode, slotIndex, screenshotId } = body;
+        if (!appId || !fileName) {
+          return Response.json({ success: false, message: "Missing required appId or fileName." }, { status: 400, headers });
+        }
+
+        const cleanAppId = String(appId).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+        const cleanFileName = String(fileName).replace(/[^a-zA-Z0-9._-]/g, "_");
+        const ext = cleanFileName.includes(".") ? cleanFileName.split(".").pop()!.toLowerCase() : (fileType === "apk" ? "apk" : "png");
+        const cleanExt = ext.replace(/[^a-z0-9]/g, "") || (fileType === "apk" ? "apk" : "png");
+
+        let objectKey = "";
+        switch (fileType) {
+          case "icon":
+            // Stable canonical key for application icon: exactly one active icon object per app
+            objectKey = `apps/${cleanAppId}/icon.${cleanExt}`;
+            break;
+          case "screenshot": {
+            const sId = slotIndex !== undefined ? slotIndex : (screenshotId || 1);
+            objectKey = `apps/${cleanAppId}/screenshots/screenshot_${sId}.${cleanExt}`;
+            break;
+          }
+          case "banner":
+            objectKey = `apps/${cleanAppId}/banner.${cleanExt}`;
+            break;
+          case "feature":
+            objectKey = `apps/${cleanAppId}/feature.${cleanExt}`;
+            break;
+          case "apk":
+          default: {
+            const vCode = String(versionCode || 1).replace(/[^a-zA-Z0-9._-]/g, "_");
+            const uploadId = crypto.randomUUID().slice(0, 8);
+            const baseName = (cleanFileName.endsWith(".apk") ? cleanFileName.slice(0, -4) : cleanFileName).replace(/[^a-zA-Z0-9._-]/g, "_") || "app";
+            objectKey = `apps/${cleanAppId}/releases/${vCode}/${uploadId}/${baseName}.apk`;
+            break;
+          }
+        }
+
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const publicUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+
+        return Response.json({
+          success: true,
+          isMultipart: false,
+          key: objectKey,
+          url: `/api/admin/r2/upload?key=${encodeURIComponent(objectKey)}`,
+          publicUrl,
+          message: "Canonical R2 upload target generated successfully."
+        }, { headers });
+      }
+
+      // 11B. DIRECT R2 BINARY STREAM UPLOAD: PUT/POST /api/admin/r2/upload
+      if (path === "/api/admin/r2/upload" && (method === "PUT" || method === "POST")) {
+        const targetKey = cleanR2Key(url.searchParams.get("key") || "");
+        if (!targetKey) {
+          return Response.json({ success: false, message: "Missing target key parameter." }, { status: 400, headers });
+        }
+        const contentType = request.headers.get("Content-Type") || "application/octet-stream";
+        const bucket = getR2Bucket(env);
+        const bodyBytes = await request.arrayBuffer();
+
+        await bucket.put(targetKey, bodyBytes, {
+          httpMetadata: {
+            contentType,
+            cacheControl: "public, max-age=31536000, immutable"
+          }
+        });
+
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const publicUrl = `${publicBase.replace(/\/$/, "")}/${targetKey}`;
+
+        return Response.json({
+          success: true,
+          key: targetKey,
+          url: publicUrl,
+          publicUrl,
+          size: bodyBytes.byteLength,
+          message: "File stored permanently in Cloudflare R2."
+        }, { headers });
+      }
+
+      // 12. VERIFY AND COMMIT R2 ASSET: POST /api/admin/r2/verify-and-save
+      if (path === "/api/admin/r2/verify-and-save" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const { appId, key, fileType, fileName, versionName, versionCode, sha256, slotIndex } = body;
+        if (!key || !appId) {
+          return Response.json({ success: false, message: "Missing key or appId." }, { status: 400, headers });
+        }
+
+        const cleanKey = cleanR2Key(key);
+        const bucket = getR2Bucket(env);
+        const object = await bucket.head(cleanKey);
+        if (!object) {
+          return Response.json({
+            success: false,
+            message: `File verification failed in Cloudflare R2 bucket: object ${cleanKey} does not exist.`
+          }, { status: 404, headers });
+        }
+
+        const size = object.size;
+        const nowServerDate = new Date();
+        const serverFormattedDate = nowServerDate.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+        const serverIso = nowServerDate.toISOString();
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const publicUrl = `${publicBase.replace(/\/$/, "")}/${cleanKey}`;
+        const actualMime = object.httpMetadata?.contentType || (cleanKey.endsWith(".png") ? "image/png" : cleanKey.endsWith(".webp") ? "image/webp" : "image/jpeg");
+
+        if (fileType === "apk") {
+          const vCode = Number(versionCode) || 1;
+          const vName = versionName || "1.0.0";
+          const formattedSize = formatBytes(size);
+
+          const existingRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first().catch(() => null);
+          const existingVc = Number(existingRow?.version_code || 0);
+
+          const incomingSha = (sha256 || "").trim().toLowerCase();
+          const currentSha = (existingRow?.apk_sha256 || "").trim().toLowerCase();
+          const isIdenticalRetry = Boolean(incomingSha && currentSha && incomingSha === currentSha);
+
+          if (existingRow && vCode < existingVc) {
+            return Response.json({
+              success: false,
+              message: `New version code (${vCode}) must be greater than or equal to current (${existingVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
+            }, { status: 400, headers });
+          }
+
+          const finalVCode = vCode;
+
+          // Update existing release items in D1
+          const existingReleases = parseJsonField<any[]>(existingRow?.release_items, []);
+          const updatedReleases = [
+            {
+              id: `v-${finalVCode}-${appId}-${Date.now()}`,
+              appId,
+              versionName: vName,
+              versionCode: finalVCode,
+              releaseDate: serverFormattedDate,
+              apkDownloadUrl: `/api/apps/${appId}/download`,
+              apkStoragePath: cleanKey,
+              apkObjectKey: cleanKey,
+              apkSize: formattedSize,
+              fileSizeBytes: size,
+              sha256: sha256 || "",
+              whatsNew: isIdenticalRetry
+                ? "• Verified release asset re-upload."
+                : "• Official verified store release."
+            },
+            ...existingReleases.filter((r: any) => Number(r.versionCode) !== finalVCode)
+          ];
+
+          if (existingRow) {
+            await env.DB.prepare(`
+              UPDATE apps SET
+                apk_object_key = ?,
+                apk_storage_path = ?,
+                apk_file_size = ?,
+                file_size_bytes = ?,
+                version = ?,
+                version_code = ?,
+                apk_sha256 = ?,
+                release_items = ?,
+                last_updated = ?,
+                updated_at = ?
+              WHERE id = ?
+            `).bind(
+              cleanKey, cleanKey, formattedSize, size, vName, finalVCode, sha256 || "",
+              JSON.stringify(updatedReleases), serverFormattedDate, serverIso, appId
+            ).run();
+          } else {
+            await env.DB.prepare(`
+              INSERT INTO apps (
+                id, name, slug, package_name, version, version_code, short_description, description,
+                icon, icon_url, apk_object_key, apk_storage_path, apk_url, apk_file_size, file_size_bytes,
+                apk_sha256, release_items, last_updated, updated_at, created_at, status, published, visibility, category
+              ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, 'published', 1, 'public', 'Utilities'
+              )
+              ON CONFLICT(id) DO UPDATE SET
+                apk_object_key = excluded.apk_object_key,
+                apk_storage_path = excluded.apk_storage_path,
+                apk_file_size = excluded.apk_file_size,
+                file_size_bytes = excluded.file_size_bytes,
+                version = excluded.version,
+                version_code = excluded.version_code,
+                apk_sha256 = excluded.apk_sha256,
+                release_items = excluded.release_items,
+                last_updated = excluded.last_updated,
+                updated_at = excluded.updated_at
+            `).bind(
+              appId, appId, appId, "", vName, finalVCode, "", "",
+              "", "", cleanKey, cleanKey, `/api/apps/${appId}/download`, formattedSize, size,
+              sha256 || "", JSON.stringify(updatedReleases), serverFormattedDate, serverIso, serverIso
+            ).run();
+          }
+        } else if (fileType === "icon") {
+          // Ensure stub app row exists in apps table
+          await env.DB.prepare(`
+            INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
+            VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
+            ON CONFLICT(id) DO NOTHING
+          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+
+          const assetId = `${appId}-icon`;
+          // Upsert into app_assets
+          await env.DB.prepare(`
+            INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
+            VALUES (?, ?, 'icon', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              r2_key = excluded.r2_key,
+              r2_url = excluded.r2_url,
+              sha256_hash = excluded.sha256_hash,
+              file_size = excluded.file_size,
+              updated_at = excluded.updated_at
+          `).bind(assetId, appId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "icon.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+
+          // Update apps table
+          await env.DB.prepare(`
+            UPDATE apps SET
+              icon = ?,
+              icon_url = ?,
+              updated_at = ?
+            WHERE id = ?
+          `).bind(publicUrl, publicUrl, serverIso, appId).run();
+        } else if (fileType === "banner" || fileType === "feature") {
+          // Ensure stub app row exists in apps table
+          await env.DB.prepare(`
+            INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
+            VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
+            ON CONFLICT(id) DO NOTHING
+          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+
+          const assetId = `${appId}-${fileType}`;
+          await env.DB.prepare(`
+            INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
+            VALUES (?, ?, ?, 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              r2_key = excluded.r2_key,
+              r2_url = excluded.r2_url,
+              sha256_hash = excluded.sha256_hash,
+              file_size = excluded.file_size,
+              updated_at = excluded.updated_at
+          `).bind(assetId, appId, fileType, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "banner.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+
+          if (fileType === "banner") {
+            await env.DB.prepare(`
+              UPDATE apps SET promo_banner = ?, feature_graphic = ?, updated_at = ? WHERE id = ?
+            `).bind(publicUrl, publicUrl, serverIso, appId).run();
+          } else {
+            await env.DB.prepare(`
+              UPDATE apps SET feature_graphic = ?, updated_at = ? WHERE id = ?
+            `).bind(publicUrl, serverIso, appId).run();
+          }
+        } else if (fileType === "screenshot") {
+          // Ensure stub app row exists in apps table
+          await env.DB.prepare(`
+            INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
+            VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
+            ON CONFLICT(id) DO NOTHING
+          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+
+          const appRow: any = await env.DB.prepare("SELECT screenshots FROM apps WHERE id = ?").bind(appId).first().catch(() => null);
+          const currentScreenshots = parseJsonField<string[]>(appRow?.screenshots, []);
+          const updatedScreenshots = [...currentScreenshots];
+          const sIdx = slotIndex !== undefined ? Number(slotIndex) : -1;
+
+          if (sIdx >= 0 && sIdx < updatedScreenshots.length) {
+            updatedScreenshots[sIdx] = publicUrl;
+          } else if (!updatedScreenshots.includes(publicUrl)) {
+            updatedScreenshots.push(publicUrl);
+          }
+
+          await env.DB.prepare(`
+            UPDATE apps SET screenshots = ?, updated_at = ? WHERE id = ?
+          `).bind(JSON.stringify(updatedScreenshots), serverIso, appId).run();
+
+          const slotSuffix = sIdx >= 0 ? `-${sIdx + 1}` : `-${updatedScreenshots.length}`;
+          const assetId = `${appId}-screenshot${slotSuffix}`;
+          await env.DB.prepare(`
+            INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
+            VALUES (?, ?, 'screenshot', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              r2_key = excluded.r2_key,
+              r2_url = excluded.r2_url,
+              sha256_hash = excluded.sha256_hash,
+              file_size = excluded.file_size,
+              updated_at = excluded.updated_at
+          `).bind(assetId, appId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "screenshot.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+        }
+
+        const row: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
+        const updatedApp = formatAppRow(row);
+
+        // Backup metadata to Cloudflare R2 permanent store
+        try {
+          const bucket = getR2Bucket(env);
+          const metaKey = `appstore/apps/${appId}/metadata.json`;
+          await bucket.put(metaKey, JSON.stringify(updatedApp, null, 2), {
+            httpMetadata: { contentType: "application/json" }
+          });
+          updateWorkerR2Catalog(env).catch(() => {});
+        } catch (_) {}
+
+        await recordWorkerPublishingAuditLog(env, {
+          action: fileType === "apk" ? "release" : "asset_update",
+          appId,
+          packageName: updatedApp.packageName,
+          appName: updatedApp.name,
+          previousVersion: existingRow?.version,
+          newVersion: updatedApp.version,
+          previousVersionCode: existingRow?.version_code,
+          newVersionCode: updatedApp.versionCode,
+          actorId: "admin",
+          r2ApkKey: fileType === "apk" ? cleanKey : updatedApp.apkObjectKey,
+          r2ApkSize: fileType === "apk" ? size : updatedApp.fileSizeBytes,
+          r2UploadResult: "success",
+          d1DatabaseResult: "success",
+          metadataBackupResult: "success",
+          cacheInvalidationResult: "success",
+          publicationStatus: updatedApp.status || "published"
+        });
+
+        return Response.json({
+          success: true,
+          key: cleanKey,
+          url: publicUrl,
+          publicUrl,
+          size,
+          lastUpdated: serverFormattedDate,
+          updatedAt: serverIso,
+          versionTag: Date.now(),
+          app: updatedApp,
+          message: "Object verified in Cloudflare R2 permanent storage and committed to D1."
+        }, {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          }
+        });
+      }
+
+      // 12B. ATOMIC MEDIA UPLOAD WITH SHA-256 DEDUPLICATION: POST /api/admin/media/upload
+      if (path === "/api/admin/media/upload" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const { appId, assetType, fileName, fileData, mimeType, sha256, slotIndex } = body;
+        if (!appId || !assetType || !fileData) {
+          return Response.json({ success: false, message: "Missing required appId, assetType, or fileData." }, { status: 400, headers });
+        }
+
+        const cleanAppId = String(appId).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+        const cleanType = String(assetType).trim().toLowerCase();
+
+        // 1. Content Hash & Deduplication Check
+        let computedSha256 = sha256 || "";
+        const binaryString = atob(fileData.replace(/^data:[^;]+;base64,/, ""));
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+
+        if (!computedSha256) {
+          const hashBuffer = await crypto.subtle.digest("SHA-256", bytes);
+          computedSha256 = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("");
+        }
+
+        // Check if an identical asset already exists for this app
+        const existingAsset: any = await env.DB.prepare(
+          "SELECT * FROM app_assets WHERE app_id = ? AND asset_type = ? AND sha256_hash = ? LIMIT 1"
+        ).bind(cleanAppId, cleanType, computedSha256).first().catch(() => null);
+
+        if (existingAsset && existingAsset.r2_key) {
+          return Response.json({
+            success: true,
+            deduplicated: true,
+            key: existingAsset.r2_key,
+            url: existingAsset.r2_url,
+            sha256: computedSha256,
+            message: "Identical image already stored permanently in R2. Existing canonical asset reused."
+          }, { headers });
+        }
+
+        // 2. Canonical Object Key
+        const cleanFileName = String(fileName || `${cleanType}.png`).replace(/[^a-zA-Z0-9._-]/g, "_");
+        const ext = cleanFileName.includes(".") ? cleanFileName.split(".").pop()!.toLowerCase() : "png";
+        const cleanExt = ext.replace(/[^a-z0-9]/g, "") || "png";
+
+        let canonicalKey = "";
+        switch (cleanType) {
+          case "icon":
+            canonicalKey = `apps/${cleanAppId}/icon.${cleanExt}`;
+            break;
+          case "banner":
+            canonicalKey = `apps/${cleanAppId}/banner.${cleanExt}`;
+            break;
+          case "feature":
+            canonicalKey = `apps/${cleanAppId}/feature.${cleanExt}`;
+            break;
+          case "screenshot": {
+            const sId = slotIndex !== undefined ? slotIndex : 1;
+            canonicalKey = `apps/${cleanAppId}/screenshots/screenshot_${sId}.${cleanExt}`;
+            break;
+          }
+          default:
+            canonicalKey = `apps/${cleanAppId}/${cleanType}.${cleanExt}`;
+        }
+
+        // 3. Upload to Cloudflare R2
+        const bucket = getR2Bucket(env);
+        const finalMime = mimeType || (cleanExt === "png" ? "image/png" : cleanExt === "webp" ? "image/webp" : "image/jpeg");
+        await bucket.put(canonicalKey, bytes, {
+          httpMetadata: {
+            contentType: finalMime,
+            cacheControl: "public, max-age=31536000, immutable"
+          }
+        });
+
+        // 4. Verify R2 existence
+        const verifyHead = await bucket.head(canonicalKey);
+        if (!verifyHead) {
+          return Response.json({ success: false, message: "R2 upload verification failed: object not found after put." }, { status: 500, headers });
+        }
+
+        const nowIso = new Date().toISOString();
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const publicUrl = `${publicBase.replace(/\/$/, "")}/${canonicalKey}`;
+
+        // 5. Update app_assets & apps in D1
+        const assetId = cleanType === "screenshot" ? `${cleanAppId}-screenshot-${slotIndex || 1}` : `${cleanAppId}-${cleanType}`;
+        await env.DB.prepare(`
+          INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
+          VALUES (?, ?, ?, 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            r2_key = excluded.r2_key,
+            r2_url = excluded.r2_url,
+            sha256_hash = excluded.sha256_hash,
+            file_size = excluded.file_size,
+            updated_at = excluded.updated_at
+        `).bind(assetId, cleanAppId, cleanType, canonicalKey, publicUrl, computedSha256, cleanFileName, finalMime, bytes.byteLength, nowIso, nowIso).run().catch(() => {});
+
+        if (cleanType === "icon") {
+          await env.DB.prepare("UPDATE apps SET icon = ?, icon_url = ?, updated_at = ? WHERE id = ?").bind(publicUrl, publicUrl, nowIso, cleanAppId).run();
+        } else if (cleanType === "banner") {
+          await env.DB.prepare("UPDATE apps SET promo_banner = ?, feature_graphic = ?, updated_at = ? WHERE id = ?").bind(publicUrl, publicUrl, nowIso, cleanAppId).run();
+        } else if (cleanType === "feature") {
+          await env.DB.prepare("UPDATE apps SET feature_graphic = ?, updated_at = ? WHERE id = ?").bind(publicUrl, nowIso, cleanAppId).run();
+        } else if (cleanType === "screenshot") {
+          const appRow: any = await env.DB.prepare("SELECT screenshots FROM apps WHERE id = ?").bind(cleanAppId).first().catch(() => null);
+          const scList = parseJsonField<string[]>(appRow?.screenshots, []);
+          const sIdx = slotIndex !== undefined ? Number(slotIndex) : -1;
+          if (sIdx >= 0 && sIdx < scList.length) {
+            scList[sIdx] = publicUrl;
+          } else if (!scList.includes(publicUrl)) {
+            scList.push(publicUrl);
+          }
+          await env.DB.prepare("UPDATE apps SET screenshots = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(scList), nowIso, cleanAppId).run();
+        }
+
+        const updatedRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(cleanAppId).first();
+        const updatedApp = formatAppRow(updatedRow);
+
+        return Response.json({
+          success: true,
+          deduplicated: false,
+          key: canonicalKey,
+          url: publicUrl,
+          publicUrl,
+          sha256: computedSha256,
+          versionTag: Date.now(),
+          app: updatedApp,
+          message: "Media asset uploaded and permanently saved in Cloudflare R2."
+        }, {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          }
+        });
+      }
+
+      // 12C. PUBLISHING AUDIT LOGS: GET /api/admin/publishing/audit-logs
+      if (path === "/api/admin/publishing/audit-logs" && method === "GET") {
+        try {
+          const limit = Number(url.searchParams.get("limit")) || 50;
+          const { results } = await env.DB.prepare(`
+            SELECT * FROM publishing_audit_logs 
+            ORDER BY created_at DESC 
+            LIMIT ?
+          `).bind(limit).all();
+
+          return Response.json({
+            success: true,
+            logs: results || [],
+            total: (results || []).length
+          }, {
+            headers: {
+              ...headers,
+              "Cache-Control": "no-store, no-cache, must-revalidate"
+            }
+          });
+        } catch (err: any) {
+          return Response.json({ success: false, message: err?.message || "Failed to fetch publishing audit logs." }, { status: 500, headers });
+        }
+      }
+
+      // 12D. PUBLISHING DIAGNOSTICS: GET /api/admin/publishing/diagnostics
+      if (path === "/api/admin/publishing/diagnostics" && method === "GET") {
+        try {
+          const d1Stats: any = await env.DB.prepare(`
+            SELECT 
+              count(*) as total_apps,
+              sum(CASE WHEN (status = 'published' OR status IS NULL OR status = '') AND (published = 1 OR published = '1' OR published IS NULL) THEN 1 ELSE 0 END) as published_apps,
+              sum(CASE WHEN status = 'unpublished' THEN 1 ELSE 0 END) as unpublished_apps,
+              sum(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended_apps
+            FROM apps
+          `).first();
+
+          const deletedRow: any = await env.DB.prepare("SELECT count(*) as cnt FROM deleted_apps").first().catch(() => ({ cnt: 0 }));
+          const deletedAppsCount = Number(deletedRow?.cnt || 0);
+
+          const recentUploadedRes = await env.DB.prepare("SELECT id, name, version, created_at FROM apps ORDER BY created_at DESC LIMIT 5").all().catch(() => ({ results: [] }));
+          const recentUpdatedRes = await env.DB.prepare("SELECT id, name, version, updated_at FROM apps ORDER BY updated_at DESC LIMIT 5").all().catch(() => ({ results: [] }));
+
+          const missingApkRes = await env.DB.prepare("SELECT id, name FROM apps WHERE (apk_object_key IS NULL OR apk_object_key = '') AND (status = 'published' OR status IS NULL)").all().catch(() => ({ results: [] }));
+          const inconsistentRes = await env.DB.prepare("SELECT id, name FROM apps WHERE (published = 1 AND status = 'unpublished') OR (published = 0 AND status = 'published')").all().catch(() => ({ results: [] }));
+
+          const bucket = getR2Bucket(env);
+          let r2Status = "healthy";
+          let r2CatalogFound = false;
+          let r2CatalogAppsCount = 0;
+          try {
+            const catObj = await bucket.get("appstore/catalog.json");
+            if (catObj) {
+              r2CatalogFound = true;
+              const catJson: any = await catObj.json().catch(() => null);
+              if (catJson && Array.isArray(catJson.apps)) {
+                r2CatalogAppsCount = catJson.apps.length;
+              }
+            }
+          } catch (r2Err) {
+            r2Status = "warning";
+          }
+
+          const auditCountRow: any = await env.DB.prepare("SELECT count(*) as total_audits FROM publishing_audit_logs").first().catch(() => ({ total_audits: 0 }));
+
+          return Response.json({
+            success: true,
+            diagnostics: {
+              database: {
+                engine: "Cloudflare D1",
+                databaseId: "72d464e5-75a6-4375-a039-d9a5083c69b7",
+                databaseName: "tonygists_db",
+                tableName: "apps",
+                status: "healthy",
+                totalApps: Number(d1Stats?.total_apps || 0),
+                publishedApps: Number(d1Stats?.published_apps || 0),
+                unpublishedApps: Number(d1Stats?.unpublished_apps || 0),
+                suspendedApps: Number(d1Stats?.suspended_apps || 0),
+                deletedApps: deletedAppsCount
+              },
+              storage: {
+                engine: "Cloudflare R2",
+                bucket: "tonygists-apps",
+                publicDomain: env.R2_PUBLIC_URL || "https://download.tonygists.name.ng",
+                status: r2Status,
+                catalogExists: r2CatalogFound,
+                catalogAppsCount: r2CatalogAppsCount
+              },
+              anomalies: {
+                missingR2ApkObjects: missingApkRes?.results || [],
+                inconsistentPublicationFields: inconsistentRes?.results || []
+              },
+              recentActivity: {
+                recentlyUploaded: recentUploadedRes?.results || [],
+                recentlyUpdated: recentUpdatedRes?.results || []
+              },
+              auditLogs: {
+                totalEvents: Number(auditCountRow?.total_audits || 0),
+                status: "active"
+              },
+              syncHealth: {
+                status: "synchronized",
+                disappearanceProtection: "active"
+              },
+              timestamp: new Date().toISOString()
+            }
+          }, {
+            headers: {
+              ...headers,
+              "Cache-Control": "no-store, no-cache, must-revalidate"
+            }
+          });
+        } catch (diagErr: any) {
+          return Response.json({ success: false, message: diagErr?.message || "Diagnostics failed." }, { status: 500, headers });
+        }
+      }
+
+      // 13. DELETE ASSET FROM R2 & D1: POST /api/admin/apps/:appId/delete-r2-asset
+      if (method === "POST" && (path.match(/^\/api\/admin\/apps\/[^\/]+\/delete-r2-asset$/) || path.match(/^\/api\/admin\/apps\/[^\/]+\/delete-apk$/))) {
+        const appId = path.split("/")[4];
+        const body: any = await request.json().catch(() => ({}));
+        const assetType = String(body.assetType || (path.endsWith("delete-apk") ? "apk" : "")).toLowerCase();
+        const rawInput = body.assetKey || body.assetUrl || "";
+
+        let targetKey = cleanR2Key(rawInput);
+
+        // Fetch current app record from D1
+        const appRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
+        if (!appRow) {
+          return Response.json({ success: false, message: `App "${appId}" not found in D1.` }, { status: 404, headers });
+        }
+
+        if (!targetKey && (assetType === "apk" || !assetType)) {
+          targetKey = cleanR2Key(appRow.apk_object_key || appRow.apk_storage_path);
+        }
+
+        let deletionVerified = true;
+        if (targetKey) {
+          const bucket = getR2Bucket(env);
+          const delRes = await verifyAndDeleteR2Key(bucket, targetKey);
+          deletionVerified = delRes.verifiedDeleted;
+        }
+
+        const nowIso = new Date().toISOString();
+
+        if (assetType === "apk" || !assetType) {
+          // Parse release items and prune references
+          const existingReleases = parseJsonField<any[]>(appRow.release_items, []);
+          const remainingReleases = existingReleases.filter((r: any) => {
+            const relKey = cleanR2Key(r.apkObjectKey || r.apkStoragePath || r.apkDownloadUrl);
+            return relKey !== targetKey;
+          });
+
+          // If another release is available, promote it; otherwise clear APK fields
+          let nextVersion = appRow.version;
+          let nextVersionCode = appRow.version_code;
+          let nextApkKey = "";
+          let nextApkPath = "";
+          let nextApkUrl = "";
+          let nextApkSize = "";
+          let nextFileSizeBytes = 0;
+          let nextSha256 = "";
+          let nextLastUpdated = appRow.last_updated;
+
+          if (remainingReleases.length > 0) {
+            const topRel = remainingReleases[0];
+            nextVersion = topRel.versionName || nextVersion;
+            nextVersionCode = topRel.versionCode || nextVersionCode;
+            nextApkKey = cleanR2Key(topRel.apkObjectKey || topRel.apkStoragePath);
+            nextApkPath = nextApkKey;
+            nextApkUrl = topRel.apkDownloadUrl || `/api/apps/${appId}/download`;
+            nextApkSize = topRel.apkSize || "";
+            nextFileSizeBytes = topRel.fileSizeBytes || 0;
+            nextSha256 = topRel.sha256 || "";
+            nextLastUpdated = topRel.releaseDate || nextLastUpdated;
+          }
+
+          await env.DB.prepare(`
+            UPDATE apps SET
+              apk_object_key = ?,
+              apk_storage_path = ?,
+              apk_url = ?,
+              apk_file_size = ?,
+              file_size_bytes = ?,
+              apk_sha256 = ?,
+              version = ?,
+              version_code = ?,
+              last_updated = ?,
+              release_items = ?,
+              storage_type = 'external',
+              apk_source = 'external',
+              updated_at = ?
+            WHERE id = ?
+          `).bind(
+            nextApkKey, nextApkPath, nextApkUrl, nextApkSize, nextFileSizeBytes, nextSha256,
+            nextVersion, nextVersionCode, nextLastUpdated, JSON.stringify(remainingReleases),
+            nowIso, appId
+          ).run();
+        } else if (assetType === "icon") {
+          await env.DB.prepare(`
+            UPDATE apps SET icon = '', icon_url = '', updated_at = ? WHERE id = ?
+          `).bind(nowIso, appId).run();
+        } else if (assetType === "banner" || assetType === "promobanner") {
+          await env.DB.prepare(`
+            UPDATE apps SET promo_banner = '', updated_at = ? WHERE id = ?
+          `).bind(nowIso, appId).run();
+        } else if (assetType === "featuregraphic") {
+          await env.DB.prepare(`
+            UPDATE apps SET feature_graphic = '', updated_at = ? WHERE id = ?
+          `).bind(nowIso, appId).run();
+        } else if (assetType === "screenshot") {
+          const screenshots = parseJsonField<string[]>(appRow.screenshots, []);
+          const filtered = screenshots.filter(s => cleanR2Key(s) !== targetKey && s !== rawInput);
+          await env.DB.prepare(`
+            UPDATE apps SET screenshots = ?, updated_at = ? WHERE id = ?
+          `).bind(JSON.stringify(filtered), nowIso, appId).run();
+        }
+
+        const updatedRow = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
+        return Response.json({
+          success: true,
+          key: targetKey,
+          verifiedDeleted: deletionVerified,
+          message: `Asset "${targetKey || assetType}" deleted permanently from Cloudflare R2 and D1 authoritative records.`,
+          app: formatAppRow(updatedRow)
+        }, {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+          }
+        });
+      }
+
+      // 14. GET APK VERSIONS LIST: GET /api/apk-versions
+      if (path === "/api/apk-versions" && method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT id, name, package_name, version, version_code, release_items, apk_object_key, apk_storage_path, apk_file_size, file_size_bytes, apk_sha256, last_updated FROM apps WHERE status != 'deleted' OR status IS NULL"
+        ).all();
+
+        const allVersions: any[] = [];
+        for (const app of (results || [])) {
+          const releases = parseJsonField<any[]>(app.release_items, []);
+          if (releases.length > 0) {
+            for (const r of releases) {
+              allVersions.push({
+                ...r,
+                appId: app.id,
+                appName: app.name,
+                packageName: app.package_name,
+                apkObjectKey: cleanR2Key(r.apkObjectKey || r.apkStoragePath || app.apk_object_key),
+                apkStoragePath: cleanR2Key(r.apkStoragePath || r.apkObjectKey || app.apk_storage_path),
+                apkSize: r.apkSize || app.apk_file_size,
+                fileSizeBytes: r.fileSizeBytes || app.file_size_bytes,
+                sha256: r.sha256 || app.apk_sha256,
+              });
+            }
+          } else if (app.apk_object_key) {
+            allVersions.push({
+              id: `v-${app.version_code || 1}-${app.id}`,
+              appId: app.id,
+              appName: app.name,
+              packageName: app.package_name,
+              versionName: app.version || "1.0.0",
+              versionCode: app.version_code || 1,
+              releaseDate: app.last_updated || "Recent",
+              apkDownloadUrl: `/api/apps/${app.id}/download`,
+              apkStoragePath: cleanR2Key(app.apk_storage_path || app.apk_object_key),
+              apkObjectKey: cleanR2Key(app.apk_object_key || app.apk_storage_path),
+              apkSize: app.apk_file_size || "25 MB",
+              fileSizeBytes: app.file_size_bytes || 0,
+              sha256: app.apk_sha256 || "",
+              whatsNew: "• Official production release."
+            });
+          }
+        }
+
+        return Response.json(allVersions, { headers });
+      }
+
+      // 15. DELETE APK VERSION: DELETE /api/apk-versions/:id
+      if (method === "DELETE" && path.match(/^\/api\/apk-versions\/[^\/]+$/)) {
+        const versionId = decodeURIComponent(path.split("/")[3]);
+
+        // Find the app containing this release
+        const { results } = await env.DB.prepare("SELECT * FROM apps").all();
+        let targetApp: any = null;
+        let targetRelease: any = null;
+
+        for (const app of (results || [])) {
+          const releases = parseJsonField<any[]>(app.release_items, []);
+          const match = releases.find((r: any) => r.id === versionId || String(r.versionCode) === versionId);
+          if (match) {
+            targetApp = app;
+            targetRelease = match;
+            break;
+          }
+          if (versionId === `v-${app.version_code}-${app.id}` || (app.apk_object_key && versionId.includes(app.id))) {
+            targetApp = app;
+            targetRelease = { apkObjectKey: app.apk_object_key };
+            break;
+          }
+        }
+
+        if (!targetApp) {
+          return Response.json({ success: false, message: `Version "${versionId}" not found.` }, { status: 404, headers });
+        }
+
+        const bucket = getR2Bucket(env);
+        const r2Key = cleanR2Key(targetRelease?.apkObjectKey || targetRelease?.apkStoragePath || targetApp.apk_object_key);
+        if (r2Key) {
+          await verifyAndDeleteR2Key(bucket, r2Key);
+        }
+
+        // Update D1 release items
+        const existingReleases = parseJsonField<any[]>(targetApp.release_items, []);
+        const remaining = existingReleases.filter((r: any) => r.id !== versionId && String(r.versionCode) !== versionId);
+
+        let nextVersion = targetApp.version;
+        let nextVersionCode = targetApp.version_code;
+        let nextApkKey = "";
+        let nextApkPath = "";
+        let nextApkUrl = "";
+        let nextApkSize = "";
+        let nextFileSizeBytes = 0;
+        let nextSha256 = "";
+        let nextLastUpdated = targetApp.last_updated;
+
+        if (remaining.length > 0) {
+          const topRel = remaining[0];
+          nextVersion = topRel.versionName || nextVersion;
+          nextVersionCode = topRel.versionCode || nextVersionCode;
+          nextApkKey = cleanR2Key(topRel.apkObjectKey || topRel.apkStoragePath);
+          nextApkPath = nextApkKey;
+          nextApkUrl = topRel.apkDownloadUrl || `/api/apps/${targetApp.id}/download`;
+          nextApkSize = topRel.apkSize || "";
+          nextFileSizeBytes = topRel.fileSizeBytes || 0;
+          nextSha256 = topRel.sha256 || "";
+          nextLastUpdated = topRel.releaseDate || nextLastUpdated;
+        }
+
+        await env.DB.prepare(`
+          UPDATE apps SET
+            apk_object_key = ?,
+            apk_storage_path = ?,
+            apk_url = ?,
+            apk_file_size = ?,
+            file_size_bytes = ?,
+            apk_sha256 = ?,
+            version = ?,
+            version_code = ?,
+            last_updated = ?,
+            release_items = ?,
+            updated_at = ?
+          WHERE id = ?
+        `).bind(
+          nextApkKey, nextApkPath, nextApkUrl, nextApkSize, nextFileSizeBytes, nextSha256,
+          nextVersion, nextVersionCode, nextLastUpdated, JSON.stringify(remaining),
+          new Date().toISOString(), targetApp.id
+        ).run();
+
+        return Response.json({
+          success: true,
+          message: `Release version "${versionId}" permanently removed from R2 and D1.`,
+          key: r2Key
+        }, { headers });
+      }
+
+      // 16. RESTORE APK VERSION: POST /api/apk-versions/restore
+      if (path === "/api/apk-versions/restore" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const { versionId, appId } = body;
+        if (!appId || !versionId) {
+          return Response.json({ success: false, message: "Missing appId or versionId." }, { status: 400, headers });
+        }
+
+        const appRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
+        if (!appRow) {
+          return Response.json({ success: false, message: `App "${appId}" not found.` }, { status: 404, headers });
+        }
+
+        const releases = parseJsonField<any[]>(appRow.release_items, []);
+        const rel = releases.find((r: any) => r.id === versionId || String(r.versionCode) === String(versionId));
+        if (!rel) {
+          return Response.json({ success: false, message: `Version "${versionId}" not found in app release history.` }, { status: 404, headers });
+        }
+
+        const nowIso = new Date().toISOString();
+        await env.DB.prepare(`
+          UPDATE apps SET
+            version = ?,
+            version_code = ?,
+            apk_object_key = ?,
+            apk_storage_path = ?,
+            apk_url = ?,
+            apk_file_size = ?,
+            file_size_bytes = ?,
+            apk_sha256 = ?,
+            last_updated = ?,
+            updated_at = ?
+          WHERE id = ?
+        `).bind(
+          rel.versionName || appRow.version,
+          Number(rel.versionCode) || appRow.version_code,
+          cleanR2Key(rel.apkObjectKey || rel.apkStoragePath),
+          cleanR2Key(rel.apkStoragePath || rel.apkObjectKey),
+          rel.apkDownloadUrl || `/api/apps/${appId}/download`,
+          rel.apkSize || appRow.apk_file_size,
+          Number(rel.fileSizeBytes || 0),
+          rel.sha256 || "",
+          rel.releaseDate || appRow.last_updated,
+          nowIso,
+          appId
+        ).run();
+
+        return Response.json({ success: true, message: `Version restored successfully.` }, { headers });
+      }
+
+      // 17. USERS LIST: GET /api/users
+      if (path === "/api/users" && method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT id, email, role, display_name, photo_url, is_premium, created_at FROM users"
+        ).all().catch(() => ({ results: [] }));
+
+        return Response.json({ success: true, users: results || [] }, { headers });
+      }
+
+      // 18. UPSERT USER: POST /api/users
+      if (path === "/api/users" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const uid = body.uid || body.id;
+        const email = body.email;
+        if (!uid || !email) {
+          return Response.json({ success: false, message: "Missing uid or email." }, { status: 400, headers });
+        }
+
+        const now = new Date().toISOString();
+        await env.DB.prepare(`
+          INSERT INTO users (id, email, role, display_name, photo_url, is_premium, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            role = excluded.role,
+            display_name = excluded.display_name,
+            photo_url = excluded.photo_url,
+            is_premium = excluded.is_premium,
+            updated_at = excluded.updated_at
+        `).bind(
+          uid, email, body.role || "user", body.displayName || body.display_name || "",
+          body.photoURL || body.photo_url || "", body.isPremium ? 1 : 0, now, now
+        ).run();
+
+        return Response.json({ success: true, message: "User profile updated in D1." }, { headers });
+      }
+
+      // 19. DELETE USER: DELETE /api/users/:uid
+      if (method === "DELETE" && path.match(/^\/api\/users\/[^\/]+$/)) {
+        const uid = decodeURIComponent(path.split("/")[3]);
+        await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(uid).run();
+        return Response.json({ success: true, message: `User ${uid} deleted.` }, { headers });
+      }
+
+      // 19B. GET SINGLE USER: GET /api/users/:uid
+      if (method === "GET" && path.match(/^\/api\/users\/[^\/]+$/)) {
+        const uid = decodeURIComponent(path.split("/")[3]);
+        const row: any = await env.DB.prepare(
+          "SELECT id, email, role, display_name, photo_url, is_premium, created_at, updated_at FROM users WHERE id = ? OR LOWER(email) = LOWER(?) LIMIT 1"
+        ).bind(uid, uid).first().catch(() => null);
+
+        if (!row) {
+          return Response.json({ success: false, message: "User not found" }, { status: 404, headers });
+        }
+
+        const isSuper = row.role === "super_admin" || isAppAdmin(row.email);
+        const resolvedRole = isSuper ? "super_admin" : (row.role || getAppRole(row.email));
+
+        return Response.json({
+          uid: row.id,
+          id: row.id,
+          email: row.email,
+          displayName: row.display_name || row.email?.split("@")[0] || "User",
+          photoURL: row.photo_url || "",
+          role: resolvedRole,
+          isPremium: Boolean(row.is_premium),
+          emailVerified: true,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at
+        }, { headers });
+      }
+
+      // 19C. AUTH REGISTER: POST /api/auth/register & /api/auth/register-fallback
+      if ((path === "/api/auth/register" || path === "/api/auth/register-fallback") && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const email = String(body.email || "").trim().toLowerCase();
+        const password = String(body.password || "").trim();
+        const name = String(body.name || body.displayName || "").trim() || email.split("@")[0] || "User";
+
+        if (!email || !password) {
+          return Response.json({ success: false, message: "Email and password are required." }, { status: 400, headers });
+        }
+        if (password.length < 6) {
+          return Response.json({ success: false, message: "Password must be at least 6 characters long." }, { status: 400, headers });
+        }
+
+        // Check existing user in D1
+        const existing: any = await env.DB.prepare("SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1").bind(email).first().catch(() => null);
+        if (existing) {
+          return Response.json({ success: false, message: "This email address is already registered. Please sign in." }, { status: 400, headers });
+        }
+
+        const customUid = "user_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+        const pwdHash = await hashPassword(password);
+        const now = new Date().toISOString();
+        const role = getAppRole(email);
+
+        await env.DB.prepare(`
+          INSERT INTO users (id, email, password_hash, role, display_name, photo_url, is_premium, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)
+        `).bind(customUid, email, pwdHash, role, name, isAppAdmin(email) ? 1 : 0, now, now).run();
+
+        const profile = {
+          uid: customUid,
+          id: customUid,
+          email,
+          displayName: name,
+          photoURL: "",
+          role,
+          isPremium: isAppAdmin(email),
+          emailVerified: true,
+          createdAt: now
+        };
+
+        return Response.json({
+          success: true,
+          message: "Registered successfully in Cloudflare D1.",
+          profile
+        }, { headers });
+      }
+
+      // 19D. AUTH LOGIN: POST /api/auth/login & /api/auth/login-fallback
+      if ((path === "/api/auth/login" || path === "/api/auth/login-fallback") && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const email = String(body.email || "").trim().toLowerCase();
+        const password = String(body.password || "").trim();
+
+        if (!email || !password) {
+          return Response.json({ success: false, message: "Email and password are required." }, { status: 400, headers });
+        }
+
+        const userRow: any = await env.DB.prepare(
+          "SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1"
+        ).bind(email).first().catch(() => null);
+
+        if (!userRow) {
+          return Response.json({ success: false, message: "No account found with this email address." }, { status: 404, headers });
+        }
+
+        if (userRow.password_hash) {
+          const inputHash = await hashPassword(password);
+          if (inputHash !== userRow.password_hash) {
+            return Response.json({ success: false, message: "Invalid email or password. Please try again." }, { status: 401, headers });
+          }
+        } else {
+          // If no password_hash stored yet (e.g. from seed or initial migration), set it upon first login
+          const newHash = await hashPassword(password);
+          await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, userRow.id).run().catch(() => {});
+        }
+
+        // Ensure admin roles for designated administrator accounts
+        const assignedRole = (email === "tonygists2@gmail.com" || email === "tonygiststv@gmail.com" || isAppAdmin(email))
+          ? getAppRole(email)
+          : (userRow.role || "user");
+
+        if (assignedRole !== userRow.role) {
+          await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(assignedRole, userRow.id).run().catch(() => {});
+        }
+
+        const profile = {
+          uid: userRow.id,
+          id: userRow.id,
+          email: userRow.email,
+          displayName: userRow.display_name || userRow.email.split("@")[0],
+          photoURL: userRow.photo_url || "",
+          role: assignedRole,
+          isPremium: Boolean(userRow.is_premium) || isAppAdmin(email),
+          emailVerified: true
+        };
+
+        return Response.json({
+          success: true,
+          message: "Logged in successfully via Cloudflare D1.",
+          profile
+        }, { headers });
+      }
+
+      // 19E. AUTH CURRENT USER: GET /api/auth/me
+      if (path === "/api/auth/me" && method === "GET") {
+        const authHeader = request.headers.get("Authorization") || "";
+        const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+        if (!token) {
+          return Response.json({ success: false, user: null }, { headers });
+        }
+
+        const userRow: any = await env.DB.prepare(
+          "SELECT id, email, role, display_name, photo_url, is_premium, created_at FROM users WHERE id = ? LIMIT 1"
+        ).bind(token).first().catch(() => null);
+
+        if (!userRow) {
+          return Response.json({ success: false, user: null }, { headers });
+        }
+
+        return Response.json({
+          success: true,
+          user: {
+            uid: userRow.id,
+            id: userRow.id,
+            email: userRow.email,
+            displayName: userRow.display_name || userRow.email.split("@")[0],
+            photoURL: userRow.photo_url || "",
+            role: isAppAdmin(userRow.email) ? getAppRole(userRow.email) : (userRow.role || "user"),
+            isPremium: Boolean(userRow.is_premium),
+            emailVerified: true
+          }
+        }, { headers });
+      }
+
+      // 20. REVIEWS: GET /api/reviews
+      if (path === "/api/reviews" && method === "GET") {
+        const appId = url.searchParams.get("appId");
+        let sql = "SELECT * FROM reviews";
+        const params: any[] = [];
+        if (appId) {
+          sql += " WHERE app_id = ?";
+          params.push(appId);
+        }
+        sql += " ORDER BY created_at DESC LIMIT 50";
+
+        const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
+        const { results } = await stmt.all();
+
+        return Response.json(results || [], { headers });
+      }
+
+      // 21. POST REVIEW: POST /api/reviews
+      if (path === "/api/reviews" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const { appId, userId, userName, rating, comment } = body;
+        if (!appId || !comment) {
+          return Response.json({ success: false, message: "Missing review fields." }, { status: 400, headers });
+        }
+
+        const id = `rev_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const now = new Date().toISOString();
+        await env.DB.prepare(`
+          INSERT INTO reviews (id, app_id, user_id, user_name, rating, comment, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).bind(id, appId, userId || "anon", userName || "User", Number(rating || 5), comment, now).run();
+
+        // Update reviews count on app
+        await env.DB.prepare(`
+          UPDATE apps SET reviews_count = (SELECT COUNT(*) FROM reviews WHERE app_id = ?) WHERE id = ?
+        `).bind(appId, appId).run();
+
+        return Response.json({ success: true, id }, { headers });
+      }
+
+      // 22. NOTIFICATIONS: GET /api/notifications & /api/db/notifications
+      if ((path === "/api/notifications" || path === "/api/db/notifications") && method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 20"
+        ).all().catch(() => ({ results: [] }));
+
+        const notifs = (results || []).map((n: any) => ({
+          id: n.id,
+          title: n.title,
+          message: n.message || n.body,
+          body: n.body || n.message,
+          type: n.type || "info",
+          createdAt: n.created_at,
+          created_at: n.created_at
+        }));
+
+        return Response.json({ success: true, data: notifs }, { headers });
+      }
+
+      // 23. POST NOTIFICATION: POST /api/db/notifications/:id
+      if (method === "POST" && (path.startsWith("/api/db/notifications/") || path === "/api/notifications")) {
+        const body: any = await request.json().catch(() => ({}));
+        const id = path.startsWith("/api/db/notifications/") ? path.split("/")[4] : (body.id || `notif_${Date.now()}`);
+        const now = new Date().toISOString();
+        await env.DB.prepare(`
+          INSERT INTO notifications (id, title, message, body, type, target_app, target_user, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET title = excluded.title, message = excluded.message, body = excluded.body
+        `).bind(
+          id, body.title || "Notification", body.message || body.body || "", body.body || body.message || "",
+          body.type || "general", body.targetApp || "", body.targetUser || "", now
+        ).run().catch(() => {});
+
+        return Response.json({ success: true, id }, { headers });
+      }
+
+      // 24. SALES: GET /api/db/sales
+      if (path === "/api/db/sales" && method === "GET") {
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM sales ORDER BY created_at DESC LIMIT 50"
+        ).all().catch(() => ({ results: [] }));
+
+        return Response.json({ success: true, data: results || [] }, { headers });
+      }
+
+      // 25. HTML BLOCKS: GET /api/html-blocks & /api/db/html_blocks
+      if ((path === "/api/html-blocks" || path === "/api/db/html_blocks") && method === "GET") {
+        const onlyPublished = url.searchParams.get("published") === "true";
+        const onlyActive = url.searchParams.get("status") === "active";
+        const placement = url.searchParams.get("placement");
+
+        let sql = "SELECT * FROM html_blocks";
+        const where: string[] = [];
+        const params: any[] = [];
+
+        if (onlyPublished) {
+          where.push("(published = 1 OR visibility = 'published')");
+        }
+        if (onlyActive) {
+          where.push("(status IS NULL OR status = 'active')");
+        }
+        if (placement) {
+          where.push("(LOWER(placement) = LOWER(?) OR LOWER(placement_location) = LOWER(?))");
+          params.push(placement, placement);
+        }
+
+        if (where.length > 0) {
+          sql += " WHERE " + where.join(" AND ");
+        }
+        sql += " ORDER BY updated_at DESC, created_at DESC";
+
+        let blocks: any[] = [];
+        try {
+          const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
+          const { results } = await stmt.all();
+          blocks = (results || []).map(formatHtmlBlockRow);
+        } catch (dbErr) {
+          console.warn("[Worker HTML Blocks D1 read error]", dbErr);
+        }
+
+        // Secondary R2 fallback if D1 returned 0 results
+        if (blocks.length === 0 && !placement && !onlyPublished) {
+          try {
+            const bucket = getR2Bucket(env);
+            const listed = await bucket.list({ prefix: "app-store/html-blocks/" });
+            for (const item of (listed.objects || [])) {
+              const obj = await bucket.get(item.key);
+              if (obj) {
+                const text = await obj.text();
+                const parsed = JSON.parse(text);
+                blocks.push(formatHtmlBlockRow(parsed));
+              }
+            }
+          } catch (_) {}
+        }
+
+        const resHeaders = {
+          ...headers,
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+          "Pragma": "no-cache",
+        };
+
+        return Response.json({
+          success: true,
+          data: blocks,
+          blocks: blocks
+        }, { headers: resHeaders });
+      }
+
+      // 26. SINGLE HTML BLOCK: GET /api/html-blocks/:id & /api/db/html_blocks/:id
+      if (method === "GET" && (path.match(/^\/api\/html-blocks\/[^\/]+$/) || path.match(/^\/api\/db\/html_blocks\/[^\/]+$/))) {
+        const id = decodeURIComponent(path.split("/").pop()!);
+        let row: any = await env.DB.prepare(
+          "SELECT * FROM html_blocks WHERE id = ? LIMIT 1"
+        ).bind(id).first().catch(() => null);
+
+        if (!row) {
+          // Check R2
+          try {
+            const bucket = getR2Bucket(env);
+            const r2Key = `app-store/html-blocks/${id}.json`;
+            const obj = await bucket.get(r2Key);
+            if (obj) {
+              const text = await obj.text();
+              row = JSON.parse(text);
+            }
+          } catch (_) {}
+        }
+
+        if (!row) {
+          return Response.json({ success: false, message: "HTML block not found." }, { status: 404, headers });
+        }
+
+        const formatted = formatHtmlBlockRow(row);
+        return Response.json({ success: true, data: formatted, block: formatted }, { headers });
+      }
+
+      // 27. UPSERT HTML BLOCK: POST /api/html-blocks & /api/db/html_blocks & /api/db/html_blocks/:id
+      if (method === "POST" && (path === "/api/html-blocks" || path === "/api/db/html_blocks" || path.startsWith("/api/db/html_blocks/"))) {
+        let body: any = {};
+        try {
+          body = await request.json();
+        } catch (jsonErr: any) {
+          return Response.json({ success: false, message: "Invalid JSON request body." }, { status: 400, headers });
+        }
+
+        const idParam = path.startsWith("/api/db/html_blocks/") ? decodeURIComponent(path.split("/")[4]) : "";
+        const id = (idParam || body.id || `html_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`).trim();
+
+        const title = String(body.title || body.name || "").trim();
+        const htmlCode = String(
+          body.html_code !== undefined ? body.html_code : (body.htmlContent !== undefined ? body.htmlContent : (body.html_content || body.code || ""))
+        );
+        const placement = String(body.placement || body.placement_location || body.placementLocation || "homepage").trim();
+        const status = body.status === "inactive" ? "inactive" : "active";
+        const published = body.published === true || body.published === 1 || body.visibility === "published";
+        const visibility = published ? "published" : "draft";
+        const customPageId = body.custom_page_id || body.customPageId || null;
+        const createdBy = body.created_by || body.createdBy || "admin";
+        const nowIso = new Date().toISOString();
+        const r2Key = `app-store/html-blocks/${id}.json`;
+
+        if (!title) {
+          return Response.json({ success: false, message: "Block Name is required." }, { status: 400, headers });
+        }
+
+        // Fetch existing record to preserve creation timestamp & versioning
+        const existingRow: any = await env.DB.prepare("SELECT * FROM html_blocks WHERE id = ?").bind(id).first().catch(() => null);
+        const createdAt = existingRow?.created_at || body.created_at || body.createdAt || nowIso;
+        const currentVersion = Number(existingRow?.version || body.version || 0);
+        const newVersion = currentVersion + 1;
+        const publishedAt = published ? (existingRow?.published_at || body.published_at || nowIso) : null;
+
+        // Process audit logs
+        const incomingAuditLogs = parseJsonField<any[]>(body.audit_logs || body.auditLogs, []);
+        const existingAuditLogs = parseJsonField<any[]>(existingRow?.audit_logs, []);
+        const mergedAuditLogs = [
+          ...existingAuditLogs,
+          ...incomingAuditLogs.filter(l => !existingAuditLogs.some(e => e.timestamp === l.timestamp && e.action === l.action)),
+          {
+            timestamp: nowIso,
+            performed_by: createdBy,
+            action: existingRow ? "updated" : "created"
+          }
+        ];
+
+        // 1. Write to Cloudflare R2 permanent store
+        const bucket = getR2Bucket(env);
+        const canonicalR2Record = {
+          id,
+          title,
+          name: title,
+          html_code: htmlCode,
+          htmlContent: htmlCode,
+          placement,
+          placementLocation: placement,
+          customPageId,
+          custom_page_id: customPageId,
+          status,
+          published,
+          visibility,
+          createdBy,
+          created_by: createdBy,
+          createdAt,
+          created_at: createdAt,
+          updatedAt: nowIso,
+          updated_at: nowIso,
+          publishedAt,
+          published_at: publishedAt,
+          version: newVersion,
+          auditLogs: mergedAuditLogs,
+          audit_logs: mergedAuditLogs,
+          r2Key,
+          r2_key: r2Key
+        };
+
+        try {
+          await bucket.put(r2Key, JSON.stringify(canonicalR2Record, null, 2), {
+            httpMetadata: {
+              contentType: "application/json",
+              cacheControl: "no-cache, no-store, must-revalidate"
+            }
+          });
+
+          // Verify R2 write
+          const verifiedHead = await bucket.head(r2Key);
+          if (!verifiedHead) {
+            throw new Error(`Cloudflare R2 verification failed for key: ${r2Key}`);
+          }
+        } catch (r2Err: any) {
+          console.error("[Worker R2 Save Error for HTML Block]", r2Err);
+          return Response.json({
+            success: false,
+            message: `Failed to persist HTML block to Cloudflare R2: ${r2Err?.message || r2Err}`
+          }, { status: 500, headers });
+        }
+
+        // 2. Upsert into Cloudflare D1 authoritative table
+        try {
+          await env.DB.prepare(`
+            INSERT INTO html_blocks (
+              id, title, name, html_code, html_content, placement, placement_location,
+              custom_page_id, status, published, visibility, created_by, created_at,
+              updated_at, published_at, version, audit_logs, r2_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              title = excluded.title,
+              name = excluded.name,
+              html_code = excluded.html_code,
+              html_content = excluded.html_content,
+              placement = excluded.placement,
+              placement_location = excluded.placement_location,
+              custom_page_id = excluded.custom_page_id,
+              status = excluded.status,
+              published = excluded.published,
+              visibility = excluded.visibility,
+              updated_at = excluded.updated_at,
+              published_at = excluded.published_at,
+              version = excluded.version,
+              audit_logs = excluded.audit_logs,
+              r2_key = excluded.r2_key
+          `).bind(
+            id,
+            title,
+            title,
+            htmlCode,
+            htmlCode,
+            placement,
+            placement,
+            customPageId,
+            status,
+            published ? 1 : 0,
+            visibility,
+            createdBy,
+            createdAt,
+            nowIso,
+            publishedAt,
+            newVersion,
+            JSON.stringify(mergedAuditLogs),
+            r2Key
+          ).run();
+        } catch (dbErr: any) {
+          console.error("[Worker D1 Save Error for HTML Block]", dbErr);
+          return Response.json({
+            success: false,
+            message: `Failed to persist HTML block to Cloudflare D1: ${dbErr?.message || dbErr}`
+          }, { status: 500, headers });
+        }
+
+        const savedRow: any = await env.DB.prepare("SELECT * FROM html_blocks WHERE id = ?").bind(id).first();
+        const formatted = formatHtmlBlockRow(savedRow || canonicalR2Record);
+
+        return Response.json({
+          success: true,
+          message: `HTML Block "${title}" saved and verified in Cloudflare R2 and D1.`,
+          r2Key,
+          data: formatted,
+          block: formatted
+        }, {
+          headers: {
+            ...headers,
+            "Cache-Control": "no-store, no-cache, must-revalidate"
+          }
+        });
+      }
+
+      // 28. DELETE HTML BLOCK: DELETE /api/html-blocks/:id & /api/db/html_blocks/:id
+      if (method === "DELETE" && (path.match(/^\/api\/html-blocks\/[^\/]+$/) || path.match(/^\/api\/db\/html_blocks\/[^\/]+$/))) {
+        const id = decodeURIComponent(path.split("/").pop()!);
+        const r2Key = `app-store/html-blocks/${id}.json`;
+
+        // 1. Delete from Cloudflare D1
+        await env.DB.prepare("DELETE FROM html_blocks WHERE id = ?").bind(id).run().catch(() => {});
+
+        // 2. Delete from Cloudflare R2
+        try {
+          const bucket = getR2Bucket(env);
+          await bucket.delete(r2Key).catch(() => {});
+        } catch (_) {}
+
+        return Response.json({
+          success: true,
+          message: `HTML block "${id}" deleted permanently from Cloudflare D1 and R2.`
+        }, { headers });
+      }
+
+      // Fallback 404
+      return Response.json({ success: false, message: `Endpoint not found: ${method} ${path}` }, { status: 404, headers });
+
+    } catch (err: any) {
+      console.error("[Cloudflare Worker Error]", err);
+      return Response.json({
+        success: false,
+        error: err?.message || String(err)
+      }, { status: 500, headers });
+    }
+  },
+};

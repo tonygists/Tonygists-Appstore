@@ -1,0 +1,122 @@
+{
+  "html_1793267376185": {
+    "id": "html_1793267376185",
+    "title": "Adsense",
+    "name": "Adsense",
+    "html_code": "<script async src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-2828177243285851\"\n     crossorigin=\"anonymous\"></script>",
+    "htmlContent": "<script async src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-2828177243285851\"\n     crossorigin=\"anonymous\"></script>",
+    "code": "<script async src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-2828177243285851\"\n     crossorigin=\"anonymous\"></script>",
+    "placement": "custom_page",
+    "placement_location": "custom_page",
+    "placementLocation": "custom_page",
+    "custom_page_id": null,
+    "customPageId": null,
+    "status": "active",
+    "published": true,
+    "visibility": "published",
+    "created_by": "tonygiststv@gmail.com",
+    "createdBy": "tonygiststv@gmail.com",
+    "created_at": "2026-10-29T09:49:36.185Z",
+    "createdAt": "2026-10-29T09:49:36.185Z",
+    "updated_at": "2026-10-29T09:49:56.008Z",
+    "updatedAt": "2026-10-29T09:49:56.008Z",
+    "published_at": "2026-10-29T09:49:56.008Z",
+    "publishedAt": "2026-10-29T09:49:56.008Z",
+    "version": 1,
+    "audit_logs": [
+      {
+        "timestamp": "2026-10-29T09:49:56.620Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T09:49:56.008Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      }
+    ],
+    "auditLogs": [
+      {
+        "timestamp": "2026-10-29T09:49:56.620Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T09:49:56.008Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      }
+    ],
+    "r2_key": "app-store/html-blocks/html_1793267376185.json"
+  },
+  "html_1793268410255": {
+    "id": "html_1793268410255",
+    "title": "Adstera 468x60",
+    "name": "Adstera 468x60",
+    "html_code": "<script>\n  atOptions = {\n    'key' : '563038ecd751b41760707d0e27d3b699',\n    'format' : 'iframe',\n    'height' : 60,\n    'width' : 468,\n    'params' : {}\n  };\n</script>\n<script src=\"https://www.highperformanceformat.com/563038ecd751b41760707d0e27d3b699/invoke.js\"></script>\n",
+    "htmlContent": "<script>\n  atOptions = {\n    'key' : '563038ecd751b41760707d0e27d3b699',\n    'format' : 'iframe',\n    'height' : 60,\n    'width' : 468,\n    'params' : {}\n  };\n</script>\n<script src=\"https://www.highperformanceformat.com/563038ecd751b41760707d0e27d3b699/invoke.js\"></script>\n",
+    "code": "<script>\n  atOptions = {\n    'key' : '563038ecd751b41760707d0e27d3b699',\n    'format' : 'iframe',\n    'height' : 60,\n    'width' : 468,\n    'params' : {}\n  };\n</script>\n<script src=\"https://www.highperformanceformat.com/563038ecd751b41760707d0e27d3b699/invoke.js\"></script>\n",
+    "placement": "homepage",
+    "placement_location": "homepage",
+    "placementLocation": "homepage",
+    "custom_page_id": null,
+    "customPageId": null,
+    "status": "active",
+    "published": true,
+    "visibility": "published",
+    "created_by": "tonygiststv@gmail.com",
+    "createdBy": "tonygiststv@gmail.com",
+    "created_at": "2026-10-29T10:06:50.255Z",
+    "createdAt": "2026-10-29T10:06:50.255Z",
+    "updated_at": "2026-10-29T10:08:05.906Z",
+    "updatedAt": "2026-10-29T10:08:05.906Z",
+    "published_at": "2026-10-29T10:07:12.840Z",
+    "publishedAt": "2026-10-29T10:07:12.840Z",
+    "version": 2,
+    "audit_logs": [
+      {
+        "timestamp": "2026-10-29T10:07:13.479Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T10:07:12.840Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T10:08:06.538Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "updated"
+      },
+      {
+        "timestamp": "2026-10-29T10:08:05.906Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "updated"
+      }
+    ],
+    "auditLogs": [
+      {
+        "timestamp": "2026-10-29T10:07:13.479Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T10:07:12.840Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "created"
+      },
+      {
+        "timestamp": "2026-10-29T10:08:06.538Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "updated"
+      },
+      {
+        "timestamp": "2026-10-29T10:08:05.906Z",
+        "performed_by": "tonygiststv@gmail.com",
+        "action": "updated"
+      }
+    ],
+    "r2_key": "app-store/html-blocks/html_1793268410255.json"
+  }
+}

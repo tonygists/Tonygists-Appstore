@@ -1,0 +1,64 @@
+{
+  "log_initial_migration": {
+    "id": "log_initial_migration",
+    "admin_id": "system",
+    "admin_email": "tonygiststv@gmail.com",
+    "app_id": "all",
+    "action": "RESTORE",
+    "timestamp": "2026-10-05T07:03:44.956Z",
+    "status": "success",
+    "details": "Automated database & Cloudflare R2 asset hardening migration executed successfully."
+  },
+  "log_1791186677030_s0aup4": {
+    "id": "log_1791186677030_s0aup4",
+    "admin_id": "admin-tony",
+    "admin_email": "tonygiststv@gmail.com",
+    "app_id": "verify_test_1791186676166",
+    "asset_id": "",
+    "action": "DELETE_DRAFT",
+    "r2_key": "",
+    "timestamp": "2026-10-05T07:51:17.030Z",
+    "status": "success",
+    "details": "Deleted draft \"Verification Test App\". 2 exclusive R2 objects removed, 0 shared assets safely preserved.",
+    "error": ""
+  },
+  "log_1791357225144_ohpeua": {
+    "id": "log_1791357225144_ohpeua",
+    "admin_id": "admin-tony",
+    "admin_email": "tonygiststv@gmail.com",
+    "app_id": "tonygists_church_verify_test_1791357223893",
+    "asset_id": "",
+    "action": "DELETE_APP",
+    "r2_key": "",
+    "timestamp": "2026-10-07T07:13:45.144Z",
+    "status": "success",
+    "details": "Soft-deleted application \"Tonygists Church Test App\". Assets and metadata preserved for recovery.",
+    "error": ""
+  },
+  "log_1791357225499_tbvauc": {
+    "id": "log_1791357225499_tbvauc",
+    "admin_id": "admin-tony",
+    "admin_email": "tonygiststv@gmail.com",
+    "app_id": "tonygists_church_verify_test_1791357223893",
+    "asset_id": "",
+    "action": "RESTORE",
+    "r2_key": "",
+    "timestamp": "2026-10-07T07:13:45.499Z",
+    "status": "success",
+    "details": "Restored soft-deleted application \"Tonygists Church Test App\".",
+    "error": ""
+  },
+  "log_1791357225897_7lzajh": {
+    "id": "log_1791357225897_7lzajh",
+    "admin_id": "admin-tony",
+    "admin_email": "tonygiststv@gmail.com",
+    "app_id": "tonygists_church_verify_test_1791357223893",
+    "asset_id": "",
+    "action": "DELETE_APP",
+    "r2_key": "",
+    "timestamp": "2026-10-07T07:13:45.897Z",
+    "status": "success",
+    "details": "Permanently deleted app \"Tonygists Church Test App\". Cleared DB, backups, and purged 3 exclusive R2 assets.",
+    "error": ""
+  }
+}
