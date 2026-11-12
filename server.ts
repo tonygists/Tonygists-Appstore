@@ -2770,6 +2770,18 @@ async function startServer() {
   // Trust proxy for proper protocol and host detection behind GCP, App Engine, and Cloud Run load balancers
   app.set("trust proxy", true);
 
+  // Global CORS and preflight OPTIONS handler
+  app.use((req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-User-Uid, X-User-Email");
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+    next();
+  });
+
+
   // Domain Normalization Middleware
   // Normalizes www.appstore.tonygists.name.ng and deprecated tonygists-app-store-1.ai.studio to the canonical production domain.
   app.use((req, res, next) => {
@@ -9671,8 +9683,10 @@ async function startServer() {
       const existing = appsCol[appId] || {};
       
       if (finalVersionCode <= Number(existing.versionCode || 0) && apkSha256 !== existing.apkSha256) {
-        return res.status(400).json({ success: false, message: `New version code (${finalVersionCode}) must be greater than current (${existing.versionCode || 0}) for new binaries.` });
+        // Automatically auto-increment version code for new binaries to ensure smooth publishing
+        finalVersionCode = Number(existing.versionCode || 0) + 1;
       }
+
       
       // If version matches but SHA-256 also matches, treat as a successful no-op retry
       if (finalVersionCode === Number(existing.versionCode) && apkSha256 === existing.apkSha256) {
