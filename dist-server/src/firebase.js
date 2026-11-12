@@ -902,29 +902,14 @@ async function getApps(forceRefresh = true, isAdmin) {
         }
         const data = await res.json();
         let apps = Array.isArray(data) ? data : (Array.isArray(data?.apps) ? data.apps : null);
-        // Robust validation: if apps array is empty or null, check if we have a valid cached version in localStorage
-        if (!apps || (Array.isArray(apps) && apps.length === 0)) {
-            const cacheKey = isExplicitAdmin ? "admin_apps_cache" : "public_apps_cache";
-            try {
-                const cached = localStorage.getItem(cacheKey) || localStorage.getItem("admin_apps_cache");
-                if (cached) {
-                    const parsed = JSON.parse(cached);
-                    if (Array.isArray(parsed) && parsed.length > 0) {
-                        console.warn("[getApps] Received empty apps batch from server. Retaining valid cached apps batch to prevent empty catalogue display.");
-                        return parsed;
-                    }
-                }
-            }
-            catch { }
-            if (!apps) {
-                throw new Error("The applications API returned an invalid catalogue response.");
-            }
+        // A successful API response is authoritative, including an empty catalogue.
+        // Never resurrect deleted/unpublished apps from a stale browser cache.
+        if (!Array.isArray(apps)) {
+            throw new Error("The applications API returned an invalid catalogue response.");
         }
         try {
             const cacheKey = isExplicitAdmin ? "admin_apps_cache" : "public_apps_cache";
-            if (Array.isArray(apps) && apps.length > 0) {
-                localStorage.setItem(cacheKey, JSON.stringify(apps));
-            }
+            localStorage.setItem(cacheKey, JSON.stringify(apps));
         }
         catch { }
         return apps;
@@ -969,12 +954,9 @@ function subscribeToApps(onUpdate, onError) {
     }
     getApps(true, isExplicitAdmin)
         .then((apps) => {
-        if (apps && Array.isArray(apps) && apps.length > 0) {
+        // Always propagate the authoritative server result, even when it is empty.
+        if (Array.isArray(apps))
             onUpdate(apps);
-        }
-        else if (!hasProvidedInitial && Array.isArray(apps)) {
-            onUpdate(apps);
-        }
     })
         .catch((err) => {
         if (onError)
@@ -1037,27 +1019,6 @@ async function addOrUpdateApp(app) {
         throw new Error(errData.message || errData.error || "Failed to save application to Cloudflare D1");
     }
     const result = await res.json().catch(() => ({ success: true }));
-    // If app is returned, update client caches immediately and clear dashboard cache time
-    if (result.app) {
-        try {
-            for (const cacheKey of ["admin_apps_cache", "public_apps_cache"]) {
-                const cached = localStorage.getItem(cacheKey);
-                let list = cached ? JSON.parse(cached) : [];
-                if (!Array.isArray(list))
-                    list = [];
-                const idx = list.findIndex((a) => a.id === result.app.id);
-                if (idx >= 0) {
-                    list[idx] = result.app;
-                }
-                else {
-                    list.unshift(result.app);
-                }
-                localStorage.setItem(cacheKey, JSON.stringify(list));
-            }
-            localStorage.removeItem("admin_dashboard_cache_time");
-        }
-        catch { }
-    }
     return result;
 }
 async function deleteApp(appId, permanent = true) {
