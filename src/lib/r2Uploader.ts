@@ -214,7 +214,13 @@ export async function uploadFileDirectToR2(
 
         xhr.open("PUT", singlePutUrl);
         xhr.setRequestHeader("Content-Type", mimeType);
+        if (!singlePutUrl.startsWith("http://") && !singlePutUrl.startsWith("https://")) {
+          if (authHeaders["Authorization"]) {
+            xhr.setRequestHeader("Authorization", authHeaders["Authorization"]);
+          }
+        }
         xhr.send(file);
+
       });
 
       if (onProgress) {
