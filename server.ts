@@ -109,7 +109,7 @@ try {
   console.warn("Could not read firebase-applet-config.json from server startup:", e);
 }
 
-// Cloudflare D1 Authoritative Execution System (Database: tonygists_db, ID: 72d464e5-75a6-4375-a039-d9a5083c69b7)
+// Cloudflare D1 Authoritative Execution System (Database: tonygists_db, ID: cad68148-e8f4-414b-b8d8-4734bdd6def0)
 let d1Queue = Promise.resolve();
 
 function extractJsonFromWrangler(stdout: string): any {
@@ -481,7 +481,7 @@ try {
   console.warn("Failed to seed sqlite apps table:", e);
 }
 
-const CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "72d464e5-75a6-4375-a039-d9a5083c69b7";
+const CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "cad68148-e8f4-414b-b8d8-4734bdd6def0";
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || "";
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || "";
 
@@ -527,17 +527,18 @@ async function executeD1Sql(sql: string, params: any[] = []): Promise<any[]> {
         }
       } else {
         const errJson = await res.json().catch(() => ({})) as any;
-        // If authentication failed (e.g. token expired, invalid, or missing D1 permissions)
-        if (res.status === 401 || res.status === 403 || errJson.errors?.[0]?.code === 10000 || errJson.errors?.[0]?.code === 1000) {
+        console.warn(`[Cloudflare D1 REST API Warning] HTTP ${res.status}:`, errJson?.errors || errJson);
+        // Fallback gracefully to in-process SQLite on non-200 responses
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 400 || errJson.errors?.[0]?.code === 10000 || errJson.errors?.[0]?.code === 1000) {
           cfRestApiDisabled = true;
           if (!cfAuthNoticeLogged) {
             cfAuthNoticeLogged = true;
-            console.log("[Cloudflare D1] Cloudflare API Token authentication returned 401 (token requires 'Account > D1 > Edit' permission). Falling back smoothly to local SQLite database.");
+            console.log("[Cloudflare D1] Cloudflare API Token or D1 ID returned HTTP non-200. Falling back smoothly to local SQLite database engine.");
           }
         }
       }
     } catch (cfErr: any) {
-      // Network or transient error, proceed to local SQLite
+      console.warn("[Cloudflare D1 Fetch Warning]:", cfErr?.message || cfErr);
     }
   }
 

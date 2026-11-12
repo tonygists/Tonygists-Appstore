@@ -1951,7 +1951,7 @@ export default {
             diagnostics: {
               database: {
                 engine: "Cloudflare D1",
-                databaseId: "72d464e5-75a6-4375-a039-d9a5083c69b7",
+                databaseId: "cad68148-e8f4-414b-b8d8-4734bdd6def0",
                 databaseName: "tonygists_db",
                 tableName: "apps",
                 status: "healthy",
