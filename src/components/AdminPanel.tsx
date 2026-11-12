@@ -7030,11 +7030,18 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
 
                 {/* PRE-UPLOAD RELEASE VALIDATION & DIAGNOSTIC CARD */}
                 {(() => {
-                  const targetAppRef = apps.find(a => 
+                  // Prefer the exact Android package match. A stale editingAppId/appId can
+                  // otherwise select a different app record and compare against its versionCode.
+                  const normalizedPackageName = (packageName || "").trim().toLowerCase();
+                  const packageMatchedApp = normalizedPackageName
+                    ? apps.find(a => a.packageName && !isWebApkPackage(a.packageName) &&
+                        a.packageName.trim().toLowerCase() === normalizedPackageName)
+                    : undefined;
+                  const idMatchedApp = apps.find(a =>
                     (editingAppId && a.id === editingAppId) ||
-                    (appId && a.id.toLowerCase() === appId.trim().toLowerCase()) ||
-                    (packageName && a.packageName && !isWebApkPackage(a.packageName) && a.packageName.trim().toLowerCase() === packageName.trim().toLowerCase())
+                    (appId && a.id.toLowerCase() === appId.trim().toLowerCase())
                   );
+                  const targetAppRef = packageMatchedApp || idMatchedApp;
 
                   if (!targetAppRef && !apkFile) return null;
 

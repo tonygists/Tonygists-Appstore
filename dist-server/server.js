@@ -7752,10 +7752,10 @@ async function startServer() {
                 const currentSha = (existingApp.apkSha256 || "").trim().toLowerCase();
                 const isIdenticalRetry = Boolean(incomingSha && currentSha && incomingSha === currentSha);
                 if (incomingVc !== null) {
-                    if (incomingVc < currentVc) {
+                    if (incomingVc <= currentVc && !isIdenticalRetry) {
                         return res.status(400).json({
                             success: false,
-                            message: `New version code (${incomingVc}) must be greater than or equal to current (${currentVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
+                            message: `New version code (${incomingVc}) must be strictly greater than current (${currentVc}). Please increment versionCode in your app's build.gradle or AndroidManifest.xml before building a new release.`
                         });
                     }
                 }
