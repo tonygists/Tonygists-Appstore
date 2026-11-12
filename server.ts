@@ -2774,9 +2774,11 @@ async function startServer() {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
 
-  const tempDir = path.join(uploadsDir, "temp");
+  const tempDir = "/tmp/tonygists-upload-temp";
   if (!fs.existsSync(tempDir)) {
     fs.mkdirSync(tempDir, { recursive: true });
+    // Ensure the new directory is writable
+    try { fs.chmodSync(tempDir, 0o777); } catch {}
   }
 
   // Statically serve uploads directory so files on disk are served instantly
