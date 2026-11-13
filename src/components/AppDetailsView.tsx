@@ -866,11 +866,11 @@ export default function AppDetailsView({
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Min Android Required", "Min Android Required")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.minAndroid}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.minAndroid || (app as any).min_android || "Android 8.0 (Oreo)"}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Target Android Version", "Target Android Version")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.targetAndroid}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.targetAndroid || (app as any).target_android || "Android 14 (U)"}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("APK Bundle Size", "APK Bundle Size")}</span>
