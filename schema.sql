@@ -1,5 +1,5 @@
 -- Cloudflare D1 (SQLite) Authoritative Schema for Tonygists App Store
--- Database: tonygists_db (ID: 72d464e5-75a6-4375-a039-d9a5083c69b7)
+-- Database: tonygists_db (ID: cad68148-e8f4-414b-b8d8-4734bdd6def0)
 
 CREATE TABLE IF NOT EXISTS apps (
   id TEXT PRIMARY KEY,
@@ -99,9 +99,13 @@ CREATE TABLE IF NOT EXISTS reviews (
   app_id TEXT NOT NULL,
   user_id TEXT,
   user_name TEXT,
+  user_email TEXT,
   rating REAL DEFAULT 5.0,
   comment TEXT,
-  created_at TEXT
+  helpful_count INTEGER DEFAULT 0,
+  is_editorial INTEGER DEFAULT 0,
+  created_at TEXT,
+  updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -319,3 +323,19 @@ CREATE TABLE IF NOT EXISTS publishing_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_publishing_audit_app_id ON publishing_audit_logs(app_id);
 CREATE INDEX IF NOT EXISTS idx_publishing_audit_created_at ON publishing_audit_logs(created_at);
+
+CREATE TABLE IF NOT EXISTS kv_documents (
+  collection TEXT NOT NULL,
+  id TEXT NOT NULL,
+  data TEXT NOT NULL,
+  updated_at TEXT,
+  PRIMARY KEY (collection, id)
+);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL,
+  tables_count INTEGER DEFAULT 0
+);

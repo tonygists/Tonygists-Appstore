@@ -1,0 +1,809 @@
+/**
+ * Idempotent Cloudflare D1 Schema Initializer & Verifier
+ * Automatically creates all required application tables, indexes, and missing columns
+ * on deployment/cold-start without ever dropping tables or overwriting existing records.
+ */
+
+export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
+export const SCHEMA_VERSION = 8;
+
+export const REQUIRED_TABLES = [
+  "schema_migrations",
+  "apps",
+  "users",
+  "app_backups",
+  "deleted_apps",
+  "deleted_users",
+  "reviews",
+  "notifications",
+  "coupons",
+  "sales",
+  "downloads",
+  "pending_payments",
+  "premium_requests",
+  "audit_logs",
+  "app_assets",
+  "html_blocks",
+  "analytics_events",
+  "analytics_daily_aggregates",
+  "analytics_download_events",
+  "publishing_audit_logs",
+  "kv_documents",
+] as const;
+
+export interface D1InitReport {
+  ready: boolean;
+  initializedNow: boolean;
+  existingTables: string[];
+  createdTables: string[];
+  addedColumns: string[];
+  missingTables: string[];
+  restoredFromR2Catalog: number;
+  logs: string[];
+  error?: string;
+}
+
+const CREATE_TABLE_STATEMENTS: Record<string, string> = {
+  schema_migrations: `CREATE TABLE IF NOT EXISTS schema_migrations (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    tables_count INTEGER DEFAULT 0
+  )`,
+
+  apps: `CREATE TABLE IF NOT EXISTS apps (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT,
+    package_name TEXT,
+    version TEXT,
+    version_code INTEGER DEFAULT 1,
+    short_description TEXT,
+    description TEXT,
+    full_description TEXT,
+    long_description TEXT,
+    icon TEXT,
+    icon_url TEXT,
+    promo_banner TEXT,
+    feature_graphic TEXT,
+    screenshots TEXT,
+    key_features TEXT,
+    release_items TEXT,
+    permissions_required TEXT,
+    data_safety TEXT,
+    developer TEXT,
+    verified_developer INTEGER DEFAULT 0,
+    developer_email TEXT,
+    contact_email TEXT,
+    website_link TEXT,
+    privacy_policy TEXT,
+    terms_conditions TEXT,
+    apk_object_key TEXT,
+    apk_storage_path TEXT,
+    apk_url TEXT,
+    apk_file_size TEXT,
+    file_size_bytes INTEGER DEFAULT 0,
+    apk_sha256 TEXT,
+    apk_mime_type TEXT,
+    storage_type TEXT DEFAULT 'r2',
+    apk_source TEXT DEFAULT 'r2',
+    last_updated TEXT,
+    updated_at TEXT,
+    created_at TEXT,
+    initial_release_date TEXT,
+    downloads_count INTEGER DEFAULT 0,
+    download_requests_count INTEGER DEFAULT 0,
+    failed_downloads_count INTEGER DEFAULT 0,
+    average_rating REAL DEFAULT 5.0,
+    reviews_count INTEGER DEFAULT 0,
+    price REAL DEFAULT 0.0,
+    price_currency TEXT DEFAULT 'USD',
+    is_free INTEGER DEFAULT 1,
+    is_featured INTEGER DEFAULT 0,
+    published INTEGER DEFAULT 1,
+    status TEXT DEFAULT 'published',
+    visibility TEXT DEFAULT 'public',
+    category TEXT,
+    pricing TEXT,
+    creator_id TEXT,
+    uploaded_by TEXT,
+    owner_id TEXT
+  )`,
+
+  users: `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    password_hash TEXT,
+    role TEXT DEFAULT 'user',
+    display_name TEXT,
+    photo_url TEXT,
+    is_premium INTEGER DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT
+  )`,
+
+  app_backups: `CREATE TABLE IF NOT EXISTS app_backups (
+    backup_key TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    version TEXT,
+    version_code INTEGER,
+    apk_object_key TEXT,
+    created_at TEXT,
+    metadata TEXT
+  )`,
+
+  deleted_apps: `CREATE TABLE IF NOT EXISTS deleted_apps (
+    id TEXT PRIMARY KEY,
+    deleted_at TEXT,
+    deleted_by TEXT
+  )`,
+
+  deleted_users: `CREATE TABLE IF NOT EXISTS deleted_users (
+    id TEXT PRIMARY KEY,
+    deleted_at TEXT,
+    deleted_by TEXT
+  )`,
+
+  reviews: `CREATE TABLE IF NOT EXISTS reviews (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    user_id TEXT,
+    user_name TEXT,
+    user_email TEXT,
+    rating REAL DEFAULT 5.0,
+    comment TEXT,
+    helpful_count INTEGER DEFAULT 0,
+    is_editorial INTEGER DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT
+  )`,
+
+  notifications: `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    message TEXT,
+    body TEXT,
+    type TEXT DEFAULT 'general',
+    target_app TEXT,
+    target_user TEXT,
+    created_at TEXT
+  )`,
+
+  coupons: `CREATE TABLE IF NOT EXISTS coupons (
+    id TEXT PRIMARY KEY,
+    code TEXT UNIQUE NOT NULL,
+    discount REAL DEFAULT 0.0,
+    valid_until TEXT,
+    usage_count INTEGER DEFAULT 0,
+    max_uses INTEGER DEFAULT 100,
+    created_at TEXT
+  )`,
+
+  sales: `CREATE TABLE IF NOT EXISTS sales (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    user_id TEXT,
+    amount REAL DEFAULT 0.0,
+    currency TEXT DEFAULT 'USD',
+    status TEXT DEFAULT 'completed',
+    created_at TEXT
+  )`,
+
+  downloads: `CREATE TABLE IF NOT EXISTS downloads (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    app_name TEXT,
+    package_name TEXT,
+    version TEXT,
+    user_id TEXT,
+    ip_address TEXT,
+    country TEXT,
+    user_agent TEXT,
+    status TEXT DEFAULT 'completed',
+    bytes_transferred INTEGER DEFAULT 0,
+    file_size_bytes INTEGER DEFAULT 0,
+    session_id TEXT,
+    error_message TEXT,
+    created_at TEXT,
+    completed_at TEXT
+  )`,
+
+  pending_payments: `CREATE TABLE IF NOT EXISTS pending_payments (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    app_id TEXT,
+    amount REAL DEFAULT 0.0,
+    plan TEXT,
+    payment_method TEXT,
+    status TEXT DEFAULT 'pending',
+    proof_url TEXT,
+    created_at TEXT
+  )`,
+
+  premium_requests: `CREATE TABLE IF NOT EXISTS premium_requests (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    plan TEXT,
+    status TEXT DEFAULT 'pending',
+    created_at TEXT
+  )`,
+
+  audit_logs: `CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    admin_id TEXT,
+    admin_email TEXT,
+    action TEXT,
+    details TEXT,
+    timestamp TEXT
+  )`,
+
+  app_assets: `CREATE TABLE IF NOT EXISTS app_assets (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    asset_type TEXT,
+    r2_bucket TEXT,
+    r2_key TEXT,
+    r2_url TEXT,
+    sha256_hash TEXT,
+    filename TEXT,
+    mime_type TEXT,
+    file_size INTEGER DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT
+  )`,
+
+  html_blocks: `CREATE TABLE IF NOT EXISTS html_blocks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    name TEXT,
+    html_code TEXT NOT NULL,
+    html_content TEXT,
+    placement TEXT NOT NULL,
+    placement_location TEXT,
+    custom_page_id TEXT,
+    status TEXT DEFAULT 'active',
+    published INTEGER DEFAULT 0,
+    visibility TEXT DEFAULT 'draft',
+    created_by TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    published_at TEXT,
+    version INTEGER DEFAULT 1,
+    audit_logs TEXT,
+    r2_key TEXT
+  )`,
+
+  analytics_events: `CREATE TABLE IF NOT EXISTS analytics_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    reporting_date TEXT NOT NULL,
+    visitor_id TEXT NOT NULL,
+    session_id TEXT,
+    user_id TEXT,
+    app_id TEXT,
+    app_name TEXT,
+    package_name TEXT,
+    version TEXT,
+    page_url TEXT,
+    page_title TEXT,
+    country TEXT,
+    country_code TEXT,
+    region TEXT,
+    city TEXT,
+    device_type TEXT,
+    device_model TEXT,
+    os TEXT,
+    browser TEXT,
+    network TEXT,
+    ip_address TEXT,
+    referrer TEXT,
+    outcome TEXT DEFAULT 'success',
+    metadata TEXT,
+    created_at TEXT
+  )`,
+
+  analytics_daily_aggregates: `CREATE TABLE IF NOT EXISTS analytics_daily_aggregates (
+    reporting_date TEXT PRIMARY KEY,
+    total_events INTEGER DEFAULT 0,
+    page_views INTEGER DEFAULT 0,
+    unique_visitors INTEGER DEFAULT 0,
+    downloads_served INTEGER DEFAULT 0,
+    download_clicks INTEGER DEFAULT 0,
+    failed_downloads INTEGER DEFAULT 0,
+    updated_at TEXT
+  )`,
+
+  analytics_download_events: `CREATE TABLE IF NOT EXISTS analytics_download_events (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    app_name TEXT,
+    package_name TEXT,
+    version TEXT,
+    visitor_id TEXT,
+    ip_address TEXT,
+    status TEXT DEFAULT 'completed',
+    bytes_transferred INTEGER DEFAULT 0,
+    file_size_bytes INTEGER DEFAULT 0,
+    timestamp TEXT,
+    reporting_date TEXT
+  )`,
+
+  publishing_audit_logs: `CREATE TABLE IF NOT EXISTS publishing_audit_logs (
+    id TEXT PRIMARY KEY,
+    action TEXT,
+    app_id TEXT NOT NULL,
+    package_name TEXT,
+    app_name TEXT,
+    previous_version TEXT,
+    new_version TEXT,
+    previous_version_code INTEGER,
+    new_version_code INTEGER,
+    actor_id TEXT,
+    r2_apk_key TEXT,
+    r2_apk_size INTEGER,
+    r2_upload_result TEXT,
+    d1_database_result TEXT,
+    metadata_backup_result TEXT,
+    cache_invalidation_result TEXT,
+    publication_status TEXT,
+    created_at TEXT,
+    error_details TEXT
+  )`,
+
+  kv_documents: `CREATE TABLE IF NOT EXISTS kv_documents (
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT,
+    PRIMARY KEY (collection, id)
+  )`,
+};
+
+const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string }>> = {
+  apps: [
+    { name: "slug", definition: "TEXT" },
+    { name: "package_name", definition: "TEXT" },
+    { name: "version", definition: "TEXT" },
+    { name: "version_code", definition: "INTEGER DEFAULT 1" },
+    { name: "short_description", definition: "TEXT" },
+    { name: "description", definition: "TEXT" },
+    { name: "full_description", definition: "TEXT" },
+    { name: "long_description", definition: "TEXT" },
+    { name: "icon", definition: "TEXT" },
+    { name: "icon_url", definition: "TEXT" },
+    { name: "promo_banner", definition: "TEXT" },
+    { name: "feature_graphic", definition: "TEXT" },
+    { name: "screenshots", definition: "TEXT" },
+    { name: "key_features", definition: "TEXT" },
+    { name: "release_items", definition: "TEXT" },
+    { name: "permissions_required", definition: "TEXT" },
+    { name: "data_safety", definition: "TEXT" },
+    { name: "developer", definition: "TEXT" },
+    { name: "verified_developer", definition: "INTEGER DEFAULT 0" },
+    { name: "developer_email", definition: "TEXT" },
+    { name: "contact_email", definition: "TEXT" },
+    { name: "website_link", definition: "TEXT" },
+    { name: "privacy_policy", definition: "TEXT" },
+    { name: "terms_conditions", definition: "TEXT" },
+    { name: "apk_object_key", definition: "TEXT" },
+    { name: "apk_storage_path", definition: "TEXT" },
+    { name: "apk_url", definition: "TEXT" },
+    { name: "apk_file_size", definition: "TEXT" },
+    { name: "file_size_bytes", definition: "INTEGER DEFAULT 0" },
+    { name: "apk_sha256", definition: "TEXT" },
+    { name: "apk_mime_type", definition: "TEXT" },
+    { name: "storage_type", definition: "TEXT DEFAULT 'r2'" },
+    { name: "apk_source", definition: "TEXT DEFAULT 'r2'" },
+    { name: "last_updated", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "initial_release_date", definition: "TEXT" },
+    { name: "downloads_count", definition: "INTEGER DEFAULT 0" },
+    { name: "download_requests_count", definition: "INTEGER DEFAULT 0" },
+    { name: "failed_downloads_count", definition: "INTEGER DEFAULT 0" },
+    { name: "average_rating", definition: "REAL DEFAULT 5.0" },
+    { name: "reviews_count", definition: "INTEGER DEFAULT 0" },
+    { name: "price", definition: "REAL DEFAULT 0.0" },
+    { name: "price_currency", definition: "TEXT DEFAULT 'USD'" },
+    { name: "is_free", definition: "INTEGER DEFAULT 1" },
+    { name: "is_featured", definition: "INTEGER DEFAULT 0" },
+    { name: "published", definition: "INTEGER DEFAULT 1" },
+    { name: "status", definition: "TEXT DEFAULT 'published'" },
+    { name: "visibility", definition: "TEXT DEFAULT 'public'" },
+    { name: "category", definition: "TEXT" },
+    { name: "pricing", definition: "TEXT" },
+    { name: "creator_id", definition: "TEXT" },
+    { name: "uploaded_by", definition: "TEXT" },
+    { name: "owner_id", definition: "TEXT" },
+  ],
+  reviews: [
+    { name: "user_id", definition: "TEXT" },
+    { name: "user_name", definition: "TEXT" },
+    { name: "user_email", definition: "TEXT" },
+    { name: "rating", definition: "REAL DEFAULT 5.0" },
+    { name: "comment", definition: "TEXT" },
+    { name: "helpful_count", definition: "INTEGER DEFAULT 0" },
+    { name: "is_editorial", definition: "INTEGER DEFAULT 0" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+  ],
+  downloads: [
+    { name: "app_name", definition: "TEXT" },
+    { name: "package_name", definition: "TEXT" },
+    { name: "version", definition: "TEXT" },
+    { name: "user_id", definition: "TEXT" },
+    { name: "ip_address", definition: "TEXT" },
+    { name: "country", definition: "TEXT" },
+    { name: "user_agent", definition: "TEXT" },
+    { name: "status", definition: "TEXT DEFAULT 'completed'" },
+    { name: "bytes_transferred", definition: "INTEGER DEFAULT 0" },
+    { name: "file_size_bytes", definition: "INTEGER DEFAULT 0" },
+    { name: "session_id", definition: "TEXT" },
+    { name: "error_message", definition: "TEXT" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "completed_at", definition: "TEXT" },
+  ],
+  users: [
+    { name: "password_hash", definition: "TEXT" },
+    { name: "role", definition: "TEXT DEFAULT 'user'" },
+    { name: "display_name", definition: "TEXT" },
+    { name: "photo_url", definition: "TEXT" },
+    { name: "is_premium", definition: "INTEGER DEFAULT 0" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+  ],
+  html_blocks: [
+    { name: "title", definition: "TEXT" },
+    { name: "name", definition: "TEXT" },
+    { name: "html_code", definition: "TEXT" },
+    { name: "html_content", definition: "TEXT" },
+    { name: "placement", definition: "TEXT" },
+    { name: "placement_location", definition: "TEXT" },
+    { name: "custom_page_id", definition: "TEXT" },
+    { name: "status", definition: "TEXT DEFAULT 'active'" },
+    { name: "published", definition: "INTEGER DEFAULT 0" },
+    { name: "visibility", definition: "TEXT DEFAULT 'draft'" },
+    { name: "created_by", definition: "TEXT" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+    { name: "published_at", definition: "TEXT" },
+    { name: "version", definition: "INTEGER DEFAULT 1" },
+    { name: "audit_logs", definition: "TEXT" },
+    { name: "r2_key", definition: "TEXT" },
+  ],
+  publishing_audit_logs: [
+    { name: "action", definition: "TEXT" },
+    { name: "app_id", definition: "TEXT" },
+    { name: "package_name", definition: "TEXT" },
+    { name: "app_name", definition: "TEXT" },
+    { name: "previous_version", definition: "TEXT" },
+    { name: "new_version", definition: "TEXT" },
+    { name: "previous_version_code", definition: "INTEGER" },
+    { name: "new_version_code", definition: "INTEGER" },
+    { name: "actor_id", definition: "TEXT" },
+    { name: "r2_apk_key", definition: "TEXT" },
+    { name: "r2_apk_size", definition: "INTEGER" },
+    { name: "r2_upload_result", definition: "TEXT" },
+    { name: "d1_database_result", definition: "TEXT" },
+    { name: "metadata_backup_result", definition: "TEXT" },
+    { name: "cache_invalidation_result", definition: "TEXT" },
+    { name: "publication_status", definition: "TEXT" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "error_details", definition: "TEXT" },
+  ],
+};
+
+const CREATE_INDEX_STATEMENTS = [
+  "CREATE INDEX IF NOT EXISTS idx_apps_package ON apps(package_name)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_slug ON apps(slug)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_category ON apps(category)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_updated ON apps(updated_at)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_app ON reviews(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_downloads_app ON downloads(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_downloads_app_id ON downloads(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status)",
+  "CREATE INDEX IF NOT EXISTS idx_downloads_created_at ON downloads(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_downloads_session_id ON downloads(session_id)",
+  "CREATE INDEX IF NOT EXISTS idx_html_blocks_placement ON html_blocks(placement)",
+  "CREATE INDEX IF NOT EXISTS idx_html_blocks_status ON html_blocks(status)",
+  "CREATE INDEX IF NOT EXISTS idx_html_blocks_published ON html_blocks(published)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_type ON analytics_events(event_type)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_date ON analytics_events(reporting_date)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_ts ON analytics_events(timestamp_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_app ON analytics_events(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_visitor ON analytics_events(visitor_id)",
+  "CREATE INDEX IF NOT EXISTS idx_dl_events_app ON analytics_download_events(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_dl_events_date ON analytics_download_events(reporting_date)",
+  "CREATE INDEX IF NOT EXISTS idx_publishing_audit_app_id ON publishing_audit_logs(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_publishing_audit_created_at ON publishing_audit_logs(created_at)",
+];
+
+async function listExistingTables(db: D1Database): Promise<string[]> {
+  const { results } = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'")
+    .all<{ name: string }>();
+  return (results || []).map((r) => String(r.name)).filter(Boolean);
+}
+
+async function listTableColumns(db: D1Database, tableName: string): Promise<Set<string>> {
+  const { results } = await db.prepare(`PRAGMA table_info(${tableName})`).all<{ name: string }>();
+  return new Set((results || []).map((r) => String(r.name).toLowerCase()));
+}
+
+async function restoreEmptyAppsFromR2Catalog(db: D1Database, bucket: R2Bucket, logs: string[]): Promise<number> {
+  const countRow = await db.prepare("SELECT COUNT(*) as cnt FROM apps").first<{ cnt: number }>();
+  if (Number(countRow?.cnt || 0) > 0) {
+    return 0;
+  }
+
+  let catObj: R2ObjectBody | null = null;
+  try {
+    catObj = await bucket.get("appstore/catalog.json");
+  } catch (err: any) {
+    logs.push(`[D1 Init] Could not check R2 appstore/catalog.json for empty-table backfill: ${err?.message || err}`);
+    return 0;
+  }
+  if (!catObj) return 0;
+
+  let parsed: any = null;
+  try {
+    parsed = await catObj.json();
+  } catch (err: any) {
+    logs.push(`[D1 Init] Invalid JSON in R2 appstore/catalog.json: ${err?.message || err}`);
+    return 0;
+  }
+
+  const appsList = Array.isArray(parsed?.apps) ? parsed.apps : [];
+  if (appsList.length === 0) return 0;
+
+  let restored = 0;
+  for (const a of appsList) {
+    const id = String(a?.id || "").trim().toLowerCase();
+    if (!id) continue;
+    const nowIso = new Date().toISOString();
+    const toJsonText = (val: any) => (typeof val === "string" ? val : JSON.stringify(Array.isArray(val) ? val : []));
+
+    await db.prepare(`
+      INSERT OR IGNORE INTO apps (
+        id, name, slug, package_name, version, version_code, short_description, description,
+        full_description, long_description, icon, icon_url, promo_banner, feature_graphic,
+        screenshots, key_features, release_items, permissions_required, data_safety,
+        developer, verified_developer, developer_email, contact_email, website_link,
+        privacy_policy, terms_conditions, apk_object_key, apk_storage_path, apk_url,
+        apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
+        last_updated, updated_at, created_at, initial_release_date, downloads_count,
+        download_requests_count, failed_downloads_count, average_rating, reviews_count,
+        price, price_currency, is_free, is_featured, published, status, visibility,
+        category, pricing, creator_id, uploaded_by, owner_id
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      )
+    `).bind(
+      id,
+      a.name || id,
+      a.slug || id,
+      a.package_name || a.packageName || "",
+      a.version || "1.0.0",
+      Number(a.version_code || a.versionCode || 1),
+      a.short_description || a.shortDescription || "",
+      a.description || "",
+      a.full_description || a.fullDescription || a.description || "",
+      a.long_description || a.longDescription || a.description || "",
+      a.icon || a.icon_url || a.iconUrl || "",
+      a.icon_url || a.iconUrl || a.icon || "",
+      a.promo_banner || a.promoBanner || "",
+      a.feature_graphic || a.featureGraphic || "",
+      toJsonText(a.screenshots),
+      toJsonText(a.key_features ?? a.keyFeatures),
+      toJsonText(a.release_items ?? a.releaseItems),
+      toJsonText(a.permissions_required ?? a.permissionsRequired),
+      toJsonText(a.data_safety ?? a.dataSafety),
+      a.developer || "Tonygists",
+      a.verified_developer || a.verifiedDeveloper ? 1 : 0,
+      a.developer_email || a.developerEmail || "",
+      a.contact_email || a.contactEmail || "",
+      a.website_link || a.websiteLink || "",
+      a.privacy_policy || a.privacyPolicy || "",
+      a.terms_conditions || a.termsConditions || "",
+      a.apk_object_key || a.apkObjectKey || a.apk_storage_path || a.apkStoragePath || "",
+      a.apk_storage_path || a.apkStoragePath || a.apk_object_key || a.apkObjectKey || "",
+      a.apk_url || a.apkUrl || `/api/apps/${id}/download`,
+      a.apk_file_size || a.apkSize || a.apkFileSize || "",
+      Number(a.file_size_bytes || a.fileSizeBytes || 0),
+      a.apk_sha256 || a.apkSha256 || "",
+      a.apk_mime_type || a.apkMimeType || "application/vnd.android.package-archive",
+      a.storage_type || a.storageType || "r2",
+      a.apk_source || a.apkSource || "r2",
+      a.last_updated || a.lastUpdated || "",
+      a.updated_at || a.updatedAt || nowIso,
+      a.created_at || a.createdAt || nowIso,
+      a.initial_release_date || a.initialReleaseDate || a.last_updated || a.lastUpdated || "",
+      Number(a.downloads_count ?? a.downloadsCount ?? 0),
+      Number(a.download_requests_count ?? a.downloadRequestsCount ?? 0),
+      Number(a.failed_downloads_count ?? a.failedDownloadsCount ?? 0),
+      Number(a.average_rating ?? a.averageRating ?? 5.0),
+      Number(a.reviews_count ?? a.reviewsCount ?? 0),
+      Number(a.price ?? 0.0),
+      a.price_currency || a.priceCurrency || "USD",
+      a.is_free === false || a.is_free === 0 ? 0 : 1,
+      a.is_featured || a.isFeatured ? 1 : 0,
+      a.published === false || a.published === 0 || a.published === "0" ? 0 : 1,
+      a.status || "published",
+      a.visibility || "public",
+      a.category || "Utilities",
+      a.pricing || "free",
+      a.creator_id || a.creatorId || "",
+      a.uploaded_by || a.uploadedBy || "",
+      a.owner_id || a.ownerId || ""
+    ).run();
+    restored++;
+  }
+
+  if (restored > 0) {
+    logs.push(`[D1 Init] Restored ${restored} existing app record(s) from R2 appstore/catalog.json into empty apps table using INSERT OR IGNORE.`);
+  }
+  return restored;
+}
+
+export async function inspectD1SchemaStatus(db: D1Database): Promise<{
+  existingTables: string[];
+  missingTables: string[];
+  migrationVersion: number;
+  ready: boolean;
+}> {
+  const existingTables = await listExistingTables(db);
+  const existingSet = new Set(existingTables);
+  const missingTables = REQUIRED_TABLES.filter((t) => !existingSet.has(t));
+
+  let migrationVersion = 0;
+  if (existingSet.has("schema_migrations")) {
+    const row = await db
+      .prepare("SELECT MAX(version) as ver FROM schema_migrations")
+      .first<{ ver: number }>()
+      .catch(() => null);
+    migrationVersion = Number(row?.ver || 0);
+  }
+
+  return {
+    existingTables,
+    missingTables: [...missingTables],
+    migrationVersion,
+    ready: missingTables.length === 0 && migrationVersion >= SCHEMA_VERSION,
+  };
+}
+
+/**
+ * Validates connection, creates any missing tables/columns/indexes idempotently,
+ * restores catalog records only if apps table was completely empty, and verifies all tables exist.
+ * Throws if any required table fails to create or cannot be verified.
+ */
+export async function ensureD1DatabaseInitialized(
+  db: D1Database,
+  bucket?: R2Bucket | null,
+  forceFullCheck = false
+): Promise<D1InitReport> {
+  const logs: string[] = [];
+  if (!db) {
+    throw new Error(
+      `Cloudflare D1 database binding 'DB' (tonygists_db: ${EXPECTED_D1_DATABASE_ID}) is missing from environment.`
+    );
+  }
+
+  // 1. Validate live D1 connection
+  const ping = await db.prepare("SELECT 1 as ok").first<{ ok: number }>();
+  if (ping?.ok !== 1) {
+    throw new Error("Cloudflare D1 connection validation failed (SELECT 1 did not return ok=1).");
+  }
+
+  const beforeStatus = await inspectD1SchemaStatus(db);
+  if (beforeStatus.ready && !forceFullCheck) {
+    return {
+      ready: true,
+      initializedNow: false,
+      existingTables: beforeStatus.existingTables,
+      createdTables: [],
+      addedColumns: [],
+      missingTables: [],
+      restoredFromR2Catalog: 0,
+      logs: [`[D1 Init] All ${REQUIRED_TABLES.length} tables verified (schema v${beforeStatus.migrationVersion}).`],
+    };
+  }
+
+  const beforeSet = new Set(beforeStatus.existingTables);
+  const createdTables: string[] = [];
+  const addedColumns: string[] = [];
+
+  // 2. Execute CREATE TABLE IF NOT EXISTS for every required table
+  for (const tableName of REQUIRED_TABLES) {
+    const ddl = CREATE_TABLE_STATEMENTS[tableName];
+    try {
+      await db.prepare(ddl).run();
+      if (!beforeSet.has(tableName)) {
+        createdTables.push(tableName);
+        logs.push(`[D1 Migration] Created missing table: ${tableName}`);
+      }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      logs.push(`[D1 Migration ERROR] Failed creating table '${tableName}': ${msg}`);
+      console.error(`[D1 Migration ERROR] Failed creating table '${tableName}':`, msg);
+      throw new Error(`D1 migration failed creating table '${tableName}': ${msg}`);
+    }
+  }
+
+  // 3. Inspect existing tables and add any missing columns safely (no destructive ops)
+  for (const [tableName, expectedCols] of Object.entries(EXPECTED_COLUMNS)) {
+    const currentCols = await listTableColumns(db, tableName);
+    for (const col of expectedCols) {
+      if (!currentCols.has(col.name.toLowerCase())) {
+        try {
+          await db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${col.name} ${col.definition}`).run();
+          addedColumns.push(`${tableName}.${col.name}`);
+          logs.push(`[D1 Migration] Added missing column: ${tableName}.${col.name}`);
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          if (!/duplicate column name/i.test(msg)) {
+            logs.push(`[D1 Migration ERROR] Failed adding column '${tableName}.${col.name}': ${msg}`);
+            throw new Error(`D1 migration failed adding column '${tableName}.${col.name}': ${msg}`);
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Create all required indexes idempotently
+  for (const idxSql of CREATE_INDEX_STATEMENTS) {
+    try {
+      await db.prepare(idxSql).run();
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      logs.push(`[D1 Migration ERROR] Failed creating index (${idxSql}): ${msg}`);
+      throw new Error(`D1 migration failed creating index: ${msg}`);
+    }
+  }
+
+  // 5. Strict post-migration verification of every required table
+  const afterTables = await listExistingTables(db);
+  const afterSet = new Set(afterTables);
+  const stillMissing = REQUIRED_TABLES.filter((t) => !afterSet.has(t));
+  if (stillMissing.length > 0) {
+    throw new Error(
+      `D1 schema verification failed after migration. Missing required table(s): ${stillMissing.join(", ")}`
+    );
+  }
+
+  // 6. If apps table is empty and R2 catalog exists, backfill existing records safely via INSERT OR IGNORE
+  let restoredFromR2Catalog = 0;
+  if (bucket) {
+    restoredFromR2Catalog = await restoreEmptyAppsFromR2Catalog(db, bucket, logs);
+  }
+
+  // 7. Record applied migration version
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO schema_migrations (id, version, name, applied_at, tables_count)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .bind("0008_complete_schema", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema", nowIso, afterTables.length)
+    .run();
+
+  logs.push(
+    `[D1 Migration] Schema v${SCHEMA_VERSION} verified (${afterTables.length} tables, ${createdTables.length} created, ${addedColumns.length} columns added).`
+  );
+  console.log(logs.join("\n"));
+
+  return {
+    ready: true,
+    initializedNow: createdTables.length > 0 || addedColumns.length > 0 || beforeStatus.migrationVersion < SCHEMA_VERSION,
+    existingTables: afterTables,
+    createdTables,
+    addedColumns,
+    missingTables: [],
+    restoredFromR2Catalog,
+    logs,
+  };
+}

@@ -5,6 +5,7 @@
  */
 
 import { analyzeApkBinary } from "./src/lib/apkBinaryParser";
+import { ensureD1DatabaseInitialized } from "./d1SchemaInitializer";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -14,129 +15,11 @@ export interface WorkerEnv {
 }
 
 export async function ensureAuxTables(db: D1Database): Promise<void> {
-  const stmts = [
-    `CREATE TABLE IF NOT EXISTS kv_documents (
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      data TEXT NOT NULL,
-      updated_at TEXT,
-      PRIMARY KEY (collection, id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS deleted_apps (
-      id TEXT PRIMARY KEY,
-      deleted_at TEXT,
-      deleted_by TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS app_backups (
-      backup_key TEXT PRIMARY KEY,
-      app_id TEXT NOT NULL,
-      version TEXT,
-      version_code INTEGER,
-      apk_object_key TEXT,
-      created_at TEXT,
-      metadata TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS app_assets (
-      id TEXT PRIMARY KEY,
-      app_id TEXT NOT NULL,
-      asset_type TEXT,
-      r2_bucket TEXT,
-      r2_key TEXT,
-      r2_url TEXT,
-      sha256_hash TEXT,
-      filename TEXT,
-      mime_type TEXT,
-      file_size INTEGER DEFAULT 0,
-      created_at TEXT,
-      updated_at TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS publishing_audit_logs (
-      id TEXT PRIMARY KEY,
-      action TEXT,
-      app_id TEXT NOT NULL,
-      package_name TEXT,
-      app_name TEXT,
-      previous_version TEXT,
-      new_version TEXT,
-      previous_version_code INTEGER,
-      new_version_code INTEGER,
-      actor_id TEXT,
-      r2_apk_key TEXT,
-      r2_apk_size INTEGER,
-      r2_upload_result TEXT,
-      d1_database_result TEXT,
-      metadata_backup_result TEXT,
-      cache_invalidation_result TEXT,
-      publication_status TEXT,
-      created_at TEXT,
-      error_details TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS analytics_events (
-      id TEXT PRIMARY KEY,
-      event_type TEXT NOT NULL,
-      timestamp TEXT NOT NULL,
-      timestamp_ms INTEGER NOT NULL,
-      reporting_date TEXT NOT NULL,
-      visitor_id TEXT NOT NULL,
-      session_id TEXT,
-      user_id TEXT,
-      app_id TEXT,
-      app_name TEXT,
-      package_name TEXT,
-      version TEXT,
-      page_url TEXT,
-      page_title TEXT,
-      country TEXT,
-      country_code TEXT,
-      region TEXT,
-      city TEXT,
-      device_type TEXT,
-      device_model TEXT,
-      os TEXT,
-      browser TEXT,
-      network TEXT,
-      ip_address TEXT,
-      referrer TEXT,
-      outcome TEXT DEFAULT 'success',
-      metadata TEXT,
-      created_at TEXT
-    )`
-  ];
-
-  for (const sql of stmts) {
-    await db.prepare(sql).run().catch(() => {});
-  }
+  await ensureD1DatabaseInitialized(db);
 }
 
 export async function ensureAppsMissingColumns(db: D1Database): Promise<void> {
-  const cols = [
-    "ALTER TABLE apps ADD COLUMN permissions_required TEXT",
-    "ALTER TABLE apps ADD COLUMN data_safety TEXT",
-    "ALTER TABLE apps ADD COLUMN developer TEXT",
-    "ALTER TABLE apps ADD COLUMN verified_developer INTEGER DEFAULT 0",
-    "ALTER TABLE apps ADD COLUMN contact_email TEXT",
-    "ALTER TABLE apps ADD COLUMN website_link TEXT",
-    "ALTER TABLE apps ADD COLUMN privacy_policy TEXT",
-    "ALTER TABLE apps ADD COLUMN terms_conditions TEXT",
-    "ALTER TABLE apps ADD COLUMN initial_release_date TEXT",
-    "ALTER TABLE apps ADD COLUMN price REAL DEFAULT 0.0",
-    "ALTER TABLE apps ADD COLUMN price_currency TEXT DEFAULT 'USD'",
-    "ALTER TABLE apps ADD COLUMN is_free INTEGER DEFAULT 1",
-    "ALTER TABLE apps ADD COLUMN is_featured INTEGER DEFAULT 0",
-    "ALTER TABLE apps ADD COLUMN status TEXT DEFAULT 'published'",
-    "ALTER TABLE apps ADD COLUMN visibility TEXT DEFAULT 'public'",
-    "ALTER TABLE apps ADD COLUMN uploaded_by TEXT",
-    "ALTER TABLE apps ADD COLUMN owner_id TEXT",
-    "ALTER TABLE apps ADD COLUMN download_requests_count INTEGER DEFAULT 0",
-    "ALTER TABLE apps ADD COLUMN failed_downloads_count INTEGER DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN helpful_count INTEGER DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN user_email TEXT",
-    "ALTER TABLE reviews ADD COLUMN is_editorial INTEGER DEFAULT 0",
-    "ALTER TABLE reviews ADD COLUMN updated_at TEXT"
-  ];
-  for (const sql of cols) {
-    await db.prepare(sql).run().catch(() => {});
-  }
+  await ensureD1DatabaseInitialized(db, null, true);
 }
 
 function resolveBucket(env: WorkerEnv): R2Bucket {
