@@ -71,8 +71,9 @@ import {
   BarChart3,
   Users
 } from "lucide-react";
-import { AppDetails, AppCategory, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
+import { AppDetails, AppCategory, AppReleaseItem, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
 import { formatBytes, isExternalApk, getFormattedExternalApkUrl, getFormattedImageUrl, extractGoogleDriveFileId, constructGoogleDriveDirectUrl, isGoogleDriveFolder, isValidGoogleDriveApkInput, GOOGLE_DRIVE_APK_FOLDER_ID, isWebApkPackage, generateWebApkAppId, validatePackageUniqueness, parseVersionFromName } from "../lib/apkUtils";
+import { analyzeApkBinary } from "../lib/apkBinaryParser";
 import { analyzeExternalApkUrl, ExtractedApkMetadata, normalizeExternalApkUrl } from "../lib/externalApkAnalyzer";
 import { 
   addOrUpdateApp, 
@@ -2808,177 +2809,191 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
 
     setApkFile(file);
     setApkFileName(file.name);
+    setIsFormDirty(true);
+    setForceUpdateLastUpdated(true);
 
-    // Initial size calculation for optimistic display
-    const sizeInMB = (((file?.size || 0)) / (1024 * 1024)).toFixed(1);
-    setApkSize(`${sizeInMB} MB`);
+    // Initial size calculation for immediate feedback
+    setApkSize(formatBytes(file.size));
 
-    // Parse filename immediately on client side to extract version details (e.g. V_v2.1 -> Version: 2.1.0, Code: 201)
     const fnParsed = parseVersionFromName(file.name);
-    if (fnParsed.versionName) {
-      setVersion(fnParsed.versionName);
-    }
-    if (fnParsed.versionCode) {
-      setVersionCode(fnParsed.versionCode);
-    }
+    if (fnParsed.versionName) setVersion(fnParsed.versionName);
+    if (fnParsed.versionCode) setVersionCode(fnParsed.versionCode);
 
     setIsProcessingApk(true);
-    setApkUploadProgress(0);
+    setApkUploadProgress(15);
     setSuccessMsg(null);
     setErrorMsg(null);
 
     try {
-      // 1. Send APK file directly to /api/apk/extract via multipart form-data
-      const formData = new FormData();
-      formData.append("apk", file);
+      // 1. Analyze binary APK (AndroidManifest.xml, resources, icon, SHA-256) directly in browser
+      const localMeta = await analyzeApkBinary(file, file.name);
+      setApkUploadProgress(65);
 
-      setApkUploadProgress(30);
-      const response = await fetch("/api/apk/extract", {
-        method: "POST",
-        body: formData
-      });
+      let meta: any = {
+        ...localMeta,
+        apkUrl: `/api/apps/${cleanIdFromValue(appId || localMeta.appName)}/download`
+      };
+
+      // 2. If binary manifest missed key fields, also query backend /api/apk/extract when available
+      if (localMeta.source !== "binary_manifest" || !localMeta.iconUrl) {
+        try {
+          const formData = new FormData();
+          formData.append("apk", file);
+          const response = await fetch("/api/apk/extract", {
+            method: "POST",
+            body: formData
+          });
+          const ct = (response.headers.get("content-type") || "").toLowerCase();
+          if (response.ok && ct.includes("application/json")) {
+            const res = await response.json().catch(() => null);
+            if (res && res.success && res.metadata) {
+              const srv = res.metadata;
+              meta = {
+                ...meta,
+                appName: (meta.source === "binary_manifest" && meta.appName) ? meta.appName : (srv.appName || meta.appName),
+                packageName: (meta.source === "binary_manifest" && meta.packageName) ? meta.packageName : (srv.packageName || meta.packageName),
+                version: (meta.source === "binary_manifest" && meta.versionName) ? meta.versionName : (srv.version || srv.versionName || meta.version),
+                versionName: (meta.source === "binary_manifest" && meta.versionName) ? meta.versionName : (srv.versionName || srv.version || meta.versionName),
+                versionCode: (meta.source === "binary_manifest" && meta.versionCode > 1) ? meta.versionCode : (Number(srv.versionCode) || meta.versionCode),
+                minAndroid: meta.minAndroid || srv.minAndroid,
+                targetAndroid: meta.targetAndroid || srv.targetAndroid,
+                apkSize: meta.apkSize || srv.apkSize,
+                apkSha256: meta.apkSha256 || srv.apkSha256,
+                permissionsRequired: meta.permissionsRequired?.length ? meta.permissionsRequired : (srv.permissionsRequired || []),
+                iconUrl: meta.iconUrl || srv.iconUrl || "",
+                apkUrl: srv.apkUrl || meta.apkUrl,
+                isWebApk: Boolean(meta.isWebApk || srv.isWebApk),
+                suggestedAppId: srv.suggestedAppId
+              };
+            }
+          }
+        } catch (extractErr) {
+          console.warn("[handleApkUpload] /api/apk/extract optional fallback skipped:", extractErr);
+        }
+      }
+
       setApkUploadProgress(100);
 
-      if (response.ok) {
-        const res = await response.json().catch(() => null);
-        if (res && res.success && res.metadata) {
-          const meta = res.metadata;
-          const uploadedUrl = meta.apkUrl || `/uploads/${file.name}`;
-          setApkUrl(uploadedUrl);
-          if (meta.appName) setAppName(meta.appName);
-          if (meta.packageName) setPackageName(meta.packageName);
-          
-          const extractedVersionName = (meta.version && meta.version !== "1.0.0") 
-            ? meta.version 
-            : ((meta.versionName && meta.versionName !== "1.0.0") 
-              ? meta.versionName 
-              : (fnParsed.versionName || "2.0.0"));
-          
-          const extractedVersionCode = (Number(meta.versionCode) > 1) 
-            ? Number(meta.versionCode) 
-            : (fnParsed.versionCode || 2);
+      // Apply detected APK details, overriding existing form values with the uploaded APK metadata
+      const extractedVersionName = meta.versionName || meta.version || fnParsed.versionName || "1.0.0";
+      const extractedVersionCode = Number(meta.versionCode) > 0 ? Number(meta.versionCode) : (fnParsed.versionCode || 1);
 
-          setVersion(extractedVersionName);
-          setVersionCode(extractedVersionCode);
+      setVersion(extractedVersionName);
+      setVersionCode(extractedVersionCode);
+      if (meta.apkSize) setApkSize(meta.apkSize);
+      if (meta.minAndroid) setMinAndroid(meta.minAndroid);
+      if (meta.targetAndroid) setTargetAndroid(meta.targetAndroid);
+      if (meta.apkSha256) setCurrentApkSha256(meta.apkSha256);
 
-          if (meta.apkSize) setApkSize(meta.apkSize);
-          if (meta.minAndroid) setMinAndroid(meta.minAndroid);
-          if (meta.targetAndroid) setTargetAndroid(meta.targetAndroid);
-          if (meta.apkSha256) setCurrentApkSha256(meta.apkSha256);
+      const detectedPkg = (meta.packageName || "").trim();
+      if (detectedPkg) setPackageName(detectedPkg);
 
-          const isWebApk = Boolean(meta.isWebApk || isWebApkPackage(meta.packageName));
-          setIsWebApkDetected(isWebApk);
-          
-          if (meta.permissionsRequired && meta.permissionsRequired.length > 0) {
-            setPermissionsText(meta.permissionsRequired.join("\n"));
-          }
-          if (meta.iconUrl) {
-            setAppIcon(meta.iconUrl);
-          }
-          if (meta.apkUrl) {
-            setApkUrl(meta.apkUrl);
-          }
+      const detectedName = (meta.appName || "").trim();
+      if (detectedName && detectedName !== "App" && detectedName !== "Application") {
+        setAppName(detectedName);
+      }
 
-          // Check if this package name matches an existing published app
-          const incomingPackage = (meta.packageName || "").trim().toLowerCase();
-          let matchedExistingApp: any = null;
-          if (!isWebApk && incomingPackage) {
-            matchedExistingApp = apps.find(a => 
-              a.packageName && 
-              !isWebApkPackage(a.packageName) && 
-              a.packageName.trim().toLowerCase() === incomingPackage
-            );
-          }
-          if (!matchedExistingApp && meta.appName) {
-            const metaCleanId = meta.appName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-            matchedExistingApp = apps.find(a => 
-              (a.id && a.id.toLowerCase() === metaCleanId) || 
-              (a.slug && a.slug.toLowerCase() === metaCleanId)
-            );
-          }
+      const isWebApk = Boolean(meta.isWebApk || isWebApkPackage(detectedPkg));
+      setIsWebApkDetected(isWebApk);
 
-          if (matchedExistingApp) {
-            // Seamlessly bind to existing application record to update it while overriding with new APK metadata
-            setIsEditing(true);
-            setEditingAppId(matchedExistingApp.id);
-            setAppId(matchedExistingApp.id);
-            if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
-            if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
-            if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
-            if (matchedExistingApp.description) setDescription(matchedExistingApp.description);
-            if (matchedExistingApp.price !== undefined) setPrice(matchedExistingApp.price);
-            if (matchedExistingApp.isFree !== undefined) setIsFree(matchedExistingApp.isFree);
-            if (matchedExistingApp.screenshots && matchedExistingApp.screenshots.length > 0) {
-              setScreenshotsList(matchedExistingApp.screenshots);
-            }
-            if (matchedExistingApp.promoBanner) setPromoBanner(matchedExistingApp.promoBanner);
-            if (matchedExistingApp.featureGraphic) setFeatureGraphic(matchedExistingApp.featureGraphic);
-            if (matchedExistingApp.privacyPolicy) setPrivacyPolicy(matchedExistingApp.privacyPolicy);
-            if (matchedExistingApp.termsConditions) setTermsConditions(matchedExistingApp.termsConditions);
-            if (matchedExistingApp.contactEmail) setContactEmail(matchedExistingApp.contactEmail);
-            if (matchedExistingApp.websiteLink) setWebsiteLink(matchedExistingApp.websiteLink);
-            if (matchedExistingApp.keyFeatures && matchedExistingApp.keyFeatures.length > 0) {
-              setKeyFeaturesText(matchedExistingApp.keyFeatures.join("\n"));
-            }
+      if (Array.isArray(meta.permissionsRequired) && meta.permissionsRequired.length > 0) {
+        setPermissionsText(meta.permissionsRequired.join("\n"));
+      }
+      if (meta.iconUrl && !iconFile) {
+        setAppIcon(meta.iconUrl);
+      }
 
-            // Precedence to extracted APK metadata
-            const newName = (meta.appName && meta.appName !== "App" && meta.appName !== "Application") ? meta.appName : matchedExistingApp.name;
-            if (newName) setAppName(newName);
+      // Check if this package name or slug matches an existing application in the store
+      const incomingPackage = detectedPkg.toLowerCase();
+      let matchedExistingApp: AppDetails | undefined = undefined;
+      if (!isWebApk && incomingPackage) {
+        matchedExistingApp = apps.find(a =>
+          a.packageName &&
+          !isWebApkPackage(a.packageName) &&
+          a.packageName.trim().toLowerCase() === incomingPackage
+        );
+      }
+      if (!matchedExistingApp && isEditing && editingAppId) {
+        matchedExistingApp = apps.find(a => a.id === editingAppId);
+      }
+      if (!matchedExistingApp && detectedName) {
+        const metaCleanId = detectedName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+        matchedExistingApp = apps.find(a =>
+          (a.id && a.id.toLowerCase() === metaCleanId) ||
+          (a.slug && a.slug.toLowerCase() === metaCleanId)
+        );
+      }
 
-            const newPackage = meta.packageName || matchedExistingApp.packageName;
-            if (newPackage) setPackageName(newPackage);
-
-            const newIcon = meta.iconUrl || matchedExistingApp.icon || matchedExistingApp.iconUrl;
-            if (newIcon) setAppIcon(newIcon);
-
-            const currentVc = Number(matchedExistingApp.versionCode || 0);
-            let nextVc = extractedVersionCode;
-            if (nextVc <= currentVc) {
-              nextVc = currentVc + 1;
-            }
-            setVersionCode(nextVc);
-
-            // Extract & override Version Name
-            let newVersion = extractedVersionName;
-            if (!newVersion || newVersion === matchedExistingApp.version || (newVersion === "1.0.0" && nextVc > 1)) {
-              if (matchedExistingApp.version && matchedExistingApp.version !== "1.0.0") {
-                const parts = matchedExistingApp.version.split(".");
-                const major = (parseInt(parts[0], 10) || 1) + 1;
-                newVersion = `${major}.0.0`;
-              } else {
-                newVersion = `v${nextVc}.0.0`;
-              }
-            }
-            setVersion(newVersion);
-
-            setDuplicateVersionWarning(null);
-            setErrorMsg(null);
-            setSuccessMsg(`Existing app detected: "${matchedExistingApp.name}" (${matchedExistingApp.id}). Application details updated to v${newVersion} (versionCode: ${nextVc}). All metadata and release history preserved.`);
-          } else {
-              if (!isEditing) {
-                if (isWebApk && meta.suggestedAppId) {
-                  setAppId(meta.suggestedAppId);
-                } else {
-                  const metaCleanId = (meta.appName || "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-                  if (metaCleanId) setAppId(metaCleanId);
-                }
-              }
-              if (isWebApk) {
-                setSuccessMsg(`Generated WebAPK package detected (${meta.packageName}). Using unique application ID.`);
-              } else {
-                setSuccessMsg("APK file uploaded, analyzed, and organized successfully!");
-              }
-            }
-          }
+      if (matchedExistingApp) {
+        // Bind to existing app record while preserving all non-APK store listing fields
+        setIsEditing(true);
+        setEditingAppId(matchedExistingApp.id);
+        setAppId(matchedExistingApp.id);
+        if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
+        if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
+        if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
+        if (matchedExistingApp.description) setDescription(matchedExistingApp.description);
+        if (matchedExistingApp.price !== undefined) setPrice(matchedExistingApp.price);
+        if (matchedExistingApp.isFree !== undefined) setIsFree(matchedExistingApp.isFree);
+        if (matchedExistingApp.screenshots && matchedExistingApp.screenshots.length > 0) {
+          setScreenshotsList(matchedExistingApp.screenshots);
+        }
+        if (matchedExistingApp.promoBanner) setPromoBanner(matchedExistingApp.promoBanner);
+        if (matchedExistingApp.featureGraphic) setFeatureGraphic(matchedExistingApp.featureGraphic);
+        if (matchedExistingApp.privacyPolicy) setPrivacyPolicy(matchedExistingApp.privacyPolicy);
+        if (matchedExistingApp.termsConditions) setTermsConditions(matchedExistingApp.termsConditions);
+        if (matchedExistingApp.contactEmail) setContactEmail(matchedExistingApp.contactEmail);
+        if (matchedExistingApp.websiteLink) setWebsiteLink(matchedExistingApp.websiteLink);
+        if (matchedExistingApp.keyFeatures && matchedExistingApp.keyFeatures.length > 0) {
+          setKeyFeaturesText(matchedExistingApp.keyFeatures.join("\n"));
         }
 
-      setSuccessMsg("APK file uploaded, analyzed, and organized successfully!");
+        // Override APK & version fields with the newly uploaded APK's detected values
+        if (detectedName && detectedName !== "App" && detectedName !== "Application") {
+          setAppName(detectedName);
+        } else if (matchedExistingApp.name) {
+          setAppName(matchedExistingApp.name);
+        }
+        if (detectedPkg) {
+          setPackageName(detectedPkg);
+        } else if (matchedExistingApp.packageName) {
+          setPackageName(matchedExistingApp.packageName);
+        }
+        if (!iconFile) {
+          const preferredIcon = meta.iconUrl || matchedExistingApp.icon || matchedExistingApp.iconUrl;
+          if (preferredIcon) setAppIcon(preferredIcon);
+        }
+        setVersion(extractedVersionName);
+        setVersionCode(extractedVersionCode);
+        setApkUrl(`/api/apps/${matchedExistingApp.id}/download`);
+        setDuplicateVersionWarning(null);
+        setErrorMsg(null);
+        setSuccessMsg(`APK analyzed: "${detectedName || matchedExistingApp.name}" (${detectedPkg || matchedExistingApp.packageName}) — v${extractedVersionName} (versionCode: ${extractedVersionCode}, ${meta.apkSize}). Click Save to publish updates.`);
+      } else {
+        if (!isEditing) {
+          if (isWebApk && meta.suggestedAppId) {
+            setAppId(meta.suggestedAppId);
+          } else {
+            const metaCleanId = (detectedName || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+            if (metaCleanId) setAppId(metaCleanId);
+          }
+        }
+        if (isWebApk) {
+          setSuccessMsg(`Generated WebAPK analyzed (${detectedPkg}) — v${extractedVersionName} (versionCode: ${extractedVersionCode}).`);
+        } else {
+          setSuccessMsg(`APK analyzed: ${detectedName} (${detectedPkg}) — v${extractedVersionName} (versionCode: ${extractedVersionCode}, ${meta.apkSize}). Click Save to publish.`);
+        }
+      }
     } catch (err: any) {
-      setErrorMsg(`Failed to upload APK file: ${err?.message || String(err)}`);
+      setErrorMsg(`Failed to analyze APK file: ${err?.message || String(err)}`);
     } finally {
       setIsProcessingApk(false);
     }
   };
+
+  function cleanIdFromValue(val?: string): string {
+    return (val || "app").trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "app";
+  }
 
   const handleIconUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -3175,25 +3190,9 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
       }
     }
 
-    // 3. Strict versionCode validation for APK releases
+    // 3. Synchronize explicit versionCode for APK releases without async React state lag
     const existingAppRef = targetExistingApp || (isEditing ? apps.find(a => a.id === editingAppId || a.id === cleanAppId) : null);
-    if (existingAppRef) {
-      const currentPublishedVc = Number(existingAppRef.versionCode || 0);
-      const targetVc = versionCode !== null && versionCode !== undefined ? Number(versionCode) : null;
-      const isIdenticalSha = Boolean(
-        currentApkSha256 &&
-        existingAppRef.apkSha256 &&
-        currentApkSha256.toLowerCase() === existingAppRef.apkSha256.toLowerCase()
-      );
-
-      if (apkFile && targetVc !== null) {
-        if (targetVc <= currentPublishedVc && !isIdenticalSha) {
-          const autoVc = currentPublishedVc + 1;
-          setVersionCode(autoVc);
-        }
-      }
-
-    }
+    const effectiveVersionCode = Number(versionCode) > 0 ? Number(versionCode) : (existingAppRef?.versionCode || 1);
 
     setIsPublishing(true);
     setActionStatus("uploading");
@@ -3403,10 +3402,10 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
         packageName: cleanPackageName,
         isWebApk,
         apkSha256: currentApkSha256 || existingApp?.apkSha256 || "",
-        versionCode: Number(versionCode) || existingApp?.versionCode || 1,
+        versionCode: effectiveVersionCode,
         apkUrl: storageType === "r2" ? (existingApp?.apkUrl || "") : (finalApkUrl || ""),
         googleDriveFileId: storageType === "r2" ? "" : ((googleDriveFileId && typeof googleDriveFileId === "string" ? googleDriveFileId.trim() : "") || extractGoogleDriveFileId(finalApkUrl) || existingApp?.googleDriveFileId || ""),
-        apkStoragePath: storageType === "r2" ? (existingApp?.apkStoragePath || `apps/${cleanAppId}/apk/${versionCode || 1}/${apkFileName || apkFile?.name || "app.apk"}`) : (newUploadedApkStoragePath || existingApp?.apkStoragePath || `apps/${cleanAppId}/apk/app.apk`),
+        apkStoragePath: storageType === "r2" ? (existingApp?.apkStoragePath || `apps/${cleanAppId}/apk/${effectiveVersionCode}/${apkFileName || apkFile?.name || "app.apk"}`) : (newUploadedApkStoragePath || existingApp?.apkStoragePath || `apps/${cleanAppId}/apk/app.apk`),
         apkObjectKey: storageType === "r2" ? (existingApp?.apkObjectKey || existingApp?.apkStoragePath || "") : "",
         apkSource: storageType === "r2" ? "r2" : ((apkInputMode === "url" || isExternalApk({ apkUrl: finalApkUrl })) ? "external" : "internal"),
         apkFileName: (apkFileName && typeof apkFileName === "string" && apkFileName.trim()) ? apkFileName.trim() : (apkFile?.name || existingApp?.apkFileName || `${appName.replace(/[^a-zA-Z0-9_-]+/g, "_")}.apk`),
@@ -3429,7 +3428,7 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
             fileType: "apk",
             fileName: apkFileName || apkFile.name,
             versionName: version.trim() || "1.0.0",
-            versionCode: Number(versionCode) || 1,
+            versionCode: effectiveVersionCode,
             packageName: cleanPackageName,
             onProgress: (p) => {
               setR2DetailedProgress(p);
@@ -3443,10 +3442,10 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
 
           // 1 & 2: Capture actual URL, object key, byte size, sha256, and server-generated publication timestamp
           const returnedKey = directRes.key;
-          const returnedUrl = directRes.url || `/api/apps/${cleanAppId}/download`;
+          const returnedUrl = `/api/apps/${cleanAppId}/download`;
           const returnedSize = directRes.size || apkFile.size;
           const returnedSha256 = directRes.sha256 || currentApkSha256 || "";
-          // Server-generated publication time (never uses detectedLastUpdated or previous build date)
+          // Server-generated publication time
           const serverPublicationDate = directRes.lastUpdated || new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
           const serverPublicationIso = directRes.updatedAt || new Date().toISOString();
 
@@ -3460,7 +3459,7 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
           newApp.apkSource = "r2";
           newApp.storageType = "r2";
           newApp.version = version.trim() || "1.0.0";
-          newApp.versionCode = Number(versionCode) || 1;
+          newApp.versionCode = effectiveVersionCode;
           newApp.lastUpdated = serverPublicationDate;
           newApp.updatedAt = serverPublicationIso;
 

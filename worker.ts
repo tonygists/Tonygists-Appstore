@@ -1,9 +1,13 @@
+import { ensureAuxTables, ensureAppsMissingColumns, handleExtendedWorkerRoutes } from "./workerExtraRoutes";
+
 export interface Env {
   DB: D1Database;
   APPS_BUCKET?: R2Bucket;
   BUCKET?: R2Bucket;
   R2_PUBLIC_URL?: string;
 }
+
+let auxTablesInitialized = false;
 
 function getR2Bucket(env: Env): R2Bucket {
   const bucket = env.APPS_BUCKET || env.BUCKET;
@@ -18,6 +22,7 @@ function corsHeaders(origin: string = "*") {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+    "Access-Control-Expose-Headers": "ETag",
     "Access-Control-Max-Age": "86400",
   };
 }
@@ -479,22 +484,57 @@ export default {
       if (path === "/api/health" && method === "GET") {
         let d1Ok = false;
         let r2Ok = false;
-        try {
-          const res = await env.DB.prepare("SELECT 1 as alive").first();
-          d1Ok = res?.alive === 1;
-        } catch {}
+        let d1Error = "";
+        let r2Error = "";
+
+        if (!env.DB) {
+          d1Error = "Missing Cloudflare D1 binding (DB -> tonygists_db cad68148-e8f4-414b-b8d8-4734bdd6def0).";
+        } else {
+          try {
+            const res = await env.DB.prepare("SELECT 1 as alive").first();
+            d1Ok = res?.alive === 1;
+          } catch (e: any) {
+            d1Error = e?.message || String(e);
+          }
+        }
+
         try {
           const bucket = getR2Bucket(env);
           await bucket.list({ limit: 1 });
           r2Ok = true;
-        } catch {}
+        } catch (e: any) {
+          r2Error = e?.message || String(e);
+        }
 
         return Response.json({
-          status: d1Ok && r2Ok ? "healthy" : "degraded",
+          status: d1Ok && r2Ok ? "healthy" : (!env.DB ? "misconfigured" : "degraded"),
           d1: d1Ok,
+          d1Binding: Boolean(env.DB),
+          d1DatabaseId: "cad68148-e8f4-414b-b8d8-4734bdd6def0",
+          d1Error: d1Error || null,
           r2: r2Ok,
+          r2Binding: Boolean(env.APPS_BUCKET || env.BUCKET),
+          r2Error: r2Error || null,
           timestamp: new Date().toISOString()
         }, { headers });
+      }
+
+      // Allow stateless APK metadata extraction even before checking DB
+      if (path === "/api/apk/extract" || path === "/api/apk/detect-size" || path === "/api/config/drive-folder") {
+        const earlyExtra = await handleExtendedWorkerRoutes(request, env, url, path, method, headers, formatAppRow);
+        if (earlyExtra) return earlyExtra;
+      }
+
+      if (!env.DB) {
+        return Response.json({
+          success: false,
+          message: "Cloudflare D1 database binding 'DB' (tonygists_db: cad68148-e8f4-414b-b8d8-4734bdd6def0) is not attached to this Cloudflare Pages / Worker environment.",
+        }, { status: 503, headers });
+      }
+
+      if (!auxTablesInitialized) {
+        await ensureAuxTables(env.DB);
+        auxTablesInitialized = true;
       }
 
       // 2. PUBLIC & ADMIN APPS LISTING: GET /api/apps
@@ -760,8 +800,8 @@ export default {
           }
         }
 
-        // Execute D1 upsert
-        try {
+        // Execute D1 upsert (with self-healing column/table migration retry if needed)
+        const runAppUpsert = async () => {
           await env.DB.prepare(`
             INSERT INTO apps (
               id, name, slug, package_name, version, version_code, short_description, description,
@@ -886,13 +926,33 @@ export default {
             appData.uploadedBy || existing?.uploadedBy || "",
             appData.ownerId || existing?.ownerId || ""
           ).run();
+        };
+
+        try {
+          await runAppUpsert();
         } catch (dbErr: any) {
-          console.error("[D1 Save Error in worker.ts]", dbErr);
-          return Response.json({
-            success: false,
-            message: `Cloudflare D1 write rejected: ${dbErr?.message || String(dbErr)}.`,
-            error: dbErr?.message || String(dbErr)
-          }, { status: 500, headers });
+          const msg = dbErr?.message || String(dbErr);
+          if (/no such column|no such table/i.test(msg)) {
+            await ensureAuxTables(env.DB);
+            await ensureAppsMissingColumns(env.DB);
+            try {
+              await runAppUpsert();
+            } catch (retryErr: any) {
+              console.error("[D1 Save Retry Error in worker.ts]", retryErr);
+              return Response.json({
+                success: false,
+                message: `Cloudflare D1 write rejected after schema check: ${retryErr?.message || String(retryErr)}.`,
+                error: retryErr?.message || String(retryErr)
+              }, { status: 500, headers });
+            }
+          } else {
+            console.error("[D1 Save Error in worker.ts]", dbErr);
+            return Response.json({
+              success: false,
+              message: `Cloudflare D1 write rejected: ${msg}.`,
+              error: msg
+            }, { status: 500, headers });
+          }
         }
 
         // Clean up deleted_apps if it was previously marked deleted
@@ -1406,7 +1466,7 @@ export default {
       // 11. REQUEST DIRECT R2 UPLOAD SESSION: POST /api/admin/r2/request-upload
       if (path === "/api/admin/r2/request-upload" && method === "POST") {
         const body: any = await request.json().catch(() => ({}));
-        const { appId, fileType, fileName, versionName, versionCode, slotIndex, screenshotId } = body;
+        const { appId, fileType, fileName, versionCode, slotIndex, screenshotId, fileSize, mimeType } = body;
         if (!appId || !fileName) {
           return Response.json({ success: false, message: "Missing required appId or fileName." }, { status: 400, headers });
         }
@@ -1419,7 +1479,6 @@ export default {
         let objectKey = "";
         switch (fileType) {
           case "icon":
-            // Stable canonical key for application icon: exactly one active icon object per app
             objectKey = `apps/${cleanAppId}/icon.${cleanExt}`;
             break;
           case "screenshot": {
@@ -1436,15 +1495,38 @@ export default {
           case "apk":
           default: {
             const vCode = String(versionCode || 1).replace(/[^a-zA-Z0-9._-]/g, "_");
-            const uploadId = crypto.randomUUID().slice(0, 8);
+            const uniqueSuffix = crypto.randomUUID().slice(0, 8);
             const baseName = (cleanFileName.endsWith(".apk") ? cleanFileName.slice(0, -4) : cleanFileName).replace(/[^a-zA-Z0-9._-]/g, "_") || "app";
-            objectKey = `apps/${cleanAppId}/releases/${vCode}/${uploadId}/${baseName}.apk`;
+            objectKey = `apps/${cleanAppId}/releases/${vCode}/${uniqueSuffix}/${baseName}.apk`;
             break;
           }
         }
 
         const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
         const publicUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+        const numericSize = Number(fileSize || 0);
+        const MULTIPART_THRESHOLD = 25 * 1024 * 1024;
+        const CHUNK_SIZE = 8 * 1024 * 1024;
+
+        if (numericSize > MULTIPART_THRESHOLD) {
+          const bucket = getR2Bucket(env);
+          const resolvedMime = mimeType || (fileType === "apk" ? "application/vnd.android.package-archive" : "application/octet-stream");
+          const mpu = await bucket.createMultipartUpload(objectKey, {
+            httpMetadata: {
+              contentType: resolvedMime,
+              cacheControl: "public, max-age=31536000, immutable"
+            }
+          });
+          return Response.json({
+            success: true,
+            isMultipart: true,
+            key: objectKey,
+            uploadId: mpu.uploadId,
+            chunkSize: CHUNK_SIZE,
+            publicUrl,
+            message: "Native Cloudflare R2 multipart upload initiated."
+          }, { headers });
+        }
 
         return Response.json({
           success: true,
@@ -1462,13 +1544,26 @@ export default {
         if (!targetKey) {
           return Response.json({ success: false, message: "Missing target key parameter." }, { status: 400, headers });
         }
-        const contentType = request.headers.get("Content-Type") || "application/octet-stream";
-        const bucket = getR2Bucket(env);
-        const bodyBytes = await request.arrayBuffer();
+        const rawContentType = request.headers.get("Content-Type") || "application/octet-stream";
+        let resolvedMime = rawContentType;
+        let bodyBytes: ArrayBuffer;
 
+        if (rawContentType.toLowerCase().includes("multipart/form-data")) {
+          const form = await request.formData();
+          const fileEntry = form.get("file") || form.get("apk");
+          if (!fileEntry || typeof fileEntry === "string") {
+            return Response.json({ success: false, message: "Multipart upload contained no file field." }, { status: 400, headers });
+          }
+          bodyBytes = await fileEntry.arrayBuffer();
+          resolvedMime = (fileEntry as File).type || (targetKey.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/octet-stream");
+        } else {
+          bodyBytes = await request.arrayBuffer();
+        }
+
+        const bucket = getR2Bucket(env);
         await bucket.put(targetKey, bodyBytes, {
           httpMetadata: {
-            contentType,
+            contentType: resolvedMime,
             cacheControl: "public, max-age=31536000, immutable"
           }
         });
@@ -1486,14 +1581,63 @@ export default {
         }, { headers });
       }
 
-      // 12. VERIFY AND COMMIT R2 ASSET: POST /api/admin/r2/verify-and-save
-      if (path === "/api/admin/r2/verify-and-save" && method === "POST") {
+      // 11C. NATIVE R2 MULTIPART ROUTES: part-url, part, complete, abort
+      if (path === "/api/admin/r2/multipart/part-url" && method === "POST") {
         const body: any = await request.json().catch(() => ({}));
-        const { appId, key, fileType, fileName, versionName, versionCode, sha256, slotIndex } = body;
-        if (!key || !appId) {
-          return Response.json({ success: false, message: "Missing key or appId." }, { status: 400, headers });
+        const cleanKey = cleanR2Key(body.key || "");
+        const uploadId = String(body.uploadId || "");
+        const partNumber = Number(body.partNumber || 1);
+        if (!cleanKey || !uploadId || partNumber < 1) {
+          return Response.json({ success: false, message: "Missing key, uploadId, or partNumber." }, { status: 400, headers });
         }
+        return Response.json({
+          success: true,
+          partNumber,
+          url: `/api/admin/r2/multipart/part?key=${encodeURIComponent(cleanKey)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`
+        }, { headers });
+      }
 
+      if (path === "/api/admin/r2/multipart/part" && (method === "PUT" || method === "POST")) {
+        const cleanKey = cleanR2Key(url.searchParams.get("key") || "");
+        const uploadId = url.searchParams.get("uploadId") || "";
+        const partNumber = Number(url.searchParams.get("partNumber") || 0);
+        if (!cleanKey || !uploadId || partNumber < 1) {
+          return Response.json({ success: false, message: "Missing key, uploadId, or partNumber." }, { status: 400, headers });
+        }
+        const bucket = getR2Bucket(env);
+        const mpu = bucket.resumeMultipartUpload(cleanKey, uploadId);
+        const partBytes = await request.arrayBuffer();
+        const uploadedPart = await mpu.uploadPart(partNumber, partBytes);
+        return Response.json(
+          { success: true, partNumber, etag: uploadedPart.etag },
+          { headers: { ...headers, ETag: uploadedPart.etag } }
+        );
+      }
+
+      if (path === "/api/admin/r2/multipart/abort" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const cleanKey = cleanR2Key(body.key || "");
+        const uploadId = String(body.uploadId || "");
+        if (cleanKey && uploadId) {
+          const bucket = getR2Bucket(env);
+          await bucket.resumeMultipartUpload(cleanKey, uploadId).abort().catch(() => {});
+        }
+        return Response.json({ success: true }, { headers });
+      }
+
+      // Shared helper for finalizing an uploaded R2 object (used by verify-and-save & multipart/complete)
+      const finalizeUploadedR2Asset = async (payload: {
+        appId: string;
+        key: string;
+        fileType?: string;
+        fileName?: string;
+        versionName?: string;
+        versionCode?: number;
+        sha256?: string;
+        slotIndex?: number;
+      }) => {
+        const { appId: rawAppId, key, fileType, versionName, versionCode, sha256, slotIndex } = payload;
+        const appId = String(rawAppId || "").trim().toLowerCase();
         const cleanKey = cleanR2Key(key);
         const bucket = getR2Bucket(env);
         const object = await bucket.head(cleanKey);
@@ -1512,34 +1656,27 @@ export default {
         const publicUrl = `${publicBase.replace(/\/$/, "")}/${cleanKey}`;
         const actualMime = object.httpMetadata?.contentType || (cleanKey.endsWith(".png") ? "image/png" : cleanKey.endsWith(".webp") ? "image/webp" : "image/jpeg");
 
+        let existingRow: any = await env.DB.prepare("SELECT * FROM apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(appId).first().catch(() => null);
+        const targetId = existingRow?.id || appId;
+
         if (fileType === "apk") {
-          const vCode = Number(versionCode) || 1;
+          const vCode = Number(versionCode) > 0 ? Number(versionCode) : 1;
           const vName = versionName || "1.0.0";
           const formattedSize = formatBytes(size);
-
-          const existingRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first().catch(() => null);
-          const existingVc = Number(existingRow?.version_code || 0);
-
           const incomingSha = (sha256 || "").trim().toLowerCase();
           const currentSha = (existingRow?.apk_sha256 || "").trim().toLowerCase();
           const isIdenticalRetry = Boolean(incomingSha && currentSha && incomingSha === currentSha);
+          const finalVCode = vCode;
 
-          let finalVCode = vCode;
-          if (existingRow && finalVCode <= existingVc && !isIdenticalRetry) {
-            finalVCode = existingVc + 1;
-          }
-
-
-          // Update existing release items in D1
           const existingReleases = parseJsonField<any[]>(existingRow?.release_items, []);
           const updatedReleases = [
             {
-              id: `v-${finalVCode}-${appId}-${Date.now()}`,
-              appId,
+              id: `v-${finalVCode}-${targetId}-${Date.now()}`,
+              appId: targetId,
               versionName: vName,
               versionCode: finalVCode,
               releaseDate: serverFormattedDate,
-              apkDownloadUrl: `/api/apps/${appId}/download`,
+              apkDownloadUrl: `/api/apps/${targetId}/download`,
               apkStoragePath: cleanKey,
               apkObjectKey: cleanKey,
               apkSize: formattedSize,
@@ -1568,7 +1705,7 @@ export default {
               WHERE id = ?
             `).bind(
               cleanKey, cleanKey, formattedSize, size, vName, finalVCode, sha256 || "",
-              JSON.stringify(updatedReleases), serverFormattedDate, serverIso, appId
+              JSON.stringify(updatedReleases), serverFormattedDate, serverIso, targetId
             ).run();
           } else {
             await env.DB.prepare(`
@@ -1593,21 +1730,19 @@ export default {
                 last_updated = excluded.last_updated,
                 updated_at = excluded.updated_at
             `).bind(
-              appId, appId, appId, "", vName, finalVCode, "", "",
-              "", "", cleanKey, cleanKey, `/api/apps/${appId}/download`, formattedSize, size,
+              targetId, targetId, targetId, "", vName, finalVCode, "", "",
+              "", "", cleanKey, cleanKey, `/api/apps/${targetId}/download`, formattedSize, size,
               sha256 || "", JSON.stringify(updatedReleases), serverFormattedDate, serverIso, serverIso
             ).run();
           }
         } else if (fileType === "icon") {
-          // Ensure stub app row exists in apps table
           await env.DB.prepare(`
             INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
             VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
             ON CONFLICT(id) DO NOTHING
-          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+          `).bind(targetId, targetId, targetId, serverIso, serverIso).run().catch(() => {});
 
-          const assetId = `${appId}-icon`;
-          // Upsert into app_assets
+          const assetId = `${targetId}-icon`;
           await env.DB.prepare(`
             INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
             VALUES (?, ?, 'icon', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1617,25 +1752,23 @@ export default {
               sha256_hash = excluded.sha256_hash,
               file_size = excluded.file_size,
               updated_at = excluded.updated_at
-          `).bind(assetId, appId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "icon.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+          `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "icon.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
 
-          // Update apps table
           await env.DB.prepare(`
             UPDATE apps SET
               icon = ?,
               icon_url = ?,
               updated_at = ?
             WHERE id = ?
-          `).bind(publicUrl, publicUrl, serverIso, appId).run();
+          `).bind(publicUrl, publicUrl, serverIso, targetId).run();
         } else if (fileType === "banner" || fileType === "feature") {
-          // Ensure stub app row exists in apps table
           await env.DB.prepare(`
             INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
             VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
             ON CONFLICT(id) DO NOTHING
-          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+          `).bind(targetId, targetId, targetId, serverIso, serverIso).run().catch(() => {});
 
-          const assetId = `${appId}-${fileType}`;
+          const assetId = `${targetId}-${fileType}`;
           await env.DB.prepare(`
             INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
             VALUES (?, ?, ?, 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1645,26 +1778,25 @@ export default {
               sha256_hash = excluded.sha256_hash,
               file_size = excluded.file_size,
               updated_at = excluded.updated_at
-          `).bind(assetId, appId, fileType, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "banner.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+          `).bind(assetId, targetId, fileType, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "banner.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
 
           if (fileType === "banner") {
             await env.DB.prepare(`
               UPDATE apps SET promo_banner = ?, feature_graphic = ?, updated_at = ? WHERE id = ?
-            `).bind(publicUrl, publicUrl, serverIso, appId).run();
+            `).bind(publicUrl, publicUrl, serverIso, targetId).run();
           } else {
             await env.DB.prepare(`
               UPDATE apps SET feature_graphic = ?, updated_at = ? WHERE id = ?
-            `).bind(publicUrl, serverIso, appId).run();
+            `).bind(publicUrl, serverIso, targetId).run();
           }
         } else if (fileType === "screenshot") {
-          // Ensure stub app row exists in apps table
           await env.DB.prepare(`
             INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility)
             VALUES (?, ?, ?, ?, ?, 'published', 1, 'public')
             ON CONFLICT(id) DO NOTHING
-          `).bind(appId, appId, appId, serverIso, serverIso).run().catch(() => {});
+          `).bind(targetId, targetId, targetId, serverIso, serverIso).run().catch(() => {});
 
-          const appRow: any = await env.DB.prepare("SELECT screenshots FROM apps WHERE id = ?").bind(appId).first().catch(() => null);
+          const appRow: any = await env.DB.prepare("SELECT screenshots FROM apps WHERE id = ?").bind(targetId).first().catch(() => null);
           const currentScreenshots = parseJsonField<string[]>(appRow?.screenshots, []);
           const updatedScreenshots = [...currentScreenshots];
           const sIdx = slotIndex !== undefined ? Number(slotIndex) : -1;
@@ -1677,10 +1809,10 @@ export default {
 
           await env.DB.prepare(`
             UPDATE apps SET screenshots = ?, updated_at = ? WHERE id = ?
-          `).bind(JSON.stringify(updatedScreenshots), serverIso, appId).run();
+          `).bind(JSON.stringify(updatedScreenshots), serverIso, targetId).run();
 
           const slotSuffix = sIdx >= 0 ? `-${sIdx + 1}` : `-${updatedScreenshots.length}`;
-          const assetId = `${appId}-screenshot${slotSuffix}`;
+          const assetId = `${targetId}-screenshot${slotSuffix}`;
           await env.DB.prepare(`
             INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
             VALUES (?, ?, 'screenshot', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1690,16 +1822,14 @@ export default {
               sha256_hash = excluded.sha256_hash,
               file_size = excluded.file_size,
               updated_at = excluded.updated_at
-          `).bind(assetId, appId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "screenshot.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
+          `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "screenshot.png", actualMime, size, serverIso, serverIso).run().catch(() => {});
         }
 
-        const row: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
+        const row: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(targetId).first();
         const updatedApp = formatAppRow(row);
 
-        // Backup metadata to Cloudflare R2 permanent store
         try {
-          const bucket = getR2Bucket(env);
-          const metaKey = `appstore/apps/${appId}/metadata.json`;
+          const metaKey = `appstore/apps/${targetId}/metadata.json`;
           await bucket.put(metaKey, JSON.stringify(updatedApp, null, 2), {
             httpMetadata: { contentType: "application/json" }
           });
@@ -1708,21 +1838,21 @@ export default {
 
         await recordWorkerPublishingAuditLog(env, {
           action: fileType === "apk" ? "release" : "asset_update",
-          appId,
-          packageName: updatedApp.packageName,
-          appName: updatedApp.name,
+          appId: targetId,
+          packageName: updatedApp?.packageName || "",
+          appName: updatedApp?.name || targetId,
           previousVersion: existingRow?.version,
-          newVersion: updatedApp.version,
+          newVersion: updatedApp?.version,
           previousVersionCode: existingRow?.version_code,
-          newVersionCode: updatedApp.versionCode,
+          newVersionCode: updatedApp?.versionCode,
           actorId: "admin",
-          r2ApkKey: fileType === "apk" ? cleanKey : updatedApp.apkObjectKey,
-          r2ApkSize: fileType === "apk" ? size : updatedApp.fileSizeBytes,
+          r2ApkKey: fileType === "apk" ? cleanKey : updatedApp?.apkObjectKey,
+          r2ApkSize: fileType === "apk" ? size : updatedApp?.fileSizeBytes,
           r2UploadResult: "success",
           d1DatabaseResult: "success",
           metadataBackupResult: "success",
           cacheInvalidationResult: "success",
-          publicationStatus: updatedApp.status || "published"
+          publicationStatus: updatedApp?.status || "published"
         });
 
         return Response.json({
@@ -1742,6 +1872,43 @@ export default {
             "Cache-Control": "no-store, no-cache, must-revalidate",
           }
         });
+      };
+
+      if (path === "/api/admin/r2/multipart/complete" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const cleanKey = cleanR2Key(body.key || "");
+        const uploadId = String(body.uploadId || "");
+        const rawParts: any[] = Array.isArray(body.parts) ? body.parts : [];
+        if (!cleanKey || !uploadId || !body.appId) {
+          return Response.json({ success: false, message: "Missing key, uploadId, or appId." }, { status: 400, headers });
+        }
+        const normalizedParts = rawParts.map((p: any) => ({
+          partNumber: Number(p.PartNumber ?? p.partNumber),
+          etag: String(p.ETag ?? p.etag ?? "").replace(/['"]/g, "")
+        }));
+        const bucket = getR2Bucket(env);
+        const mpu = bucket.resumeMultipartUpload(cleanKey, uploadId);
+        await mpu.complete(normalizedParts);
+
+        return await finalizeUploadedR2Asset({
+          appId: body.appId,
+          key: cleanKey,
+          fileType: body.fileType,
+          fileName: body.fileName,
+          versionName: body.versionName,
+          versionCode: body.versionCode,
+          sha256: body.sha256,
+          slotIndex: body.slotIndex
+        });
+      }
+
+      // 12. VERIFY AND COMMIT R2 ASSET: POST /api/admin/r2/verify-and-save
+      if (path === "/api/admin/r2/verify-and-save" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        if (!body.key || !body.appId) {
+          return Response.json({ success: false, message: "Missing key or appId." }, { status: 400, headers });
+        }
+        return await finalizeUploadedR2Asset(body);
       }
 
       // 12B. ATOMIC MEDIA UPLOAD WITH SHA-256 DEDUPLICATION: POST /api/admin/media/upload
@@ -2869,6 +3036,12 @@ export default {
           success: true,
           message: `HTML block "${id}" deleted permanently from Cloudflare D1 and R2.`
         }, { headers });
+      }
+
+      // Extended Worker routes (reviews, analytics, R2 status/test/recovery, generic /api/db/*, APK extraction)
+      const extendedRes = await handleExtendedWorkerRoutes(request, env, url, path, method, headers, formatAppRow);
+      if (extendedRes) {
+        return extendedRes;
       }
 
       // Fallback 404

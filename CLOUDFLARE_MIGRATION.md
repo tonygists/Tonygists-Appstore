@@ -9,11 +9,11 @@ This document details the complete backend migration of **Tonygists App Store** 
 | Resource | Value | Notes |
 | :--- | :--- | :--- |
 | **Cloudflare D1 Database Name** | `tonygists_db` | Authoritative SQLite relational database |
-| **Cloudflare D1 Database ID** | `72d464e5-75a6-4375-a039-d9a5083c69b7` | Bound to `DB` in `wrangler.jsonc` |
+| **Cloudflare D1 Database ID** | `cad68148-e8f4-414b-b8d8-4734bdd6def0` | Bound to `DB` in `wrangler.jsonc` |
 | **Cloudflare R2 Bucket Name** | `tonygists-apps` | Primary object store for APKs and assets |
 | **Cloudflare R2 Public Domain** | `https://download.tonygists.name.ng` | Direct CDN delivery domain |
-| **Cloudflare Worker Entry Point** | `worker.ts` | Complete REST API implementation |
-| **Wrangler Config** | `wrangler.jsonc` | Configured with D1 & R2 bindings |
+| **Cloudflare Pages Functions** | `functions/api/[[path]].ts` -> `worker.ts` | Handles all `/api/*` routes on Cloudflare Pages |
+| **Wrangler Config** | `wrangler.jsonc` | Configured with Pages Functions + D1 & R2 bindings (`wrangler.worker.jsonc` for standalone Worker) |
 
 ---
 

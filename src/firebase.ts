@@ -867,14 +867,20 @@ export async function getApps(forceRefresh = true, isAdmin?: boolean): Promise<A
       cache: "no-store",
       headers
     });
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const rawText = await res.text().catch(() => "");
+    if (ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
+      throw new Error("Applications API (/api/apps) returned HTML instead of JSON. Ensure Cloudflare Pages Functions / Worker backend is deployed.");
+    }
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.message || errJson.error || `Failed to fetch applications (${res.status})`);
+      let errJson: any = {};
+      try { errJson = rawText ? JSON.parse(rawText) : {}; } catch {}
+      throw new Error(errJson.message || errJson.error || `Failed to fetch applications (HTTP ${res.status})`);
     }
 
-    const data = await res.json();
-    let apps = Array.isArray(data) ? data : (Array.isArray(data?.apps) ? data.apps : null);
-    
+    const data = rawText ? JSON.parse(rawText) : [];
+    const apps = Array.isArray(data) ? data : (Array.isArray(data?.apps) ? data.apps : null);
+
     // A successful API response is authoritative, including an empty catalogue.
     // Never resurrect deleted/unpublished apps from a stale browser cache.
     if (!Array.isArray(apps)) {
@@ -994,12 +1000,17 @@ export async function addOrUpdateApp(app: any) {
     headers,
     body: JSON.stringify(app)
   });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.message || errData.error || "Failed to save application to Cloudflare D1");
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  const rawText = await res.text().catch(() => "");
+  if (res.status === 405 || ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
+    throw new Error(`Cloudflare API endpoint /api/apps is not active (HTTP ${res.status}). Ensure Pages Functions / Worker is deployed with D1 binding DB.`);
   }
-  const result = await res.json().catch(() => ({ success: true }));
-  return result;
+  let parsed: any = {};
+  try { parsed = rawText ? JSON.parse(rawText) : {}; } catch {}
+  if (!res.ok || parsed.success === false) {
+    throw new Error(parsed.message || parsed.error || `Failed to save application to Cloudflare D1 (HTTP ${res.status})`);
+  }
+  return Object.keys(parsed).length > 0 ? parsed : { success: true };
 }
 
 export async function deleteApp(appId: string, permanent: boolean = true) {
