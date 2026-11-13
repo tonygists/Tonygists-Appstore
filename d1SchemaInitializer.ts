@@ -108,7 +108,9 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     pricing TEXT,
     creator_id TEXT,
     uploaded_by TEXT,
-    owner_id TEXT
+    owner_id TEXT,
+    min_android TEXT DEFAULT 'Android 8.0 (Oreo)',
+    target_android TEXT DEFAULT 'Android 14 (U)'
   )`,
 
   users: `CREATE TABLE IF NOT EXISTS users (
@@ -418,6 +420,8 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "creator_id", definition: "TEXT" },
     { name: "uploaded_by", definition: "TEXT" },
     { name: "owner_id", definition: "TEXT" },
+    { name: "min_android", definition: "TEXT DEFAULT 'Android 8.0 (Oreo)'" },
+    { name: "target_android", definition: "TEXT DEFAULT 'Android 14 (U)'" },
   ],
   reviews: [
     { name: "user_id", definition: "TEXT" },
@@ -577,10 +581,10 @@ async function restoreEmptyAppsFromR2Catalog(db: D1Database, bucket: R2Bucket, l
         last_updated, updated_at, created_at, initial_release_date, downloads_count,
         download_requests_count, failed_downloads_count, average_rating, reviews_count,
         price, price_currency, is_free, is_featured, published, status, visibility,
-        category, pricing, creator_id, uploaded_by, owner_id
+        category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).bind(
       id,
@@ -638,7 +642,9 @@ async function restoreEmptyAppsFromR2Catalog(db: D1Database, bucket: R2Bucket, l
       a.pricing || "free",
       a.creator_id || a.creatorId || "",
       a.uploaded_by || a.uploadedBy || "",
-      a.owner_id || a.ownerId || ""
+      a.owner_id || a.ownerId || "",
+      a.min_android || a.minAndroid || "Android 8.0 (Oreo)",
+      a.target_android || a.targetAndroid || "Android 14 (U)"
     ).run();
     restored++;
   }

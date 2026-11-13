@@ -57,7 +57,9 @@ CREATE TABLE IF NOT EXISTS apps (
   pricing TEXT,
   creator_id TEXT,
   uploaded_by TEXT,
-  owner_id TEXT
+  owner_id TEXT,
+  min_android TEXT DEFAULT 'Android 8.0 (Oreo)',
+  target_android TEXT DEFAULT 'Android 14 (U)'
 );
 
 CREATE TABLE IF NOT EXISTS users (

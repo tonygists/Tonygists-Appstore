@@ -219,6 +219,8 @@ function formatAppRow(row: any): any {
     uploadedBy: row.uploaded_by || row.uploadedBy || "",
     ownerId: row.owner_id || row.ownerId || "",
     versionCode: Number(row.version_code || row.versionCode || 1),
+    minAndroid: row.min_android || row.minAndroid || "Android 8.0 (Oreo)",
+    targetAndroid: row.target_android || row.targetAndroid || "Android 14 (U)",
     
     // Boolean flags
     verifiedDeveloper: Boolean(row.verified_developer),
@@ -913,10 +915,10 @@ export default {
               apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
               last_updated, updated_at, created_at, initial_release_date, downloads_count,
               average_rating, reviews_count, price, price_currency, is_free, is_featured,
-              published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id
+              published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
             ) VALUES (
               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(id) DO UPDATE SET
               name = excluded.name,
@@ -970,7 +972,9 @@ export default {
               pricing = excluded.pricing,
               creator_id = excluded.creator_id,
               uploaded_by = excluded.uploaded_by,
-              owner_id = excluded.owner_id
+              owner_id = excluded.owner_id,
+              min_android = excluded.min_android,
+              target_android = excluded.target_android
           `).bind(
             cleanId,
             appData.name || existing?.name || cleanId,
@@ -1025,7 +1029,9 @@ export default {
             appData.pricing || "free",
             appData.creatorId || existing?.creatorId || "",
             appData.uploadedBy || existing?.uploadedBy || "",
-            appData.ownerId || existing?.ownerId || ""
+            appData.ownerId || existing?.ownerId || "",
+            appData.minAndroid || appData.min_android || existing?.minAndroid || "Android 8.0 (Oreo)",
+            appData.targetAndroid || appData.target_android || existing?.targetAndroid || "Android 14 (U)"
           ).run();
         };
 
@@ -1796,6 +1802,9 @@ export default {
               ...existingReleases.filter((r: any) => Number(r.versionCode) !== finalVCode)
             ];
 
+            const finalMinAndroid = (payload as any).minAndroid || (payload as any).min_android || existingRow?.min_android || "Android 8.0 (Oreo)";
+            const finalTargetAndroid = (payload as any).targetAndroid || (payload as any).target_android || existingRow?.target_android || "Android 14 (U)";
+
             if (existingRow) {
               await env.DB.prepare(`
                 UPDATE apps SET
@@ -1808,22 +1817,26 @@ export default {
                   apk_sha256 = ?,
                   release_items = ?,
                   last_updated = ?,
-                  updated_at = ?
+                  updated_at = ?,
+                  min_android = ?,
+                  target_android = ?
                 WHERE id = ?
               `).bind(
                 cleanKey, cleanKey, formattedSize, size, vName, finalVCode, sha256 || "",
-                JSON.stringify(updatedReleases), serverFormattedDate, serverIso, targetId
+                JSON.stringify(updatedReleases), serverFormattedDate, serverIso, finalMinAndroid, finalTargetAndroid, targetId
               ).run();
             } else {
               await env.DB.prepare(`
                 INSERT INTO apps (
                   id, name, slug, package_name, version, version_code, short_description, description,
                   icon, icon_url, apk_object_key, apk_storage_path, apk_url, apk_file_size, file_size_bytes,
-                  apk_sha256, release_items, last_updated, updated_at, created_at, status, published, visibility, category
+                  apk_sha256, release_items, last_updated, updated_at, created_at, status, published, visibility, category,
+                  min_android, target_android
                 ) VALUES (
                   ?, ?, ?, ?, ?, ?, ?, ?,
                   ?, ?, ?, ?, ?, ?, ?,
-                  ?, ?, ?, ?, ?, 'published', 1, 'public', 'Utilities'
+                  ?, ?, ?, ?, ?, 'published', 1, 'public', 'Utilities',
+                  ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                   apk_object_key = excluded.apk_object_key,
@@ -1835,11 +1848,14 @@ export default {
                   apk_sha256 = excluded.apk_sha256,
                   release_items = excluded.release_items,
                   last_updated = excluded.last_updated,
-                  updated_at = excluded.updated_at
+                  updated_at = excluded.updated_at,
+                  min_android = excluded.min_android,
+                  target_android = excluded.target_android
               `).bind(
                 targetId, targetId, targetId, "", vName, finalVCode, "", "",
                 "", "", cleanKey, cleanKey, `/api/apps/${targetId}/download`, formattedSize, size,
-                sha256 || "", JSON.stringify(updatedReleases), serverFormattedDate, serverIso, serverIso
+                sha256 || "", JSON.stringify(updatedReleases), serverFormattedDate, serverIso, serverIso,
+                finalMinAndroid, finalTargetAndroid
               ).run();
             }
           } else if (fileType === "icon") {
