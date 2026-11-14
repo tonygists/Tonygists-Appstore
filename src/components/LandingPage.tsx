@@ -281,7 +281,7 @@ export default function LandingPage({ apps, userProfile, onSelectApp, onNavigate
               <h2 className="text-lg font-black text-slate-950 dark:text-white flex items-center gap-1.5">
                 <Filter className="h-5 w-5 text-indigo-500" />
                 {selectedCategory === "All" ? t("Application Catalog", "Application Catalog") : t(selectedCategory, selectedCategory)}
-                {searchQuery !== "" && ` matching "${searchQuery}"`}
+                {searchQuery !== "" && ` ${t("matching", "matching")} "${searchQuery}"`}
               </h2>
               <span className="text-xs bg-slate-100 dark:bg-slate-800 text-slate-500 px-3 py-1 rounded-full font-bold">
                 {filteredApps.length} {t("Apps found")}
@@ -291,14 +291,14 @@ export default function LandingPage({ apps, userProfile, onSelectApp, onNavigate
             {filteredApps.length === 0 ? (
               <div className="py-20 text-center space-y-3 bg-white dark:bg-slate-900 border border-dashed border-slate-150 dark:border-slate-800 rounded-2xl" id="no-apps-alert">
                 <p className="text-slate-400 text-sm font-semibold">
-                  {apps.length === 0 ? "No apps have been published yet." : "No applications matching your filter search terms were found."}
+                  {apps.length === 0 ? t("No apps have been published yet.", "No apps have been published yet.") : t("No applications matching your filter search terms were found.", "No applications matching your filter search terms were found.")}
                 </p>
                 {apps.length > 0 && (
                   <button 
                     onClick={() => { setSearchQuery(""); setSelectedCategory("All"); }}
                     className="text-xs text-indigo-600 hover:underline font-bold"
                   >
-                    Reset search filters
+                    {t("Reset search filters", "Reset search filters")}
                   </button>
                 )}
               </div>
@@ -331,9 +331,9 @@ export default function LandingPage({ apps, userProfile, onSelectApp, onNavigate
                             {app.name}
                           </h4>
                           <p className="text-[10px] text-slate-400 font-bold flex items-center gap-1">
-                            by {app.developer}
+                            {t("by", "by")} {app.developer}
                             {app.verifiedDeveloper && (
-                              <span className="h-1.5 w-1.5 bg-indigo-500 rounded-full" title="Verified Developer" />
+                              <span className="h-1.5 w-1.5 bg-indigo-500 rounded-full" title={t("Verified Developer", "Verified Developer")} />
                             )}
                           </p>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-1 leading-relaxed">
@@ -531,7 +531,7 @@ export default function LandingPage({ apps, userProfile, onSelectApp, onNavigate
                   <AppIcon app={app} size="sm" className="rounded-xl" />
                   <div className="flex-1">
                     <h5 className="text-xs font-bold text-slate-950 dark:text-white line-clamp-1">{app.name}</h5>
-                    <span className="text-[10px] text-indigo-500 dark:text-indigo-400 font-bold block mt-0.5 uppercase tracking-wide">{app.category}</span>
+                    <span className="text-[10px] text-indigo-500 dark:text-indigo-400 font-bold block mt-0.5 uppercase tracking-wide">{t(app.category, app.category)}</span>
                   </div>
                 </a>
               ))}

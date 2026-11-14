@@ -47,6 +47,7 @@ import {
   AnalyticsEvent,
   AppDetails
 } from "../types";
+import { useTranslation } from "react-i18next";
 
 interface AnalyticsDashboardProps {
   userEmail?: string;
@@ -67,6 +68,7 @@ export type AnalyticsSubTab =
   | "networks";
 
 export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com", apps = [], initialSubTab }: AnalyticsDashboardProps) {
+  const { t } = useTranslation();
   // Navigation
   const [currentSubTab, setCurrentSubTab] = useState<AnalyticsSubTab>(
     (initialSubTab as AnalyticsSubTab) || "overview"
@@ -410,16 +412,16 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
 
   // Sub-Navigation Tabs definition matching Requirement 4
   const SUB_TABS = [
-    { id: "overview", label: "Overview", icon: TrendingUp },
-    { id: "live", label: "Live Visitors", icon: Radio, count: liveSessions.length },
-    { id: "visitors", label: "Visitors", icon: Users },
-    { id: "page-views", label: "Page Views", icon: Eye },
-    { id: "downloads", label: "App Downloads", icon: Download },
-    { id: "visitor-history", label: "Visitor History", icon: Clock },
-    { id: "download-history", label: "Download History", icon: FileText },
-    { id: "devices", label: "Device Analytics", icon: Smartphone },
-    { id: "countries", label: "Country Analytics", icon: Globe },
-    { id: "networks", label: "Network Analytics", icon: Wifi }
+    { id: "overview", label: t("Overview", "Overview"), icon: TrendingUp },
+    { id: "live", label: t("Live Visitors", "Live Visitors"), icon: Radio, count: liveSessions.length },
+    { id: "visitors", label: t("Visitors", "Visitors"), icon: Users },
+    { id: "page-views", label: t("Page Views", "Page Views"), icon: Eye },
+    { id: "downloads", label: t("App Downloads", "App Downloads"), icon: Download },
+    { id: "visitor-history", label: t("Visitor History", "Visitor History"), icon: Clock },
+    { id: "download-history", label: t("Download History", "Download History"), icon: FileText },
+    { id: "devices", label: t("Device Analytics", "Device Analytics"), icon: Smartphone },
+    { id: "countries", label: t("Country Analytics", "Country Analytics"), icon: Globe },
+    { id: "networks", label: t("Network Analytics", "Network Analytics"), icon: Wifi }
   ];
 
   return (
@@ -446,7 +448,7 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
             </div>
             <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-white flex items-center gap-2.5">
               <Activity className="h-7 w-7 text-indigo-400" />
-              Store Visitor &amp; Download Analytics
+              {t("Store Visitor & Download Analytics", "Store Visitor & Download Analytics")}
             </h2>
             <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
               Real-time telemetry, visitor journey inspection, page views, and download tracking across Tonygists App Store. All data is backed up to Cloudflare R2 and strictly protected.
@@ -459,10 +461,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
               onClick={() => fetchOverview(true)}
               disabled={isRefreshing}
               className="px-3 py-2 bg-slate-800/80 hover:bg-slate-700/80 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border border-slate-700/60 shadow-sm cursor-pointer disabled:opacity-50"
-              title="Refresh Analytics"
+              title={t("Refresh", "Refresh Analytics")}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
+              <span>{t("Refresh", "Refresh")}</span>
             </button>
 
             <button
@@ -470,7 +472,7 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
               className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md hover:shadow-indigo-500/25 cursor-pointer"
             >
               <DownloadCloud className="h-3.5 w-3.5" />
-              <span>Export Reports</span>
+              <span>{t("Export Reports", "Export Reports")}</span>
             </button>
 
             <button
@@ -478,7 +480,7 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
               className="px-3.5 py-2 bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 border border-slate-700/60 cursor-pointer"
             >
               <Shield className="h-3.5 w-3.5 text-amber-400" />
-              <span>Privacy &amp; NDPA</span>
+              <span>{t("Privacy & NDPA", "Privacy & NDPA")}</span>
             </button>
           </div>
         </div>
@@ -547,16 +549,16 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {[
-                { id: "all", label: "All Time" },
-                { id: "today", label: "Today" },
-                { id: "yesterday", label: "Yesterday" },
-                { id: "7days", label: "Last 7 Days" },
-                { id: "30days", label: "Last 30 Days" },
-                { id: "90days", label: "Last 90 Days" },
-                { id: "this_month", label: "This Month" },
-                { id: "last_month_calendar", label: "Last Month" },
-                { id: "this_year", label: "This Year" },
-                { id: "custom", label: "Custom Range" }
+                { id: "all", label: t("All Time", "All Time") },
+                { id: "today", label: t("Today", "Today") },
+                { id: "yesterday", label: t("Yesterday", "Yesterday") },
+                { id: "7days", label: t("Last 7 Days", "Last 7 Days") },
+                { id: "30days", label: t("Last 30 Days", "Last 30 Days") },
+                { id: "90days", label: t("Last 90 Days", "Last 90 Days") },
+                { id: "this_month", label: t("This Month", "This Month") },
+                { id: "last_month_calendar", label: t("Last Month", "Last Month") },
+                { id: "this_year", label: t("This Year", "This Year") },
+                { id: "custom", label: t("Custom Range", "Custom Range") }
               ].map((rng) => (
                 <button
                   key={rng.id}

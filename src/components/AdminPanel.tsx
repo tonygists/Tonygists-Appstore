@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import AppIcon from "./AppIcon";
 import { 
   ArrowLeft,
@@ -81,6 +82,9 @@ import {
   getApps, 
   getSalesAndDownloads, 
   addSystemNotification,
+  getSystemNotifications,
+  deleteSystemNotification,
+  getNotificationNetworkStatus,
   getReviews,
   addReview,
   deleteReview,
@@ -151,12 +155,14 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
 interface AdminPanelProps {
   userEmail: string;
   onAppModified: () => void | Promise<void>;
+  onNotificationsUpdated?: () => void | Promise<void>;
   activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings";
   onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings") => void;
   currentUserProfile?: UserProfile | null;
 }
 
-export default function AdminPanel({ userEmail, onAppModified, activeTab: propActiveTab, onTabChange, currentUserProfile: loggedInUserProfile }: AdminPanelProps) {
+export default function AdminPanel({ userEmail, onAppModified, onNotificationsUpdated, activeTab: propActiveTab, onTabChange, currentUserProfile: loggedInUserProfile }: AdminPanelProps) {
+  const { t } = useTranslation();
   const emailLower = userEmail.toLowerCase().trim();
 
   // Helper for safe string trimming without throwing on null / undefined
@@ -1403,6 +1409,31 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
   const [notifTitle, setNotifTitle] = useState("");
   const [notifBody, setNotifBody] = useState("");
   const [notifAppId, setNotifAppId] = useState("");
+  const [isBroadcasting, setIsBroadcasting] = useState(false);
+  const [broadcastHistory, setBroadcastHistory] = useState<SystemNotification[]>([]);
+  const [isLoadingBroadcasts, setIsLoadingBroadcasts] = useState(false);
+  const [notifNetworkStatus, setNotifNetworkStatus] = useState<{
+    fcmConfigured: boolean;
+    registeredTokens: number;
+    notificationsCount: number;
+    vapidConfigured: boolean;
+  } | null>(null);
+
+  const loadNotificationsConsole = async () => {
+    setIsLoadingBroadcasts(true);
+    try {
+      const [items, status] = await Promise.all([
+        getSystemNotifications({ type: "all" }),
+        getNotificationNetworkStatus()
+      ]);
+      setBroadcastHistory(Array.isArray(items) ? items : []);
+      setNotifNetworkStatus(status);
+    } catch (err) {
+      console.warn("loadNotificationsConsole error:", err);
+    } finally {
+      setIsLoadingBroadcasts(false);
+    }
+  };
 
   const handleRevokePremium = async (userId: string, userName: string, fromRequestId?: string) => {
     setIsProcessingPremiumAction(true);
@@ -2094,6 +2125,8 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
       loadApkVersionsData(selectedAppFilterForVersions);
     } else if (activeTab === "r2-settings") {
       fetchR2Status();
+    } else if (activeTab === "notifications") {
+      loadNotificationsConsole();
     }
   }, [activeTab]);
 
@@ -2126,8 +2159,8 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
     setCategory(target.category || AppCategory.UTILITIES);
     setVersion(target.version || "1.0.0");
     setApkSize(target.apkSize || "15.0 MB");
-    setMinAndroid(target.minAndroid || "Android 8.0 (Oreo)");
-    setTargetAndroid(target.targetAndroid || "Android 14 (U)");
+    setMinAndroid((target.minAndroid || (target as any).min_android || "").trim() || "Android 8.0 (Oreo)");
+    setTargetAndroid((target.targetAndroid || (target as any).target_android || "").trim() || "Android 14 (U)");
     setPrice(target.price ?? 0);
     setPriceCurrency(target.priceCurrency || "USD");
     setIsFree(target.isFree ?? true);
@@ -3362,8 +3395,8 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
         category,
         version: version.trim(),
         apkSize: apkSize.trim(),
-        minAndroid: minAndroid.trim(),
-        targetAndroid: targetAndroid.trim(),
+        minAndroid: minAndroid.trim() || "Android 8.0 (Oreo)",
+        targetAndroid: targetAndroid.trim() || "Android 14 (U)",
         downloadsCount: downloadsCountInput,
         averageRating: existingApp ? existingApp.averageRating : 5.0,
         reviewsCount: existingApp ? existingApp.reviewsCount : 0,
@@ -3632,28 +3665,63 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
     setSuccessMsg(null);
     setErrorMsg(null);
 
-    if (!notifTitle.trim() || !notifBody.trim()) return;
+    if (!notifTitle.trim() || !notifBody.trim()) {
+      setErrorMsg(t("Please enter both a broadcast title and message.", "Please enter both a broadcast title and message."));
+      return;
+    }
 
+    setIsBroadcasting(true);
     const nowIso = new Date().toISOString();
+    const targetAppId = notifAppId.trim();
     const newNotif: SystemNotification = {
       id: `not-${Date.now()}`,
       title: notifTitle.trim(),
       message: notifBody.trim(),
       body: notifBody.trim(),
-      appId: notifAppId.trim() || undefined,
+      type: targetAppId ? "app_specific" : "general",
+      appId: targetAppId || undefined,
+      target_app: targetAppId || undefined,
       createdAt: nowIso,
       created_at: nowIso,
       isReadBy: []
     };
 
     try {
-      await addSystemNotification(newNotif);
-      setSuccessMsg("Broadcast alert sent to all store instances!");
+      const result = await addSystemNotification(newNotif);
+      const fcm = result?.fcm;
+      const fcmSummary = fcm?.configured
+        ? ` FCM push delivered to ${fcm.sent || 0} device(s)${fcm.failed ? ` (${fcm.failed} failed)` : ""}.`
+        : " In-app store broadcast saved to Cloudflare D1.";
+      setSuccessMsg(t("Broadcast alert published successfully!", "Broadcast alert published successfully!") + fcmSummary);
       setNotifTitle("");
       setNotifBody("");
       setNotifAppId("");
-    } catch (err) {
-      setErrorMsg("Failed to broadcast notification.");
+      await Promise.all([
+        loadNotificationsConsole(),
+        Promise.resolve(onNotificationsUpdated?.()),
+        Promise.resolve(onAppModified?.())
+      ]).catch(() => {});
+    } catch (err: any) {
+      setErrorMsg(err?.message || t("Failed to broadcast notification.", "Failed to broadcast notification."));
+    } finally {
+      setIsBroadcasting(false);
+    }
+  }
+
+  async function handleDeleteBroadcast(id: string) {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await deleteSystemNotification(id);
+      setBroadcastHistory(prev => prev.filter(n => n.id !== id));
+      setSuccessMsg(t("Broadcast deleted.", "Broadcast deleted."));
+      await Promise.all([
+        loadNotificationsConsole(),
+        Promise.resolve(onNotificationsUpdated?.()),
+        Promise.resolve(onAppModified?.())
+      ]).catch(() => {});
+    } catch (err: any) {
+      setErrorMsg(err?.message || t("Failed to delete broadcast.", "Failed to delete broadcast."));
     }
   }
 
@@ -3677,35 +3745,35 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
       <div className="bg-gradient-to-r from-slate-900 to-indigo-950 rounded-3xl p-6 text-white flex flex-col md:flex-row items-center justify-between gap-4 shadow-lg" id="admin-banner">
         <div className="space-y-1 text-center md:text-left">
           <span className="text-xs font-bold text-indigo-400 uppercase tracking-widest">
-            {isAdmin ? "Verified Store Administrator" : "Developer Console"}
+            {isAdmin ? t("Verified Store Administrator", "Verified Store Administrator") : t("Developer Console", "Developer Console")}
           </span>
           <h1 className="text-2xl font-black tracking-tight flex items-center gap-2 justify-center md:justify-start">
-            {isAdmin ? "Tonygists Market Manager" : "Tonygists Publisher Hub"}
+            {isAdmin ? t("Tonygists Market Manager", "Tonygists Market Manager") : t("Tonygists Publisher Hub", "Tonygists Publisher Hub")}
           </h1>
           <p className="text-xs text-slate-300">
             {isAdmin 
-              ? `Welcome back, owner ${userEmail}. You have total administrative controls.`
-              : `Welcome back, developer ${userEmail}. Upload, update, and manage your custom APK packages.`}
+              ? `${t("Welcome back, owner", "Welcome back, owner")} ${userEmail}.`
+              : `${t("Welcome back, developer", "Welcome back, developer")} ${userEmail}.`}
           </p>
         </div>
 
         {/* Navigation Tabs inside banner */}
         <div className="flex flex-wrap gap-2 justify-center" id="admin-tabs">
           {[
-            { id: "dashboard", label: "Dashboard", icon: TrendingUp, show: isAdmin },
-            { id: "analytics", label: "Analytics", icon: Activity, show: isAdmin, count: r2Analytics?.realtimeActiveVisitors || 0 },
-            { id: "apps-manager", label: "Manage Apps", icon: Grid, show: true },
-            { id: "add-app", label: isEditing ? "Edit App" : "Publish App", icon: FolderPlus, show: userPrivileges.canPublishApps },
-            { id: "apk-versions", label: "APK Versions", icon: Layers, show: true },
-            { id: "fraud-reports", label: "Fraud Reports", icon: ShieldAlert, show: isAdmin, count: fraudReports.filter(r => r.status === "Pending").length },
-            { id: "users", label: "Store Users", icon: User, show: userPrivileges.canManageUsers },
-            { id: "notifications", label: "Broadcaster", icon: Bell, show: userPrivileges.canBroadcastNotifications },
-            { id: "reviews", label: "Reviews", icon: MessageSquare, show: isAdmin },
-            { id: "about-settings", label: "About Section", icon: Info, show: userPrivileges.canManageAboutSection },
-            { id: "play-store", label: "Google Play & SEO", icon: Smartphone, show: userPrivileges.canManagePlayStore },
-            { id: "r2-settings", label: "Cloudflare R2", icon: HardDrive, show: isAdmin },
-            { id: "html-code", label: "HTML CODE", icon: Code, show: isAdmin }
-          ].filter(t => t.show).map((tab) => {
+            { id: "dashboard", label: t("Dashboard", "Dashboard"), icon: TrendingUp, show: isAdmin },
+            { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: isAdmin, count: r2Analytics?.realtimeActiveVisitors || 0 },
+            { id: "apps-manager", label: t("Manage Apps", "Manage Apps"), icon: Grid, show: true },
+            { id: "add-app", label: isEditing ? t("Edit App", "Edit App") : t("Publish App", "Publish App"), icon: FolderPlus, show: userPrivileges.canPublishApps },
+            { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: true },
+            { id: "fraud-reports", label: t("Fraud Reports", "Fraud Reports"), icon: ShieldAlert, show: isAdmin, count: fraudReports.filter(r => r.status === "Pending").length },
+            { id: "users", label: t("Store Users", "Store Users"), icon: User, show: userPrivileges.canManageUsers },
+            { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: userPrivileges.canBroadcastNotifications },
+            { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: isAdmin },
+            { id: "about-settings", label: t("About Section", "About Section"), icon: Info, show: userPrivileges.canManageAboutSection },
+            { id: "play-store", label: t("Google Play & SEO", "Google Play & SEO"), icon: Smartphone, show: userPrivileges.canManagePlayStore },
+            { id: "r2-settings", label: t("Cloudflare R2", "Cloudflare R2"), icon: HardDrive, show: isAdmin },
+            { id: "html-code", label: t("HTML CODE", "HTML CODE"), icon: Code, show: isAdmin }
+          ].filter(tItem => tItem.show).map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             const tabRoute = ADMIN_TAB_TO_ROUTE[tab.id] || `/admin/${tab.id}`;
@@ -4772,7 +4840,7 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                         <select
                           value={appCategoryFilter}
                           onChange={(e) => setAppCategoryFilter(e.target.value)}
-                          className="bg-transparent text-slate-800 dark:text-slate-200 text-xs font-bold focus:outline-hidden cursor-pointer w-full"
+                          className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-bold focus:outline-hidden cursor-pointer w-full rounded-lg px-1"
                           id="app-category-filter-select"
                         >
                           <option value="ALL">All Categories</option>
@@ -6253,10 +6321,10 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
                     <select
                       value={category}
                       onChange={(e) => setCategory(e.target.value as AppCategory)}
-                      className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
                     >
                       {Object.values(AppCategory).map(cat => (
-                        <option key={cat} value={cat} className="text-slate-950">{cat}</option>
+                        <option key={cat} value={cat}>{t(cat, cat)}</option>
                       ))}
                     </select>
                   </div>
@@ -7251,73 +7319,158 @@ export default function AdminPanel({ userEmail, onAppModified, activeTab: propAc
 
           {/* NOTIFICATIONS TAB */}
           {activeTab === "notifications" && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6" id="notifications-panel">
-              <form onSubmit={handleBroadcastNotification} className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-alert-form">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5 pb-2 border-b border-slate-100 dark:border-slate-800">
-                  <Bell className="h-4 w-4 text-indigo-500" />
-                  Broadcast Store Message
-                </h3>
+            <div className="space-y-6" id="notifications-panel">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <form onSubmit={handleBroadcastNotification} className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-alert-form">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5 pb-2 border-b border-slate-100 dark:border-slate-800">
+                    <Bell className="h-4 w-4 text-indigo-500" />
+                    {t("Broadcast Store Message", "Broadcast Store Message")}
+                  </h3>
 
-                <div className="space-y-1" id="field-notiftitle">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-400">Broadcast Alert Title</label>
-                  <input
-                    type="text"
-                    required
-                    value={notifTitle}
-                    onChange={(e) => setNotifTitle(e.target.value)}
-                    placeholder="e.g. Server Maintenance Completed!"
-                    className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
+                  <div className="space-y-1" id="field-notiftitle">
+                    <label className="text-xs font-bold text-slate-600 dark:text-slate-400">{t("Broadcast Alert Title", "Broadcast Alert Title")}</label>
+                    <input
+                      type="text"
+                      required
+                      value={notifTitle}
+                      onChange={(e) => setNotifTitle(e.target.value)}
+                      placeholder={t("e.g. New Update Available!", "e.g. New Update Available!")}
+                      className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
 
-                <div className="space-y-1" id="field-notifbody">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-400">Message Content</label>
-                  <textarea
-                    rows={3}
-                    required
-                    value={notifBody}
-                    onChange={(e) => setNotifBody(e.target.value)}
-                    placeholder="Describe release notifications, security patches, system changes or promotions..."
-                    className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
+                  <div className="space-y-1" id="field-notifbody">
+                    <label className="text-xs font-bold text-slate-600 dark:text-slate-400">{t("Message Content", "Message Content")}</label>
+                    <textarea
+                      rows={3}
+                      required
+                      value={notifBody}
+                      onChange={(e) => setNotifBody(e.target.value)}
+                      placeholder={t("Describe release notifications, security patches, system changes or promotions...", "Describe release notifications, security patches, system changes or promotions...")}
+                      className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
 
-                <div className="space-y-1" id="field-notifappid">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-400">Linked Application ID (optional)</label>
-                  <select
-                    value={notifAppId}
-                    onChange={(e) => setNotifAppId(e.target.value)}
-                    className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
+                  <div className="space-y-1" id="field-notifappid">
+                    <label className="text-xs font-bold text-slate-600 dark:text-slate-400">{t("Linked Application ID (optional)", "Linked Application ID (optional)")}</label>
+                    <select
+                      value={notifAppId}
+                      onChange={(e) => setNotifAppId(e.target.value)}
+                      className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white"
+                    >
+                      <option value="">{t("None (General Broadcast)", "None (General Broadcast)")}</option>
+                      {apps.map(a => (
+                        <option key={a.id} value={a.id}>{a.name}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isBroadcasting}
+                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                    id="broadcast-alert-submit-btn"
                   >
-                    <option value="" className="text-slate-950">None (General Broadcast)</option>
-                    {apps.map(a => (
-                      <option key={a.id} value={a.id} className="text-slate-950">{a.name}</option>
-                    ))}
-                  </select>
+                    {isBroadcasting ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        {t("Publishing Broadcast...", "Publishing Broadcast...")}
+                      </>
+                    ) : (
+                      t("Broadcast Push Notification", "Broadcast Push Notification")
+                    )}
+                  </button>
+                </form>
+
+                <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-alert-info-card">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">{t("FCM Push Broadcast Network", "FCM Push Broadcast Network")}</h4>
+                    <button
+                      type="button"
+                      onClick={() => loadNotificationsConsole()}
+                      className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isLoadingBroadcasts ? "animate-spin" : ""}`} />
+                      {t("Refresh", "Refresh")}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    {t("Every broadcast is persisted directly in Cloudflare D1 and appears immediately in the Store Broadcasts drawer. Remote browser push via FCM HTTP v1 activates automatically once your service account secret and VAPID key are configured.", "Every broadcast is persisted directly in Cloudflare D1 and appears immediately in the Store Broadcasts drawer. Remote browser push via FCM HTTP v1 activates automatically once your service account secret and VAPID key are configured.")}
+                  </p>
+                  <div className="p-4 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-900 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-900/40 rounded-xl text-xs space-y-2">
+                    <p className="font-bold">{t("Live Notification Delivery Status", "Live Notification Delivery Status")}:</p>
+                    <ul className="space-y-1.5">
+                      <li className="flex items-center justify-between">
+                        <span>{t("Cloudflare D1 Broadcast Store", "Cloudflare D1 Broadcast Store")}</span>
+                        <span className="font-black text-emerald-600 dark:text-emerald-400">{t("Operational", "Operational")} ({notifNetworkStatus?.notificationsCount ?? broadcastHistory.length})</span>
+                      </li>
+                      <li className="flex items-center justify-between">
+                        <span>{t("FCM Server Secret (HTTP v1)", "FCM Server Secret (HTTP v1)")}</span>
+                        <span className={`font-black ${notifNetworkStatus?.fcmConfigured ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>
+                          {notifNetworkStatus?.fcmConfigured ? t("Configured", "Configured") : t("Secret Not Set", "Secret Not Set")}
+                        </span>
+                      </li>
+                      <li className="flex items-center justify-between">
+                        <span>{t("Registered Push Devices", "Registered Push Devices")}</span>
+                        <span className="font-black">{notifNetworkStatus?.registeredTokens ?? 0}</span>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+
+              {/* Recent Broadcasts History */}
+              <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-history-card">
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Bell className="h-4 w-4 text-indigo-500" />
+                    {t("Recent Store Broadcasts", "Recent Store Broadcasts")} ({broadcastHistory.length})
+                  </h4>
                 </div>
 
-                <button
-                  type="submit"
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 animate-pulse"
-                  id="broadcast-alert-submit-btn"
-                >
-                  Broadcast Push Notification
-                </button>
-              </form>
-
-              <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-alert-info-card">
-                <h4 className="text-sm font-bold text-slate-900 dark:text-white">FCM Push Broadcast Network</h4>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Broadcasting alert messages transmits standard payload alerts using <strong>Firebase Cloud Messaging (FCM)</strong> and client service workers. All active users registered on Android PWAs or desktop wrappers will instantly receive push notifications upon client refresh.
-                </p>
-                <div className="p-4 bg-indigo-50/50 dark:bg-indigo-950/20 text-indigo-800 dark:text-indigo-400 border border-indigo-100/30 dark:border-indigo-900/30 rounded-xl text-xs space-y-2">
-                  <p className="font-bold">Active Store Broadcasters:</p>
-                  <ul className="list-disc pl-4 space-y-1">
-                    <li>FCM API Server Ingress: Operational</li>
-                    <li>Registered SW Targets: Local Broadcaster</li>
-                    <li>FCM Token Delivery: HTTPS Signed Only</li>
-                  </ul>
-                </div>
+                {isLoadingBroadcasts ? (
+                  <div className="py-8 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    {t("Loading broadcasts...", "Loading broadcasts...")}
+                  </div>
+                ) : broadcastHistory.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-slate-400">{t("No broadcasts have been sent yet.", "No broadcasts have been sent yet.")}</p>
+                ) : (
+                  <div className="space-y-3">
+                    {broadcastHistory.map((item) => {
+                      const targetId = item.appId || item.target_app;
+                      const linkedApp = targetId ? apps.find(a => a.id === targetId) : null;
+                      return (
+                        <div key={item.id} className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/70 dark:border-slate-800 flex items-start justify-between gap-4">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                                targetId
+                                  ? "bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                                  : "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300"
+                              }`}>
+                                {targetId ? `${t("App Update", "App Update")}: ${linkedApp?.name || targetId}` : t("General Broadcast", "General Broadcast")}
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                {item.createdAt || item.created_at ? new Date(item.createdAt || item.created_at).toLocaleString() : ""}
+                              </span>
+                            </div>
+                            <h5 className="text-xs font-black text-slate-900 dark:text-white">{item.title}</h5>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{item.message || item.body}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBroadcast(item.id)}
+                            className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors shrink-0 cursor-pointer"
+                            title={t("Delete Broadcast", "Delete Broadcast")}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -54,6 +54,9 @@ import {
 import { 
   getApps, 
   getSystemNotifications, 
+  getNotificationReaderId,
+  markNotificationAsRead,
+  registerForPushNotifications,
   auth, 
   googleProvider,
   createUserProfile, 
@@ -236,7 +239,21 @@ function AppContent() {
 
   // Notifications drawer state
   const [showNotifDrawer, setShowNotifDrawer] = useState(false);
+  const [notifFilter, setNotifFilter] = useState<"all" | "general" | "app_specific">("all");
+  const [pushEnableStatus, setPushEnableStatus] = useState<{ type: "success" | "info" | "error"; message: string } | null>(null);
+  const [isEnablingPush, setIsEnablingPush] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
+
+  const refreshNotifications = async () => {
+    try {
+      const notifs = await getSystemNotifications();
+      if (Array.isArray(notifs)) {
+        setNotifications(notifs);
+      }
+    } catch (err) {
+      console.warn("Failed to refresh notifications:", err);
+    }
+  };
 
   // Auth States
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -333,9 +350,11 @@ function AppContent() {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add("dark");
+      root.style.colorScheme = "dark";
       localStorage.setItem("theme", "dark");
     } else {
       root.classList.remove("dark");
+      root.style.colorScheme = "light";
       localStorage.setItem("theme", "light");
     }
   }, [darkMode]);
@@ -1750,26 +1769,46 @@ function AppContent() {
             {/* Dark mode button toggle */}
             <button
               onClick={() => setDarkMode(!darkMode)}
-              className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-500 dark:text-slate-450 transition-colors shrink-0"
+              className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors shrink-0"
               id="btn-theme-toggle"
-              title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+              title={darkMode ? t("Switch to light mode", "Switch to light mode") : t("Switch to dark mode", "Switch to dark mode")}
+              aria-label={darkMode ? t("Switch to light mode", "Switch to light mode") : t("Switch to dark mode", "Switch to dark mode")}
             >
               {darkMode ? <Sun className="h-4 w-4 sm:h-4.5 sm:w-4.5" /> : <Moon className="h-4 w-4 sm:h-4.5 sm:w-4.5" />}
             </button>
 
             {/* Notifications Bell badge */}
-            <div className="relative shrink-0" id="notifications-bell-wrapper">
-              <button
-                onClick={() => setShowNotifDrawer(true)}
-                className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-500 dark:text-slate-450 transition-colors relative"
-                id="btn-notifications-drawer-toggle"
-              >
-                <Bell className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
-                {notifications.length > 0 && (
-                  <span className="absolute top-1 right-1 h-2 w-2 bg-indigo-600 rounded-full animate-ping" />
-                )}
-              </button>
-            </div>
+            {(() => {
+              const readerId = getNotificationReaderId();
+              const unreadCount = notifications.filter((n) => {
+                const readList = n.isReadBy || n.read_by || [];
+                return !(n.is_read || (Array.isArray(readList) && readList.includes(readerId)));
+              }).length;
+              return (
+                <div className="relative shrink-0" id="notifications-bell-wrapper">
+                  <button
+                    onClick={() => {
+                      setShowNotifDrawer(true);
+                      refreshNotifications();
+                    }}
+                    className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors relative"
+                    id="btn-notifications-drawer-toggle"
+                    title={t("Notifications", "Notifications")}
+                    aria-label={t("Notifications", "Notifications")}
+                  >
+                    <Bell className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
+                    {unreadCount > 0 && (
+                      <span
+                        className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-indigo-600 text-white text-[10px] font-black rounded-full flex items-center justify-center shadow-sm"
+                        id="notif-unread-badge"
+                      >
+                        {unreadCount > 9 ? "9+" : unreadCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Authentication user profile card or log-in button */}
             {userProfile ? (
@@ -1868,7 +1907,7 @@ function AppContent() {
               onClick={() => setPaymentStatusBanner(null)}
               className="text-xs font-bold underline cursor-pointer hover:opacity-80"
             >
-              Dismiss
+              {t("Dismiss", "Dismiss")}
             </button>
           </div>
         )}
@@ -1882,7 +1921,7 @@ function AppContent() {
                 </div>
                 <h3 className="text-lg font-bold text-slate-900 dark:text-white">{t("Unable to load apps")}</h3>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  {loadingError || "The connection timed out after 5 seconds. Guests can still browse offline."}
+                  {loadingError || t("The connection timed out after 5 seconds. Guests can still browse offline.", "The connection timed out after 5 seconds. Guests can still browse offline.")}
                 </p>
                 <div className="pt-2">
                   <button
@@ -1890,14 +1929,14 @@ function AppContent() {
                     className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs sm:text-sm transition-all shadow-md active:scale-95 cursor-pointer"
                     id="loader-retry-btn"
                   >
-                    Retry Connection
+                    {t("Retry Connection", "Retry Connection")}
                   </button>
                 </div>
               </div>
             ) : (
               <div className="flex flex-col items-center space-y-3">
                 <div className="h-10 w-10 border-3 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-                <p className="text-sm font-semibold text-slate-400">Loading apps...</p>
+                <p className="text-sm font-semibold text-slate-400">{t("Loading apps...", "Loading apps...")}</p>
               </div>
             )}
           </div>
@@ -1935,9 +1974,9 @@ function AppContent() {
                 <div className="mx-auto h-16 w-16 bg-amber-100 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 rounded-full flex items-center justify-center">
                   <AlertCircle className="h-8 w-8" />
                 </div>
-                <h2 className="text-xl font-black text-slate-900 dark:text-white">App No Longer Available</h2>
+                <h2 className="text-xl font-black text-slate-900 dark:text-white">{t("App No Longer Available", "App No Longer Available")}</h2>
                 <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                  This application has been removed or deleted from TonyGists App Store by administrators and is no longer available for download.
+                  {t("This application has been removed or deleted from TonyGists App Store by administrators and is no longer available for download.", "This application has been removed or deleted from TonyGists App Store by administrators and is no longer available for download.")}
                 </p>
                 <div className="pt-2">
                   <button
@@ -1945,7 +1984,7 @@ function AppContent() {
                     className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-sm transition-all shadow-md shadow-indigo-500/20"
                     id="return-catalog-btn"
                   >
-                    Browse Store Catalog
+                    {t("Browse Store Catalog", "Browse Store Catalog")}
                   </button>
                 </div>
               </div>
@@ -1963,16 +2002,16 @@ function AppContent() {
                       <Lock className="h-8 w-8" />
                     </div>
                     <div className="space-y-2">
-                      <h2 className="text-xl font-black text-slate-950 dark:text-white">Authentication Required</h2>
+                      <h2 className="text-xl font-black text-slate-950 dark:text-white">{t("Authentication Required", "Authentication Required")}</h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        You must sign in to your administrator or developer account to access the Tonygists App Store Admin Console.
+                        {t("You must sign in to your administrator or developer account to access the Tonygists App Store Admin Console.", "You must sign in to your administrator or developer account to access the Tonygists App Store Admin Console.")}
                       </p>
                     </div>
                     <button
                       onClick={() => setShowAuthModal(true)}
                       className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-indigo-500/10 cursor-pointer"
                     >
-                      Sign In to Admin Console
+                      {t("Sign In to Admin Console", "Sign In to Admin Console")}
                     </button>
                   </div>
                 );
@@ -1985,7 +2024,7 @@ function AppContent() {
                       <ShieldAlert className="h-8 w-8" />
                     </div>
                     <div className="space-y-2">
-                      <h2 className="text-xl font-black text-slate-950 dark:text-white">Unauthorized Access</h2>
+                      <h2 className="text-xl font-black text-slate-950 dark:text-white">{t("Unauthorized Access", "Unauthorized Access")}</h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         Your account ({userProfile.email}) does not have administrative or developer permissions on this platform.
                       </p>
@@ -1994,7 +2033,7 @@ function AppContent() {
                       onClick={() => navigateTo("landing")}
                       className="w-full py-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold rounded-xl text-xs transition-all cursor-pointer"
                     >
-                      Return to Store Catalog
+                      {t("Return to Store Catalog", "Return to Store Catalog")}
                     </button>
                   </div>
                 );
@@ -2005,6 +2044,7 @@ function AppContent() {
                   <AdminPanel
                     userEmail={userProfile?.email || ""}
                     onAppModified={syncStoreData}
+                    onNotificationsUpdated={refreshNotifications}
                     activeTab={adminActiveTab}
                     onTabChange={handleAdminTabChange}
                     currentUserProfile={userProfile}
@@ -2022,8 +2062,8 @@ function AppContent() {
                 </h2>
 
                 {(!userProfile?.wishlist || userProfile.wishlist.length === 0) ? (
-                  <div className="py-16 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-slate-450" id="empty-wishlist">
-                    Your wishlist is currently empty. Star apps to access them easily.
+                  <div className="py-16 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-slate-500 dark:text-slate-400" id="empty-wishlist">
+                    {t("Your wishlist is currently empty. Star apps to access them easily.", "Your wishlist is currently empty. Star apps to access them easily.")}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4" id="wishlist-grid">
@@ -2036,7 +2076,7 @@ function AppContent() {
                         <img src={app.icon || app.screenshots[0] || "https://images.unsplash.com/photo-1541701494587-cb58502866ab?w=100&auto=format&fit=crop&q=60"} alt={app.name} className="h-12 w-12 rounded-xl object-cover shrink-0" />
                         <div>
                           <h4 className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{app.name}</h4>
-                          <span className="text-[10px] text-slate-400 block mt-0.5">{app.category}</span>
+                          <span className="text-[10px] text-slate-400 block mt-0.5">{t(app.category, app.category)}</span>
                         </div>
                       </div>
                     ))}
@@ -2049,12 +2089,12 @@ function AppContent() {
               <div className="space-y-6 max-w-4xl mx-auto" id="downloads-view">
                 <h2 className="text-xl font-black text-slate-950 dark:text-white flex items-center gap-1.5">
                   <Download className="h-5 w-5 text-blue-500" />
-                  Download & Update History
+                  {t("Download & Update History", "Download & Update History")}
                 </h2>
 
                 {(!userProfile?.downloads || userProfile.downloads.length === 0) ? (
-                  <div className="py-16 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-slate-450" id="empty-downloads">
-                    You haven't downloaded any APK files on this instance yet.
+                  <div className="py-16 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-slate-500 dark:text-slate-400" id="empty-downloads">
+                    {t("You haven't downloaded any APK files on this instance yet.", "You haven't downloaded any APK files on this instance yet.")}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4" id="downloads-grid">
@@ -2067,9 +2107,9 @@ function AppContent() {
                         <img src={app.icon || app.screenshots[0] || "https://images.unsplash.com/photo-1541701494587-cb58502866ab?w=100&auto=format&fit=crop&q=60"} alt={app.name} className="h-12 w-12 rounded-xl object-cover shrink-0" />
                         <div className="flex-1">
                           <h4 className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{app.name}</h4>
-                          <span className="text-[10px] text-slate-400 block mt-0.5">Version {app.version}</span>
+                          <span className="text-[10px] text-slate-400 block mt-0.5">{t("Version", "Version")} {app.version}</span>
                         </div>
-                        <span className="text-[9px] font-bold bg-emerald-50 dark:bg-emerald-950 text-emerald-600 px-2 py-1 rounded-full uppercase">Updated</span>
+                        <span className="text-[9px] font-bold bg-emerald-50 dark:bg-emerald-950 text-emerald-600 px-2 py-1 rounded-full uppercase">{t("Updated", "Updated")}</span>
                       </div>
                     ))}
                   </div>
@@ -2081,7 +2121,7 @@ function AppContent() {
               <div className="space-y-6 max-w-4xl mx-auto bg-white dark:bg-slate-900 p-6 sm:p-10 rounded-3xl border border-slate-100 dark:border-slate-800" id="terms-view">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4">
                   <h2 className="text-2xl font-black text-slate-950 dark:text-white flex items-center gap-1.5">
-                    🛡️ Terms of Service
+                    🛡️ {t("Terms of Service", "Terms of Service")}
                   </h2>
                   <button
                     onClick={() => navigateTo("landing")}
@@ -2340,10 +2380,10 @@ function AppContent() {
                     className="hover:underline font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1"
                     id="footer-sitemap-link"
                   >
-                    <span>HTML Sitemap</span>
+                    <span>{t("HTML Sitemap", "HTML Sitemap")}</span>
                     {!aboutInfo.showPublicSeoLinks && isAdmin && (
                       <span className="text-[9px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 px-1.5 py-0.5 rounded font-black uppercase">
-                        Admin Only
+                        {t("Admin Only", "Admin Only")}
                       </span>
                     )}
                   </a>
@@ -2354,7 +2394,7 @@ function AppContent() {
                     className="hover:underline font-medium text-slate-500 dark:text-slate-400"
                     id="footer-xml-sitemap-link"
                   >
-                    XML Sitemap
+                    {t("XML Sitemap", "XML Sitemap")}
                   </a>
                   <a 
                     href="/rss.xml" 
@@ -2363,7 +2403,7 @@ function AppContent() {
                     className="hover:underline font-medium text-slate-500 dark:text-slate-400"
                     id="footer-rss-link"
                   >
-                    RSS Feed
+                    {t("RSS Feed", "RSS Feed")}
                   </a>
                 </>
               );
@@ -2379,7 +2419,7 @@ function AppContent() {
               className="hover:underline font-bold text-slate-500 dark:text-slate-400"
               id="footer-terms-link"
             >
-              Terms of Service
+              {t("Terms of Service", "Terms of Service")}
             </a>
             <a 
               href={aboutInfo.customPrivacyPolicyUrl || "/privacy"} 
@@ -2392,14 +2432,14 @@ function AppContent() {
               className="hover:underline font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1"
               id="footer-privacy-link"
             >
-              <span>Privacy Disclosures</span>
+              <span>{t("Privacy Disclosures", "Privacy Disclosures")}</span>
               {!(aboutInfo.showPublicPrivacyPolicy ?? true) && (() => {
                 const uEmail = userProfile?.email?.toLowerCase().trim() || "";
                 const isSuper = userProfile?.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com" || uEmail === "tonygists2@gmail.com";
                 const isAdmin = userProfile?.role === "admin" || isSuper;
                 return isAdmin ? (
                   <span className="text-[9px] bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 rounded font-black uppercase">
-                    Admin Only
+                    {t("Admin Only", "Admin Only")}
                   </span>
                 ) : null;
               })()}
@@ -2410,68 +2450,202 @@ function AppContent() {
 
       {/* PUSH NOTIFICATIONS SIDE DRAWER */}
       <AnimatePresence>
-        {showNotifDrawer && (
-          <div className="fixed inset-0 z-50 flex justify-end" id="notif-drawer-overlay">
-            {/* Backdrop click to close */}
-            <div 
-              onClick={() => setShowNotifDrawer(false)} 
-              className="absolute inset-0 bg-slate-950/40 backdrop-blur-xs transition-opacity" 
-            />
-            
-            <motion.div
-              initial={{ x: "100%" }}
-              animate={{ x: 0 }}
-              exit={{ x: "100%" }}
-              transition={{ type: "spring", damping: 25 }}
-              className="relative w-full max-w-sm bg-white dark:bg-slate-900 h-full shadow-2xl p-6 overflow-y-auto border-l border-slate-100 dark:border-slate-800 space-y-6 z-50"
-              id="notif-drawer-box"
-            >
-              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-                <h3 className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Bell className="h-5 w-5 text-indigo-500" />
-                  Store Broadcasts
-                </h3>
-                <button 
-                  onClick={() => setShowNotifDrawer(false)} 
-                  className="p-1 rounded-full text-slate-400 hover:text-slate-600"
-                  id="close-notif-drawer-btn"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
+        {showNotifDrawer && (() => {
+          const readerId = getNotificationReaderId();
+          const isReadByReader = (n: SystemNotification) => {
+            const list = n.isReadBy || n.read_by || [];
+            return Boolean(n.is_read || (Array.isArray(list) && list.includes(readerId)));
+          };
+          const filteredNotifications = notifications.filter((n) => {
+            const hasApp = Boolean((n.appId || n.target_app || "").trim());
+            if (notifFilter === "general") return !hasApp && n.type !== "app_specific";
+            if (notifFilter === "app_specific") return hasApp || n.type === "app_specific";
+            return true;
+          });
+          const hasUnread = notifications.some((n) => !isReadByReader(n));
 
-              {notifications.length === 0 ? (
-                <p className="text-center py-20 text-xs text-slate-450">No store alerts are broadcast at this time.</p>
-              ) : (
-                <div className="space-y-4" id="notifications-drawer-list">
-                  {notifications.map((notif) => (
-                    <div 
-                      key={notif.id} 
-                      className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800/80 space-y-2 hover:border-indigo-100 transition-colors cursor-pointer"
-                      onClick={() => {
-                        if (notif.appId) {
-                          setSelectedAppId(notif.appId);
-                          setActiveView("details");
-                          setShowNotifDrawer(false);
-                        }
-                      }}
-                      id={`notification-card-${notif.id}`}
+          return (
+            <div className="fixed inset-0 z-50 flex justify-end" id="notif-drawer-overlay">
+              {/* Backdrop click to close */}
+              <div 
+                onClick={() => setShowNotifDrawer(false)} 
+                className="absolute inset-0 bg-slate-950/40 backdrop-blur-xs transition-opacity" 
+              />
+              
+              <motion.div
+                initial={{ x: "100%" }}
+                animate={{ x: 0 }}
+                exit={{ x: "100%" }}
+                transition={{ type: "spring", damping: 25 }}
+                className="relative w-full max-w-sm bg-white dark:bg-slate-900 h-full shadow-2xl p-6 overflow-y-auto border-l border-slate-100 dark:border-slate-800 space-y-5 z-50"
+                id="notif-drawer-box"
+              >
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                  <h3 className="font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Bell className="h-5 w-5 text-indigo-500" />
+                    {t("Store Broadcasts", "Store Broadcasts")}
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    {hasUnread && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await markNotificationAsRead("all");
+                          setNotifications((prev) =>
+                            prev.map((item) => ({
+                              ...item,
+                              is_read: true,
+                              isReadBy: Array.from(new Set([...(item.isReadBy || []), readerId])),
+                              read_by: Array.from(new Set([...(item.read_by || []), readerId]))
+                            }))
+                          );
+                        }}
+                        className="text-[10px] font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        id="mark-all-read-btn"
+                      >
+                        {t("Mark all read", "Mark all read")}
+                      </button>
+                    )}
+                    <button 
+                      onClick={() => setShowNotifDrawer(false)} 
+                      className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      id="close-notif-drawer-btn"
                     >
-                      <h4 className="text-xs font-bold text-slate-950 dark:text-white flex items-center justify-between">
-                        {notif.title}
-                        <span className="text-[9px] text-slate-400">{new Date(notif.createdAt).toLocaleDateString()}</span>
-                      </h4>
-                      <p className="text-[11px] text-slate-650 dark:text-slate-350 leading-relaxed font-semibold">{notif.body}</p>
-                      {notif.appId && (
-                        <span className="text-[9px] text-indigo-600 dark:text-indigo-400 font-extrabold block uppercase">View App Upgrade →</span>
-                      )}
-                    </div>
+                      <X className="h-5 w-5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filter Tabs: All / General / App Updates */}
+                <div className="grid grid-cols-3 gap-1.5 bg-slate-100 dark:bg-slate-800/70 p-1 rounded-xl" id="notif-filter-tabs">
+                  {[
+                    { id: "all", label: t("All", "All") },
+                    { id: "general", label: t("General", "General") },
+                    { id: "app_specific", label: t("App Updates", "App Updates") }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setNotifFilter(tab.id as any)}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                        notifFilter === tab.id
+                          ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                          : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
                   ))}
                 </div>
-              )}
-            </motion.div>
-          </div>
-        )}
+
+                {/* Enable Browser Push Alerts Button */}
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    disabled={isEnablingPush}
+                    onClick={async () => {
+                      setIsEnablingPush(true);
+                      const res = await registerForPushNotifications();
+                      setIsEnablingPush(false);
+                      setPushEnableStatus({
+                        type: res.status === "denied" || res.status === "error" || res.status === "unsupported" ? "error" : "success",
+                        message: res.message
+                      });
+                    }}
+                    className="w-full py-2 px-3 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    id="enable-push-alerts-btn"
+                  >
+                    <Bell className="h-3.5 w-3.5" />
+                    {isEnablingPush ? t("Activating...", "Activating...") : t("Enable Push Alerts", "Enable Push Alerts")}
+                  </button>
+                  {pushEnableStatus && (
+                    <p className={`text-[11px] font-semibold px-3 py-2 rounded-xl border ${
+                      pushEnableStatus.type === "error"
+                        ? "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-900/50"
+                        : "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900/50"
+                    }`}>
+                      {pushEnableStatus.message}
+                    </p>
+                  )}
+                </div>
+
+                {filteredNotifications.length === 0 ? (
+                  <p className="text-center py-16 text-xs text-slate-500 dark:text-slate-400">
+                    {t("No store alerts are broadcast at this time.", "No store alerts are broadcast at this time.")}
+                  </p>
+                ) : (
+                  <div className="space-y-3" id="notifications-drawer-list">
+                    {filteredNotifications.map((notif) => {
+                      const targetAppId = (notif.appId || notif.target_app || "").trim();
+                      const unread = !isReadByReader(notif);
+                      const bodyText = notif.message || notif.body || "";
+                      const dateRaw = notif.createdAt || notif.created_at;
+                      const dateLabel = dateRaw ? new Date(dateRaw).toLocaleDateString() : "";
+
+                      return (
+                        <div 
+                          key={notif.id} 
+                          className={`p-4 rounded-xl border space-y-2 transition-colors cursor-pointer ${
+                            unread
+                              ? "bg-indigo-50/60 dark:bg-indigo-950/25 border-indigo-200 dark:border-indigo-800/70"
+                              : "bg-slate-50 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800/80 hover:border-indigo-200 dark:hover:border-indigo-800"
+                          }`}
+                          onClick={async () => {
+                            if (unread) {
+                              markNotificationAsRead(notif.id);
+                              setNotifications((prev) =>
+                                prev.map((item) =>
+                                  item.id === notif.id
+                                    ? {
+                                        ...item,
+                                        is_read: true,
+                                        isReadBy: Array.from(new Set([...(item.isReadBy || []), readerId])),
+                                        read_by: Array.from(new Set([...(item.read_by || []), readerId]))
+                                      }
+                                    : item
+                                )
+                              );
+                            }
+                            if (targetAppId) {
+                              navigateTo("details", targetAppId);
+                              setShowNotifDrawer(false);
+                            }
+                          }}
+                          id={`notification-card-${notif.id}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                              targetAppId
+                                ? "bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300"
+                                : "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300"
+                            }`}>
+                              {targetAppId ? t("App Update", "App Update") : t("General Broadcast", "General Broadcast")}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {unread && <span className="h-2 w-2 rounded-full bg-indigo-600" />}
+                              <span className="text-[10px] text-slate-400">{dateLabel}</span>
+                            </div>
+                          </div>
+                          <h4 className="text-xs font-bold text-slate-950 dark:text-white">
+                            {notif.title}
+                          </h4>
+                          <p className="text-[11px] text-slate-650 dark:text-slate-300 leading-relaxed font-semibold">
+                            {bodyText}
+                          </p>
+                          {targetAppId && (
+                            <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-extrabold block uppercase">
+                              {t("View App Upgrade →", "View App Upgrade →")}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </motion.div>
+            </div>
+          );
+        })()}
       </AnimatePresence>
 
       {/* AUTHENTICATION LOGIN/SIGNUP DRAWER MODAL */}
@@ -2488,14 +2662,14 @@ function AppContent() {
               <div className="flex justify-between items-center pb-2 border-b border-slate-100 dark:border-slate-800">
                 <h3 className="font-extrabold text-slate-900 dark:text-white">
                   {authScreen === "forgot" 
-                    ? "Reset Password Request" 
+                    ? t("Reset Password Request", "Reset Password Request")
                     : authScreen === "reset" 
-                    ? "Set New Password" 
+                    ? t("Set New Password", "Set New Password")
                     : isSignUp 
-                    ? "Create Developer/User Account" 
-                    : "Access Your Account"}
+                    ? t("Create Developer/User Account", "Create Developer/User Account")
+                    : t("Access Your Account", "Access Your Account")}
                 </h3>
-                <button onClick={() => setShowAuthModal(false)} className="p-1 rounded-full text-slate-400 hover:text-slate-600" id="close-auth-modal-btn">
+                <button onClick={() => setShowAuthModal(false)} className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer" id="close-auth-modal-btn">
                   <X className="h-5 w-5" />
                 </button>
               </div>
@@ -2508,14 +2682,14 @@ function AppContent() {
                   </p>
                   
                   <div className="space-y-1" id="field-reset-email">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">{t("Email Address")}</label>
+                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("Email Address")}</label>
                     <input
                       type="email"
                       required
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
                       placeholder="tonygiststv@gmail.com"
-                      className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                     />
                   </div>
 
@@ -2531,10 +2705,10 @@ function AppContent() {
                     {authLoading ? (
                       <>
                         <div className="h-4 w-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                        Sending verification...
+                        {t("Sending verification...", "Sending verification...")}
                       </>
                     ) : (
-                      "Send Verification Code"
+                      t("Send Verification Code", "Send Verification Code")
                     )}
                   </button>
 
@@ -2546,9 +2720,9 @@ function AppContent() {
                         setAuthError(null);
                         setResetSuccessMessage(null);
                       }}
-                      className="text-indigo-600 hover:underline font-bold cursor-pointer"
+                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold cursor-pointer"
                     >
-                      Back to Sign In
+                      {t("Back to Sign In", "Back to Sign In")}
                     </button>
                   </div>
                 </form>
@@ -2556,11 +2730,11 @@ function AppContent() {
                 /* Reset Password / Set New Password Form */
                 <form onSubmit={handleResetPasswordSubmit} className="space-y-4" id="reset-password-form">
                   <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Enter the 6-digit security code sent to <strong className="text-indigo-600">{resetEmail}</strong> and your new password.
+                    Enter the 6-digit security code sent to <strong className="text-indigo-600 dark:text-indigo-400">{resetEmail}</strong> and your new password.
                   </p>
 
                   <div className="space-y-1" id="field-reset-code">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">6-Digit Verification Code</label>
+                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("6-Digit Verification Code", "6-Digit Verification Code")}</label>
                     <input
                       type="text"
                       required
@@ -2568,12 +2742,12 @@ function AppContent() {
                       value={resetCode}
                       onChange={(e) => setResetCode(e.target.value.replace(/\D/g, ""))}
                       placeholder="000000"
-                      className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none tracking-widest text-center font-bold"
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none tracking-widest text-center font-bold"
                     />
                   </div>
 
                   <div className="space-y-1" id="field-new-pass">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">New Password (Min 8 chars)</label>
+                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("New Password (Min 8 chars)", "New Password (Min 8 chars)")}</label>
                     <input
                       type={showResetPassword ? "text" : "password"}
                       required
@@ -2581,12 +2755,12 @@ function AppContent() {
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                     />
                   </div>
 
                   <div className="space-y-1" id="field-confirm-pass">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">Confirm New Password</label>
+                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("Confirm New Password", "Confirm New Password")}</label>
                     <input
                       type={showResetPassword ? "text" : "password"}
                       required
@@ -2594,7 +2768,7 @@ function AppContent() {
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                     />
                   </div>
 
@@ -2607,7 +2781,7 @@ function AppContent() {
                       className="rounded border-slate-300 dark:border-slate-700 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
                     />
                     <label htmlFor="show-hide-reset-password" className="text-xs font-semibold text-slate-600 dark:text-slate-400 cursor-pointer select-none">
-                      Show Passwords
+                      {t("Show Passwords", "Show Passwords")}
                     </label>
                   </div>
 
@@ -2623,10 +2797,10 @@ function AppContent() {
                     {authLoading ? (
                       <>
                         <div className="h-4 w-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                        Resetting password...
+                        {t("Resetting password...", "Resetting password...")}
                       </>
                     ) : (
-                      "Reset Password"
+                      t("Reset Password", "Reset Password")
                     )}
                   </button>
 
@@ -2638,9 +2812,9 @@ function AppContent() {
                         setAuthError(null);
                         setResetSuccessMessage(null);
                       }}
-                      className="text-indigo-600 hover:underline font-bold cursor-pointer"
+                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold cursor-pointer"
                     >
-                      Resend Code
+                      {t("Resend Code", "Resend Code")}
                     </button>
                     <button
                       type="button"
@@ -2649,9 +2823,9 @@ function AppContent() {
                         setAuthError(null);
                         setResetSuccessMessage(null);
                       }}
-                      className="text-slate-500 hover:underline font-bold cursor-pointer"
+                      className="text-slate-500 dark:text-slate-400 hover:underline font-bold cursor-pointer"
                     >
-                      Cancel
+                      {t("Cancel", "Cancel")}
                     </button>
                   </div>
                 </form>
@@ -2665,13 +2839,13 @@ function AppContent() {
                     <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
                       Enter the 6-digit security code sent to:
                     </p>
-                    <p className="text-xs font-bold text-indigo-600 dark:text-indigo-450 bg-indigo-50 dark:bg-indigo-950/30 py-1.5 px-3 rounded-lg border border-indigo-100 dark:border-indigo-900/40 break-all inline-block" id="otp-target-email-badge">
+                    <p className="text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/30 py-1.5 px-3 rounded-lg border border-indigo-100 dark:border-indigo-900/40 break-all inline-block" id="otp-target-email-badge">
                       {authEmail}
                     </p>
                   </div>
 
                   <div className="space-y-1.5 text-center" id="field-otp-input">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">6-Digit Verification OTP</label>
+                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("6-Digit Verification OTP", "6-Digit Verification OTP")}</label>
                     <input
                       type="text"
                       maxLength={6}
@@ -2679,7 +2853,7 @@ function AppContent() {
                       value={enteredOtp}
                       onChange={(e) => setEnteredOtp(e.target.value.replace(/\D/g, ""))}
                       placeholder="000000"
-                      className="w-1/2 mx-auto bg-transparent border-2 border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-center text-xl tracking-[0.5em] font-black text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                      className="w-1/2 mx-auto bg-slate-50 dark:bg-slate-950 border-2 border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-center text-xl tracking-[0.5em] font-black text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                       id="otp-digits-input"
                     />
                   </div>
@@ -2696,10 +2870,10 @@ function AppContent() {
                       {otpLoading ? (
                         <>
                           <div className="h-4 w-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                          Verifying OTP...
+                          {t("Verifying OTP...", "Verifying OTP...")}
                         </>
                       ) : (
-                        "Verify and Complete Registration"
+                        t("Verify and Complete Registration", "Verify and Complete Registration")
                       )}
                     </button>
 
@@ -2711,7 +2885,7 @@ function AppContent() {
                         className="flex-1 py-2.5 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-850 disabled:opacity-50 text-slate-700 dark:text-slate-300 rounded-xl font-bold transition-colors text-center cursor-pointer"
                         id="otp-resend-btn"
                       >
-                        {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : "Resend Code"}
+                        {resendCooldown > 0 ? `${t("Resend Code", "Resend Code")} (${resendCooldown}s)` : t("Resend Code", "Resend Code")}
                       </button>
 
                       <button
@@ -2724,7 +2898,7 @@ function AppContent() {
                         className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-300 rounded-xl font-bold transition-colors text-center cursor-pointer"
                         id="otp-back-btn"
                       >
-                        Back
+                        {t("Back", "Back")}
                       </button>
                     </div>
                   </div>
@@ -2737,7 +2911,7 @@ function AppContent() {
                     type="button"
                     onClick={handleGoogleSignIn}
                     disabled={authLoading}
-                    className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent hover:bg-slate-50 dark:hover:bg-slate-850 font-bold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                    className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-50 dark:hover:bg-slate-850 text-slate-800 dark:text-slate-100 font-bold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
                     id="google-signin-btn"
                   >
                     {/* SVG Google icon */}
@@ -2747,12 +2921,12 @@ function AppContent() {
                       <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" fill="#FBBC05"/>
                       <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" fill="#EA4335"/>
                     </svg>
-                    {authLoading ? "Synchronizing Credentials..." : isSignUp ? "Register with Google ID" : "Sign In with Google ID"}
+                    {authLoading ? t("Synchronizing Credentials...", "Synchronizing Credentials...") : isSignUp ? t("Register with Google ID", "Register with Google ID") : t("Sign In with Google ID", "Sign In with Google ID")}
                   </button>
 
                   <div className="flex items-center gap-3 text-[10px] font-black uppercase tracking-widest text-slate-400 py-1" id="divider">
                     <div className="flex-1 h-[1px] bg-slate-100 dark:bg-slate-800" />
-                    <span>Or Enter Email</span>
+                    <span>{t("Or Enter Email", "Or Enter Email")}</span>
                     <div className="flex-1 h-[1px] bg-slate-100 dark:bg-slate-800" />
                   </div>
 
@@ -2760,33 +2934,33 @@ function AppContent() {
                   <form onSubmit={handleAuthSubmit} className="space-y-4" id="email-auth-form">
                     {isSignUp && (
                       <div className="space-y-1" id="field-auth-name">
-                        <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">{t("Your Display Name")}</label>
+                        <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("Your Display Name")}</label>
                         <input
                           type="text"
                           required
                           value={authName}
                           onChange={(e) => setAuthName(e.target.value)}
                           placeholder="Tony Adebayo"
-                          className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                         />
                       </div>
                     )}
 
                     <div className="space-y-1" id="field-auth-email">
-                      <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">{t("Email Address")}</label>
+                      <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("Email Address")}</label>
                       <input
                         type="email"
                         required
                         value={authEmail}
                         onChange={(e) => setAuthEmail(e.target.value)}
                         placeholder="tonygiststv@gmail.com"
-                        className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                       />
                     </div>
 
                     <div className="space-y-1" id="field-auth-pass">
                       <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-bold text-slate-500 dark:text-slate-450 uppercase tracking-wider block">{t("Secure Password")}</label>
+                        <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">{t("Secure Password")}</label>
                         {!isSignUp && (
                           <button
                             type="button"
@@ -2796,10 +2970,10 @@ function AppContent() {
                               setAuthError(null);
                               setResetSuccessMessage(null);
                             }}
-                            className="text-[10px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                            className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                             id="forgot-password-link"
                           >
-                            Forgot Password?
+                            {t("Forgot Password?", "Forgot Password?")}
                           </button>
                         )}
                       </div>
@@ -2809,7 +2983,7 @@ function AppContent() {
                         value={authPassword}
                         onChange={(e) => setAuthPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
                       />
                     </div>
 
@@ -2821,7 +2995,7 @@ function AppContent() {
                       className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer"
                       id="auth-submit-btn"
                     >
-                      {authLoading ? "Synchronizing Credentials..." : isSignUp ? "Continue to OTP Verification" : "Confirm Sign In"}
+                      {authLoading ? t("Synchronizing Credentials...", "Synchronizing Credentials...") : isSignUp ? t("Continue to OTP Verification", "Continue to OTP Verification") : t("Confirm Sign In", "Confirm Sign In")}
                     </button>
                   </form>
 

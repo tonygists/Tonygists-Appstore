@@ -3,8 +3,10 @@ import { useDownload } from "../context/DownloadContext";
 import { X, ShieldAlert, CheckCircle2, ChevronRight, Smartphone, ArrowLeft, RefreshCw, Settings } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import AppIcon from "./AppIcon";
+import { useTranslation } from "react-i18next";
 
 export default function AndroidInstallerModal() {
+  const { t } = useTranslation();
   const {
     downloads,
     activeInstallerAppId,
@@ -31,10 +33,10 @@ export default function AndroidInstallerModal() {
     if (showInstallerModal) {
       setInstallStep("ask");
       setInstallationProgress(0);
-      setProgressText("Staging application...");
+      setProgressText(t("Staging application...", "Staging application..."));
       setShowSettingsView(false);
     }
-  }, [showInstallerModal, appId]);
+  }, [showInstallerModal, appId, t]);
 
   if (!showInstallerModal || !dlItem) return null;
 
@@ -46,12 +48,12 @@ export default function AndroidInstallerModal() {
 
     setInstallStep("installing");
     setInstallationProgress(10);
-    setProgressText("Staging package binaries...");
+    setProgressText(t("Staging package binaries...", "Staging package binaries..."));
 
     // Stage 1: Check signature
     setTimeout(() => {
       setInstallationProgress(35);
-      setProgressText("Verifying APK package signature...");
+      setProgressText(t("Verifying APK package signature...", "Verifying APK package signature..."));
     }, 600);
 
     // Stage 2: Check checksum
@@ -63,13 +65,13 @@ export default function AndroidInstallerModal() {
     // Stage 3: Write files
     setTimeout(() => {
       setInstallationProgress(85);
-      setProgressText("Writing application files...");
+      setProgressText(t("Writing application files...", "Writing application files..."));
     }, 1800);
 
     // Stage 4: Bytecode optimization
     setTimeout(() => {
       setInstallationProgress(95);
-      setProgressText("Optimizing compiled DEX bytecode...");
+      setProgressText(t("Optimizing compiled DEX bytecode...", "Optimizing compiled DEX bytecode..."));
     }, 2400);
 
     // Stage 5: Success
@@ -111,7 +113,7 @@ export default function AndroidInstallerModal() {
               >
                 <ArrowLeft className="h-5 w-5" />
               </button>
-              <h3 className="text-base font-bold">Install unknown apps</h3>
+              <h3 className="text-base font-bold">{t("Install unknown apps", "Install unknown apps")}</h3>
             </div>
 
             {/* Content */}
@@ -124,13 +126,13 @@ export default function AndroidInstallerModal() {
                 />
                 <div className="space-y-1">
                   <h4 className="text-sm font-bold text-white">TonyGists App Store</h4>
-                  <span className="text-xs text-neutral-400">Version 2.4.1</span>
+                  <span className="text-xs text-neutral-400">{t("Version", "Version")} 2.4.1</span>
                 </div>
               </div>
 
               <div className="border-t border-neutral-800 pt-5 flex items-center justify-between">
                 <div className="space-y-1 pr-4">
-                  <h5 className="text-sm font-semibold text-white">Allow from this source</h5>
+                  <h5 className="text-sm font-semibold text-white">{t("Allow from this source", "Allow from this source")}</h5>
                   <p className="text-[11px] text-neutral-400 leading-relaxed">
                     Allowing installations from this source grants the platform permission to install secure Android package archives (APKs). Your phone and personal data are protected by digital signature verification.
                   </p>
@@ -159,7 +161,7 @@ export default function AndroidInstallerModal() {
                 onClick={() => setShowSettingsView(false)}
                 className="px-4 py-2 text-xs font-bold text-[#D0BCFF] hover:bg-neutral-800 rounded-full transition-colors"
               >
-                Done
+                {t("Done", "Done")}
               </button>
             </div>
           </motion.div>
@@ -177,7 +179,7 @@ export default function AndroidInstallerModal() {
             <div className="px-5 pt-5 pb-3 flex items-center justify-between border-b border-slate-100 dark:border-neutral-850 bg-slate-50/50 dark:bg-neutral-900/30">
               <div className="flex items-center gap-2">
                 <Smartphone className="h-4 w-4 text-indigo-600 dark:text-[#D0BCFF]" />
-                <span className="text-xs font-black tracking-wider uppercase text-slate-450 dark:text-neutral-450">Package Installer</span>
+                <span className="text-xs font-black tracking-wider uppercase text-slate-450 dark:text-neutral-450">{t("Package Installer", "Package Installer")}</span>
               </div>
               <button
                 onClick={closeInstaller}
@@ -259,7 +261,7 @@ export default function AndroidInstallerModal() {
                 <div className="flex flex-col items-center justify-center py-4 space-y-3">
                   <CheckCircle2 className="h-16 w-16 text-emerald-500" />
                   <div className="text-center space-y-1">
-                    <h5 className="text-base font-black text-slate-900 dark:text-white">App installed.</h5>
+                    <h5 className="text-base font-black text-slate-900 dark:text-white">{t("App installed.", "App installed.")}</h5>
                     <p className="text-xs text-slate-500 dark:text-neutral-400">Package integrity verified. Ready to launch.</p>
                   </div>
                 </div>
@@ -274,14 +276,14 @@ export default function AndroidInstallerModal() {
                     onClick={closeInstaller}
                     className="px-4 py-2.5 text-xs font-extrabold text-slate-500 dark:text-neutral-400 hover:bg-slate-100 dark:hover:bg-neutral-800 rounded-full transition-colors"
                   >
-                    Cancel
+                    {t("Cancel", "Cancel")}
                   </button>
                   <button
                     onClick={handleStartInstallation}
                     className="px-5 py-2.5 text-xs font-extrabold bg-indigo-600 dark:bg-[#D0BCFF] text-white dark:text-[#381E72] rounded-full hover:bg-indigo-700 dark:hover:bg-[#EADDFF] transition-all flex items-center gap-1 shadow-md shadow-indigo-500/10"
                   >
                     {!unknownSourcesAllowed && <Settings className="h-3.5 w-3.5" />}
-                    {!unknownSourcesAllowed ? "Grant & Install" : "Install"}
+                    {!unknownSourcesAllowed ? t("Grant & Install", "Grant & Install") : t("Install", "Install")}
                   </button>
                 </>
               )}
@@ -291,7 +293,7 @@ export default function AndroidInstallerModal() {
                   disabled
                   className="px-4 py-2.5 text-xs font-bold text-slate-400 dark:text-neutral-500 cursor-not-allowed"
                 >
-                  Installing...
+                  {t("Installing...", "Installing...")}
                 </button>
               )}
 
@@ -301,7 +303,7 @@ export default function AndroidInstallerModal() {
                     onClick={closeInstaller}
                     className="px-4 py-2.5 text-xs font-extrabold text-slate-650 dark:text-neutral-350 hover:bg-slate-100 dark:hover:bg-neutral-800 rounded-full transition-colors"
                   >
-                    Done
+                    {t("Done", "Done")}
                   </button>
                   <button
                     onClick={() => {
@@ -319,7 +321,7 @@ export default function AndroidInstallerModal() {
                     }}
                     className="px-5 py-2.5 text-xs font-extrabold bg-emerald-600 dark:bg-emerald-500 text-white rounded-full hover:bg-emerald-700 dark:hover:bg-emerald-600 transition-all shadow-md shadow-emerald-500/10"
                   >
-                    Open
+                    {t("Open", "Open")}
                   </button>
                 </>
               )}

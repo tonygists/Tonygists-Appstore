@@ -12,6 +12,7 @@ export interface Env {
   APPS_BUCKET?: R2Bucket;
   BUCKET?: R2Bucket;
   R2_PUBLIC_URL?: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
 }
 
 let schemaVerified = false;
@@ -56,7 +57,7 @@ function corsHeaders(origin: string = "*") {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, x-admin-request, x-user-id, x-user-email",
     "Access-Control-Expose-Headers": "ETag",
     "Access-Control-Max-Age": "86400",
   };
@@ -219,8 +220,10 @@ function formatAppRow(row: any): any {
     uploadedBy: row.uploaded_by || row.uploadedBy || "",
     ownerId: row.owner_id || row.ownerId || "",
     versionCode: Number(row.version_code || row.versionCode || 1),
-    minAndroid: row.min_android || row.minAndroid || "Android 8.0 (Oreo)",
-    targetAndroid: row.target_android || row.targetAndroid || "Android 14 (U)",
+    minAndroid: String(row.min_android || row.minAndroid || row.minSdk || "").trim() || "Android 8.0 (Oreo)",
+    min_android: String(row.min_android || row.minAndroid || row.minSdk || "").trim() || "Android 8.0 (Oreo)",
+    targetAndroid: String(row.target_android || row.targetAndroid || row.targetSdk || "").trim() || "Android 14 (U)",
+    target_android: String(row.target_android || row.targetAndroid || row.targetSdk || "").trim() || "Android 14 (U)",
     
     // Boolean flags
     verifiedDeveloper: Boolean(row.verified_developer),
@@ -412,6 +415,10 @@ function mergeAndProtectApp(existing: any, incoming: any): any {
     iconUrl: incoming.iconUrl || incoming.icon || existing?.iconUrl || existing?.icon || "",
     promoBanner: incoming.promoBanner || existing?.promoBanner || "",
     featureGraphic: incoming.featureGraphic || existing?.featureGraphic || "",
+    minAndroid: String(incoming.minAndroid || incoming.min_android || "").trim() || String(existing?.minAndroid || existing?.min_android || "").trim() || "Android 8.0 (Oreo)",
+    min_android: String(incoming.minAndroid || incoming.min_android || "").trim() || String(existing?.minAndroid || existing?.min_android || "").trim() || "Android 8.0 (Oreo)",
+    targetAndroid: String(incoming.targetAndroid || incoming.target_android || "").trim() || String(existing?.targetAndroid || existing?.target_android || "").trim() || "Android 14 (U)",
+    target_android: String(incoming.targetAndroid || incoming.target_android || "").trim() || String(existing?.targetAndroid || existing?.target_android || "").trim() || "Android 14 (U)",
     screenshots: (Array.isArray(incoming.screenshots) && incoming.screenshots.length > 0) ? incoming.screenshots : (existing?.screenshots || []),
     keyFeatures: (Array.isArray(incoming.keyFeatures) && incoming.keyFeatures.length > 0) ? incoming.keyFeatures : (existing?.keyFeatures || []),
     permissionsRequired: (Array.isArray(incoming.permissionsRequired) && incoming.permissionsRequired.length > 0) ? incoming.permissionsRequired : (existing?.permissionsRequired || []),
@@ -500,6 +507,159 @@ async function updateWorkerR2Catalog(env: Env) {
     });
   } catch (err) {
     console.warn("[Worker R2 Catalog Update Warning]:", err);
+  }
+}
+
+function base64UrlEncodeBytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlEncodeString(str: string): string {
+  return base64UrlEncodeBytes(new TextEncoder().encode(str));
+}
+
+async function importPkcs8PrivateKey(pem: string): Promise<CryptoKey> {
+  const cleaned = pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
+    .replace(/\s+/g, "");
+  const binary = atob(cleaned);
+  const der = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    der[i] = binary.charCodeAt(i);
+  }
+  return crypto.subtle.importKey(
+    "pkcs8",
+    der.buffer,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+}
+
+async function getGoogleMessagingAccessToken(serviceAccountJson: string): Promise<{ accessToken: string; projectId: string }> {
+  const sa = JSON.parse(serviceAccountJson);
+  const clientEmail = String(sa.client_email || "").trim();
+  const privateKeyPem = String(sa.private_key || "").trim();
+  const projectId = String(sa.project_id || "").trim();
+  if (!clientEmail || !privateKeyPem || !projectId) {
+    throw new Error("Invalid FIREBASE_SERVICE_ACCOUNT_JSON secret.");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncodeString(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claim = base64UrlEncodeString(JSON.stringify({
+    iss: clientEmail,
+    scope: "https://www.googleapis.com/auth/firebase.messaging",
+    aud: "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600,
+  }));
+  const signingInput = `${header}.${claim}`;
+  const key = await importPkcs8PrivateKey(privateKeyPem);
+  const signature = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    new TextEncoder().encode(signingInput)
+  );
+  const jwt = `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
+
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(jwt)}`
+  });
+  const tokenJson: any = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenJson.access_token) {
+    throw new Error(tokenJson.error_description || tokenJson.error || `OAuth token request failed (${tokenRes.status})`);
+  }
+  return { accessToken: tokenJson.access_token, projectId };
+}
+
+async function dispatchFcmBroadcast(
+  env: Env,
+  payload: { id: string; title: string; body: string; appId?: string; type?: string }
+): Promise<{ configured: boolean; attempted: number; sent: number; failed: number; reason?: string }> {
+  const { results } = await env.DB.prepare("SELECT token FROM fcm_tokens LIMIT 200").all().catch(() => ({ results: [] }));
+  const tokens = (results || []).map((r: any) => String(r.token || "").trim()).filter(Boolean);
+
+  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    return {
+      configured: false,
+      attempted: tokens.length,
+      sent: 0,
+      failed: 0,
+      reason: "FIREBASE_SERVICE_ACCOUNT_JSON secret not configured; broadcast saved to D1 for in-app bell & drawer."
+    };
+  }
+  if (tokens.length === 0) {
+    return {
+      configured: true,
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      reason: "No browser/device FCM tokens registered yet; broadcast saved to D1."
+    };
+  }
+
+  try {
+    const { accessToken, projectId } = await getGoogleMessagingAccessToken(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    let sent = 0;
+    let failed = 0;
+
+    for (const token of tokens) {
+      try {
+        const fcmRes = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            message: {
+              token,
+              notification: {
+                title: payload.title,
+                body: payload.body
+              },
+              data: {
+                notificationId: payload.id,
+                title: payload.title,
+                body: payload.body,
+                appId: payload.appId || "",
+                type: payload.type || "general",
+                url: payload.appId ? `/?app=${encodeURIComponent(payload.appId)}` : "/"
+              }
+            }
+          })
+        });
+        if (fcmRes.ok) {
+          sent++;
+        } else {
+          failed++;
+          const errText = await fcmRes.text().catch(() => "");
+          if (/UNREGISTERED|NOT_FOUND/i.test(errText)) {
+            await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(token).run().catch(() => {});
+          }
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    return { configured: true, attempted: tokens.length, sent, failed };
+  } catch (err: any) {
+    return {
+      configured: true,
+      attempted: tokens.length,
+      sent: 0,
+      failed: tokens.length,
+      reason: err?.message || String(err)
+    };
   }
 }
 
@@ -738,8 +898,8 @@ export default {
           const bucket = getR2Bucket(env);
           const metaObj = await bucket.get(`appstore/apps/${idOrSlug}/metadata.json`);
           if (metaObj) {
-            const data = await metaObj.json();
-            return Response.json({ success: true, source: "cloudflare_r2", app: data }, {
+            const data: any = await metaObj.json();
+            return Response.json({ success: true, source: "cloudflare_r2", app: formatAppRow(data) }, {
               headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
             });
           }
@@ -1030,8 +1190,8 @@ export default {
             appData.creatorId || existing?.creatorId || "",
             appData.uploadedBy || existing?.uploadedBy || "",
             appData.ownerId || existing?.ownerId || "",
-            appData.minAndroid || appData.min_android || existing?.minAndroid || "Android 8.0 (Oreo)",
-            appData.targetAndroid || appData.target_android || existing?.targetAndroid || "Android 14 (U)"
+            String(appData.minAndroid || appData.min_android || "").trim() || String(existing?.minAndroid || existing?.min_android || "").trim() || "Android 8.0 (Oreo)",
+            String(appData.targetAndroid || appData.target_android || "").trim() || String(existing?.targetAndroid || existing?.target_android || "").trim() || "Android 14 (U)"
           ).run();
         };
 
@@ -1802,8 +1962,8 @@ export default {
               ...existingReleases.filter((r: any) => Number(r.versionCode) !== finalVCode)
             ];
 
-            const finalMinAndroid = (payload as any).minAndroid || (payload as any).min_android || existingRow?.min_android || "Android 8.0 (Oreo)";
-            const finalTargetAndroid = (payload as any).targetAndroid || (payload as any).target_android || existingRow?.target_android || "Android 14 (U)";
+            const finalMinAndroid = String((payload as any).minAndroid || (payload as any).min_android || "").trim() || String(existingRow?.min_android || "").trim() || "Android 8.0 (Oreo)";
+            const finalTargetAndroid = String((payload as any).targetAndroid || (payload as any).target_android || "").trim() || String(existingRow?.target_android || "").trim() || "Android 14 (U)";
 
             if (existingRow) {
               await env.DB.prepare(`
@@ -2868,38 +3028,241 @@ export default {
 
       // 22. NOTIFICATIONS: GET /api/notifications & /api/db/notifications
       if ((path === "/api/notifications" || path === "/api/db/notifications") && method === "GET") {
+        const noStoreHeaders = {
+          ...headers,
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          "Pragma": "no-cache"
+        };
+        const filterType = (url.searchParams.get("type") || "").trim().toLowerCase();
+        const filterApp = (url.searchParams.get("appId") || url.searchParams.get("target_app") || "").trim().toLowerCase();
+
         const { results } = await env.DB.prepare(
-          "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 20"
+          "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50"
         ).all().catch(() => ({ results: [] }));
 
-        const notifs = (results || []).map((n: any) => ({
-          id: n.id,
-          title: n.title,
-          message: n.message || n.body,
-          body: n.body || n.message,
-          type: n.type || "info",
-          createdAt: n.created_at,
-          created_at: n.created_at
-        }));
+        let notifs = (results || []).map((n: any) => {
+          const targetApp = String(n.target_app || n.appId || "").trim();
+          const normalizedType = n.type || (targetApp ? "app_specific" : "general");
+          const readBy = parseJsonField<string[]>(n.read_by, []);
+          const archivedBy = parseJsonField<string[]>(n.archived_by, []);
+          const deletedBy = parseJsonField<string[]>(n.deleted_by, []);
+          return {
+            id: n.id,
+            title: n.title || "Store Alert",
+            message: n.message || n.body || "",
+            body: n.body || n.message || "",
+            type: normalizedType,
+            appId: targetApp || undefined,
+            targetApp: targetApp || "",
+            target_app: targetApp || "",
+            targetUser: n.target_user || "",
+            target_user: n.target_user || "",
+            readBy,
+            read_by: readBy,
+            isReadBy: readBy,
+            archived_by: archivedBy,
+            deleted_by: deletedBy,
+            createdAt: n.created_at,
+            created_at: n.created_at
+          };
+        });
 
-        return Response.json({ success: true, data: notifs }, { headers });
+        if (filterType === "general") {
+          notifs = notifs.filter((n: any) => !n.target_app);
+        } else if (filterType === "app_specific" || filterType === "app") {
+          notifs = notifs.filter((n: any) => Boolean(n.target_app));
+        }
+        if (filterApp) {
+          notifs = notifs.filter((n: any) => String(n.target_app || "").toLowerCase() === filterApp);
+        }
+
+        return Response.json({ success: true, data: notifs, notifications: notifs }, { headers: noStoreHeaders });
       }
 
-      // 23. POST NOTIFICATION: POST /api/db/notifications/:id
-      if (method === "POST" && (path.startsWith("/api/db/notifications/") || path === "/api/notifications")) {
+      // 22B. NOTIFICATION NETWORK STATUS: GET /api/notifications/status
+      if (path === "/api/notifications/status" && method === "GET") {
+        const countNotifs: any = await env.DB.prepare("SELECT COUNT(*) as cnt FROM notifications").first().catch(() => ({ cnt: 0 }));
+        const countTokens: any = await env.DB.prepare("SELECT COUNT(*) as cnt FROM fcm_tokens").first().catch(() => ({ cnt: 0 }));
+        const broadcastsCount = Number(countNotifs?.cnt || 0);
+        const registeredTokens = Number(countTokens?.cnt || 0);
+        const vapidKey = String((env as any).VITE_FIREBASE_VAPID_KEY || (env as any).FIREBASE_VAPID_KEY || "").trim();
+        return Response.json({
+          success: true,
+          d1Ready: true,
+          broadcastsCount,
+          notificationsCount: broadcastsCount,
+          registeredDevicesCount: registeredTokens,
+          registeredTokens,
+          fcmConfigured: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON),
+          vapidKey: vapidKey || undefined,
+        }, { headers: { ...headers, "Cache-Control": "no-store" } });
+      }
+
+      // 22C. REGISTER FCM PUSH TOKEN: POST /api/notifications/register-token
+      if (path === "/api/notifications/register-token" && method === "POST") {
         const body: any = await request.json().catch(() => ({}));
-        const id = path.startsWith("/api/db/notifications/") ? path.split("/")[4] : (body.id || `notif_${Date.now()}`);
+        const token = String(body.token || "").trim();
+        if (!token) {
+          return Response.json({ success: false, message: "Missing FCM token." }, { status: 400, headers });
+        }
         const now = new Date().toISOString();
         await env.DB.prepare(`
-          INSERT INTO notifications (id, title, message, body, type, target_app, target_user, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET title = excluded.title, message = excluded.message, body = excluded.body
+          INSERT INTO fcm_tokens (token, user_id, platform, user_agent, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(token) DO UPDATE SET
+            user_id = COALESCE(NULLIF(excluded.user_id, ''), fcm_tokens.user_id),
+            platform = excluded.platform,
+            user_agent = excluded.user_agent,
+            updated_at = excluded.updated_at
         `).bind(
-          id, body.title || "Notification", body.message || body.body || "", body.body || body.message || "",
-          body.type || "general", body.targetApp || "", body.targetUser || "", now
-        ).run().catch(() => {});
+          token,
+          String(body.userId || ""),
+          String(body.platform || "web"),
+          String(request.headers.get("user-agent") || "").slice(0, 250),
+          now,
+          now
+        ).run();
+        return Response.json({ success: true, message: "Push token registered." }, { headers });
+      }
 
-        return Response.json({ success: true, id }, { headers });
+      // 22D. MARK NOTIFICATION READ: POST /api/notifications/read
+      if (path === "/api/notifications/read" && method === "POST") {
+        const body: any = await request.json().catch(() => ({}));
+        const readerId = String(body.readerId || body.userId || "").trim();
+        const notificationId = String(body.notificationId || body.id || "").trim();
+        const markAll = body.all === true;
+        if (!readerId) {
+          return Response.json({ success: false, message: "Missing readerId." }, { status: 400, headers });
+        }
+
+        if (markAll) {
+          const { results } = await env.DB.prepare("SELECT id, read_by FROM notifications").all().catch(() => ({ results: [] }));
+          for (const row of results || []) {
+            const readList = parseJsonField<string[]>((row as any).read_by, []);
+            if (!readList.includes(readerId)) {
+              readList.push(readerId);
+              await env.DB.prepare("UPDATE notifications SET read_by = ? WHERE id = ?")
+                .bind(JSON.stringify(readList), (row as any).id)
+                .run();
+            }
+          }
+          return Response.json({ success: true, updatedAll: true }, { headers: { ...headers, "Cache-Control": "no-store" } });
+        }
+
+        if (!notificationId) {
+          return Response.json({ success: false, message: "Missing notificationId." }, { status: 400, headers });
+        }
+
+        const existingRow: any = await env.DB.prepare("SELECT read_by FROM notifications WHERE id = ?").bind(notificationId).first().catch(() => null);
+        if (existingRow) {
+          const readList = parseJsonField<string[]>(existingRow.read_by, []);
+          if (!readList.includes(readerId)) {
+            readList.push(readerId);
+            await env.DB.prepare("UPDATE notifications SET read_by = ? WHERE id = ?")
+              .bind(JSON.stringify(readList), notificationId)
+              .run();
+          }
+        }
+        return Response.json({ success: true, id: notificationId }, { headers: { ...headers, "Cache-Control": "no-store" } });
+      }
+
+      // 23. POST NOTIFICATION: POST /api/db/notifications/:id & POST /api/notifications
+      if (method === "POST" && (path.startsWith("/api/db/notifications/") || path === "/api/notifications")) {
+        const body: any = await request.json().catch(() => ({}));
+        const rawId = path.startsWith("/api/db/notifications/") ? decodeURIComponent(path.split("/")[4] || "") : String(body.id || "");
+        const id = rawId.trim() || `notif_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+        const title = String(body.title || "").trim();
+        const message = String(body.message || body.body || "").trim();
+
+        if (!title || !message) {
+          return Response.json({
+            success: false,
+            message: "Notification title and message content are required."
+          }, { status: 400, headers });
+        }
+
+        const targetApp = String(body.appId || body.targetApp || body.target_app || "").trim();
+        const targetUser = String(body.targetUser || body.target_user || "").trim();
+        const type = String(body.type || (targetApp ? "app_specific" : "general")).trim();
+        const now = String(body.createdAt || body.created_at || new Date().toISOString());
+        const readBy = JSON.stringify(Array.isArray(body.isReadBy) ? body.isReadBy : (Array.isArray(body.read_by) ? body.read_by : []));
+
+        const upsertNotif = async () => {
+          await env.DB.prepare(`
+            INSERT INTO notifications (id, title, message, body, type, target_app, target_user, read_by, archived_by, deleted_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?)
+            ON CONFLICT(id) DO UPDATE SET
+              title = excluded.title,
+              message = excluded.message,
+              body = excluded.body,
+              type = excluded.type,
+              target_app = excluded.target_app,
+              target_user = excluded.target_user
+          `).bind(id, title, message, message, type, targetApp, targetUser, readBy, now).run();
+        };
+
+        try {
+          await upsertNotif();
+        } catch (dbErr: any) {
+          const msg = dbErr?.message || String(dbErr);
+          if (/no such column|no such table/i.test(msg)) {
+            await ensureWorkerDatabaseReady(env, true);
+            await upsertNotif();
+          } else {
+            return Response.json({
+              success: false,
+              message: `Failed to save broadcast notification to Cloudflare D1: ${msg}`
+            }, { status: 500, headers });
+          }
+        }
+
+        const savedRow: any = await env.DB.prepare("SELECT * FROM notifications WHERE id = ?").bind(id).first().catch(() => null);
+        if (!savedRow) {
+          return Response.json({
+            success: false,
+            message: "Notification save could not be verified in Cloudflare D1."
+          }, { status: 500, headers });
+        }
+
+        // Optional FCM HTTP v1 Push dispatch when FIREBASE_SERVICE_ACCOUNT_JSON secret & tokens exist
+        const fcmResult = await dispatchFcmBroadcast(env, {
+          id,
+          title,
+          body: message,
+          appId: targetApp,
+          type
+        });
+
+        const formattedNotif = {
+          id: savedRow.id,
+          title: savedRow.title,
+          message: savedRow.message || savedRow.body,
+          body: savedRow.body || savedRow.message,
+          type: savedRow.type || type,
+          appId: savedRow.target_app || undefined,
+          targetApp: savedRow.target_app || "",
+          target_app: savedRow.target_app || "",
+          targetUser: savedRow.target_user || "",
+          readBy: parseJsonField<string[]>(savedRow.read_by, []),
+          isReadBy: parseJsonField<string[]>(savedRow.read_by, []),
+          createdAt: savedRow.created_at,
+          created_at: savedRow.created_at
+        };
+
+        return Response.json({
+          success: true,
+          id: savedRow.id,
+          notification: formattedNotif,
+          data: formattedNotif,
+          fcm: fcmResult
+        }, { headers: { ...headers, "Cache-Control": "no-store" } });
+      }
+
+      // 23B. DELETE NOTIFICATION: DELETE /api/notifications/:id & /api/db/notifications/:id
+      if (method === "DELETE" && (path.match(/^\/api\/notifications\/[^\/]+$/) || path.match(/^\/api\/db\/notifications\/[^\/]+$/))) {
+        const id = decodeURIComponent(path.split("/").pop() || "");
+        await env.DB.prepare("DELETE FROM notifications WHERE id = ?").bind(id).run();
+        return Response.json({ success: true, id }, { headers: { ...headers, "Cache-Control": "no-store" } });
       }
 
       // 24. SALES: GET /api/db/sales

@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -52,8 +85,13 @@ exports.grantUserPremium = grantUserPremium;
 exports.getApps = getApps;
 exports.subscribeToApps = subscribeToApps;
 exports.getSalesAndDownloads = getSalesAndDownloads;
+exports.getNotificationReaderId = getNotificationReaderId;
 exports.getSystemNotifications = getSystemNotifications;
 exports.addSystemNotification = addSystemNotification;
+exports.markNotificationAsRead = markNotificationAsRead;
+exports.deleteSystemNotification = deleteSystemNotification;
+exports.getNotificationNetworkStatus = getNotificationNetworkStatus;
+exports.registerForPushNotifications = registerForPushNotifications;
 exports.addOrUpdateApp = addOrUpdateApp;
 exports.deleteApp = deleteApp;
 exports.getAllUsers = getAllUsers;
@@ -896,12 +934,21 @@ async function getApps(forceRefresh = true, isAdmin) {
             cache: "no-store",
             headers
         });
-        if (!res.ok) {
-            const errJson = await res.json().catch(() => ({}));
-            throw new Error(errJson.message || errJson.error || `Failed to fetch applications (${res.status})`);
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        const rawText = await res.text().catch(() => "");
+        if (ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
+            throw new Error("Applications API (/api/apps) returned HTML instead of JSON. Ensure Cloudflare Pages Functions / Worker backend is deployed.");
         }
-        const data = await res.json();
-        let apps = Array.isArray(data) ? data : (Array.isArray(data?.apps) ? data.apps : null);
+        if (!res.ok) {
+            let errJson = {};
+            try {
+                errJson = rawText ? JSON.parse(rawText) : {};
+            }
+            catch { }
+            throw new Error(errJson.message || errJson.error || `Failed to fetch applications (HTTP ${res.status})`);
+        }
+        const data = rawText ? JSON.parse(rawText) : [];
+        const apps = Array.isArray(data) ? data : (Array.isArray(data?.apps) ? data.apps : null);
         // A successful API response is authoritative, including an empty catalogue.
         // Never resurrect deleted/unpublished apps from a stale browser cache.
         if (!Array.isArray(apps)) {
@@ -979,30 +1026,292 @@ exports.DEFAULT_NOTIFICATIONS = [
         id: "notif-welcome",
         title: "Welcome to TonyGists App Store",
         message: "Discover and download high-quality verified Android APK applications directly from TonyGists.",
-        type: "info",
+        body: "Discover and download high-quality verified Android APK applications directly from TonyGists.",
+        type: "general",
         createdAt: new Date().toISOString(),
         created_at: new Date().toISOString()
     }
 ];
-async function getSystemNotifications() {
+function getNotificationReaderId() {
+    if (typeof window === "undefined")
+        return "guest";
     try {
-        const res = await fetch("/api/db/notifications");
+        const uid = exports.auth.currentUser?.uid || localStorage.getItem("current_uid");
+        if (uid && uid.trim())
+            return uid.trim();
+        let guestId = localStorage.getItem("tonygists_reader_id");
+        if (!guestId) {
+            guestId = `guest_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+            localStorage.setItem("tonygists_reader_id", guestId);
+        }
+        return guestId;
+    }
+    catch {
+        return "guest";
+    }
+}
+function normalizeNotificationItem(raw) {
+    const msg = String(raw?.message || raw?.body || "").trim();
+    const appTarget = String(raw?.appId || raw?.target_app || "").trim();
+    const created = String(raw?.createdAt || raw?.created_at || new Date().toISOString());
+    const readList = Array.isArray(raw?.readBy)
+        ? raw.readBy
+        : Array.isArray(raw?.isReadBy)
+            ? raw.isReadBy
+            : Array.isArray(raw?.read_by)
+                ? raw.read_by
+                : [];
+    const inferredType = String(raw?.type || (appTarget ? "app_specific" : "general")).trim() || "general";
+    return {
+        id: String(raw?.id || `notif_${Date.now()}`),
+        title: String(raw?.title || "Store Announcement").trim(),
+        message: msg,
+        body: msg,
+        type: inferredType,
+        target_app: appTarget || undefined,
+        appId: appTarget || undefined,
+        target_user: raw?.target_user || undefined,
+        createdAt: created,
+        created_at: created,
+        is_read: Boolean(raw?.is_read),
+        is_archived: Boolean(raw?.is_archived),
+        isReadBy: readList,
+        read_by: readList,
+        deleted_by: Array.isArray(raw?.deleted_by) ? raw.deleted_by : [],
+        archived_by: Array.isArray(raw?.archived_by) ? raw.archived_by : []
+    };
+}
+async function getSystemNotifications(options) {
+    try {
+        const params = new URLSearchParams();
+        params.set("t", String(Date.now()));
+        if (options?.type && options.type !== "all") {
+            params.set("type", options.type);
+        }
+        if (options?.appId) {
+            params.set("appId", options.appId);
+        }
+        const readerId = getNotificationReaderId();
+        const res = await fetch(`/api/notifications?${params.toString()}`, {
+            cache: "no-store",
+            headers: {
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "x-user-id": readerId
+            }
+        });
         if (res.ok) {
             const data = await res.json();
-            if (Array.isArray(data.data) && data.data.length > 0)
-                return data.data;
+            const rawList = Array.isArray(data?.notifications)
+                ? data.notifications
+                : Array.isArray(data?.data)
+                    ? data.data
+                    : [];
+            if (rawList.length > 0) {
+                return rawList.map(normalizeNotificationItem);
+            }
+            // If server returned ok with explicit empty notifications list, return empty array if table has 0 rows or fallback to welcome
+            if (data?.success === true && Array.isArray(rawList) && rawList.length === 0) {
+                return [];
+            }
         }
     }
-    catch (_) { }
-    return exports.DEFAULT_NOTIFICATIONS;
+    catch (err) {
+        console.warn("[getSystemNotifications] fetch failed:", err);
+    }
+    return exports.DEFAULT_NOTIFICATIONS.map(normalizeNotificationItem);
 }
 async function addSystemNotification(notification) {
     const id = notification.id || `notif_${Date.now()}`;
-    return fetch(`/api/db/notifications/${id}`, {
+    const token = exports.auth.currentUser ? await exports.auth.currentUser.getIdToken().catch(() => "") : "";
+    const headers = {
+        "Content-Type": "application/json",
+        "x-admin-request": "true"
+    };
+    if (token)
+        headers["Authorization"] = `Bearer ${token}`;
+    const messageText = String(notification.message || notification.body || "").trim();
+    const targetApp = String(notification.appId || notification.target_app || "").trim();
+    const payload = {
+        ...notification,
+        id,
+        title: String(notification.title || "").trim(),
+        message: messageText,
+        body: messageText,
+        appId: targetApp || undefined,
+        target_app: targetApp || undefined,
+        type: notification.type || (targetApp ? "app_specific" : "general")
+    };
+    const res = await fetch("/api/notifications", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...notification, id })
+        headers,
+        body: JSON.stringify(payload)
     });
+    const rawText = await res.text().catch(() => "");
+    let parsed = {};
+    try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+    }
+    catch { }
+    if (!res.ok || parsed.success === false) {
+        throw new Error(parsed.message || parsed.error || `Failed to broadcast notification (HTTP ${res.status})`);
+    }
+    return {
+        success: true,
+        id: parsed.id || id,
+        notification: parsed.notification ? normalizeNotificationItem(parsed.notification) : normalizeNotificationItem(payload),
+        fcm: parsed.fcm,
+        message: parsed.message
+    };
+}
+async function markNotificationAsRead(notificationId) {
+    try {
+        const readerId = getNotificationReaderId();
+        const res = await fetch("/api/notifications/read", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-user-id": readerId
+            },
+            body: JSON.stringify({
+                notificationId: notificationId || "all",
+                userId: readerId
+            })
+        });
+        return res.ok;
+    }
+    catch {
+        return false;
+    }
+}
+async function deleteSystemNotification(notificationId) {
+    const token = exports.auth.currentUser ? await exports.auth.currentUser.getIdToken().catch(() => "") : "";
+    const headers = {
+        "x-admin-request": "true"
+    };
+    if (token)
+        headers["Authorization"] = `Bearer ${token}`;
+    const res = await fetch(`/api/notifications/${encodeURIComponent(notificationId)}`, {
+        method: "DELETE",
+        headers
+    });
+    const parsed = await res.json().catch(() => ({}));
+    if (!res.ok || parsed.success === false) {
+        throw new Error(parsed.message || `Failed to delete notification (HTTP ${res.status})`);
+    }
+}
+function getFirebaseVapidKey() {
+    try {
+        if (typeof __VITE_FIREBASE_VAPID_KEY__ !== "undefined" && __VITE_FIREBASE_VAPID_KEY__) {
+            return String(__VITE_FIREBASE_VAPID_KEY__).trim();
+        }
+    }
+    catch { }
+    try {
+        const g = globalThis;
+        if (g?.__TONYGISTS_VAPID_KEY__)
+            return String(g.__TONYGISTS_VAPID_KEY__).trim();
+        if (typeof process !== "undefined" && process?.env?.VITE_FIREBASE_VAPID_KEY) {
+            return String(process.env.VITE_FIREBASE_VAPID_KEY).trim();
+        }
+    }
+    catch { }
+    return "";
+}
+async function getNotificationNetworkStatus() {
+    const localVapidKey = getFirebaseVapidKey();
+    try {
+        const res = await fetch(`/api/notifications/status?t=${Date.now()}`, { cache: "no-store" });
+        if (res.ok) {
+            const data = await res.json();
+            const resolvedVapid = localVapidKey || (typeof data.vapidKey === "string" ? data.vapidKey.trim() : "");
+            return {
+                success: !!data.success,
+                fcmConfigured: !!data.fcmConfigured,
+                registeredTokens: Number(data.registeredTokens ?? data.registeredDevicesCount ?? 0),
+                notificationsCount: Number(data.notificationsCount ?? data.broadcastsCount ?? 0),
+                vapidConfigured: Boolean(resolvedVapid),
+                vapidKey: resolvedVapid || undefined
+            };
+        }
+    }
+    catch { }
+    return {
+        success: false,
+        fcmConfigured: false,
+        registeredTokens: 0,
+        notificationsCount: 0,
+        vapidConfigured: Boolean(localVapidKey)
+    };
+}
+async function registerForPushNotifications() {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+        return { status: "unsupported", message: "Browser push notifications are not supported on this device." };
+    }
+    try {
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+            return { status: "denied", message: "Notification permission was declined in your browser settings." };
+        }
+        let swReg;
+        if ("serviceWorker" in navigator) {
+            swReg = await navigator.serviceWorker.register("/firebase-messaging-sw.js", { scope: "/" });
+            await navigator.serviceWorker.ready;
+        }
+        let vapidKey = getFirebaseVapidKey();
+        if (!vapidKey) {
+            const status = await getNotificationNetworkStatus().catch(() => null);
+            if (status?.vapidKey) {
+                vapidKey = status.vapidKey;
+            }
+        }
+        if (!vapidKey) {
+            return {
+                status: "saved_sw_only",
+                message: "Browser alerts enabled! Service Worker registered for store broadcasts."
+            };
+        }
+        const messagingMod = await Promise.resolve().then(() => __importStar(require("firebase/messaging")));
+        const supported = await messagingMod.isSupported().catch(() => false);
+        if (!supported) {
+            return {
+                status: "saved_sw_only",
+                message: "Browser alerts enabled! In-app broadcasts active (FCM web push not supported on this browser)."
+            };
+        }
+        const messaging = messagingMod.getMessaging(app);
+        const fcmToken = await messagingMod.getToken(messaging, {
+            vapidKey,
+            serviceWorkerRegistration: swReg
+        });
+        if (fcmToken) {
+            const readerId = getNotificationReaderId();
+            await fetch("/api/notifications/register-token", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    token: fcmToken,
+                    userId: readerId,
+                    platform: /android/i.test(navigator.userAgent) ? "android-web" : "web"
+                })
+            });
+            return {
+                status: "granted",
+                message: "Push notifications & FCM device token activated!",
+                token: fcmToken
+            };
+        }
+        return {
+            status: "saved_sw_only",
+            message: "Browser alerts enabled! Ready to receive store broadcasts."
+        };
+    }
+    catch (err) {
+        return {
+            status: "error",
+            message: err?.message || "Failed to enable push notifications."
+        };
+    }
 }
 async function addOrUpdateApp(app) {
     const token = exports.auth.currentUser ? await exports.auth.currentUser.getIdToken().catch(() => "") : "";
@@ -1014,12 +1323,20 @@ async function addOrUpdateApp(app) {
         headers,
         body: JSON.stringify(app)
     });
-    if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.message || errData.error || "Failed to save application to Cloudflare D1");
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const rawText = await res.text().catch(() => "");
+    if (res.status === 405 || ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
+        throw new Error(`Cloudflare API endpoint /api/apps is not active (HTTP ${res.status}). Ensure Pages Functions / Worker is deployed with D1 binding DB.`);
     }
-    const result = await res.json().catch(() => ({ success: true }));
-    return result;
+    let parsed = {};
+    try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+    }
+    catch { }
+    if (!res.ok || parsed.success === false) {
+        throw new Error(parsed.message || parsed.error || `Failed to save application to Cloudflare D1 (HTTP ${res.status})`);
+    }
+    return Object.keys(parsed).length > 0 ? parsed : { success: true };
 }
 async function deleteApp(appId, permanent = true) {
     const token = exports.auth.currentUser ? await exports.auth.currentUser.getIdToken().catch(() => "") : "";

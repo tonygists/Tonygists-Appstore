@@ -5,7 +5,7 @@
  */
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -16,6 +16,7 @@ export const REQUIRED_TABLES = [
   "deleted_users",
   "reviews",
   "notifications",
+  "fcm_tokens",
   "coupons",
   "sales",
   "downloads",
@@ -169,7 +170,19 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     type TEXT DEFAULT 'general',
     target_app TEXT,
     target_user TEXT,
+    read_by TEXT DEFAULT '[]',
+    archived_by TEXT DEFAULT '[]',
+    deleted_by TEXT DEFAULT '[]',
     created_at TEXT
+  )`,
+
+  fcm_tokens: `CREATE TABLE IF NOT EXISTS fcm_tokens (
+    token TEXT PRIMARY KEY,
+    user_id TEXT,
+    platform TEXT DEFAULT 'web',
+    user_agent TEXT,
+    created_at TEXT,
+    updated_at TEXT
   )`,
 
   coupons: `CREATE TABLE IF NOT EXISTS coupons (
@@ -498,6 +511,24 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "created_at", definition: "TEXT" },
     { name: "error_details", definition: "TEXT" },
   ],
+  notifications: [
+    { name: "message", definition: "TEXT" },
+    { name: "body", definition: "TEXT" },
+    { name: "type", definition: "TEXT DEFAULT 'general'" },
+    { name: "target_app", definition: "TEXT" },
+    { name: "target_user", definition: "TEXT" },
+    { name: "read_by", definition: "TEXT DEFAULT '[]'" },
+    { name: "archived_by", definition: "TEXT DEFAULT '[]'" },
+    { name: "deleted_by", definition: "TEXT DEFAULT '[]'" },
+    { name: "created_at", definition: "TEXT" },
+  ],
+  fcm_tokens: [
+    { name: "user_id", definition: "TEXT" },
+    { name: "platform", definition: "TEXT DEFAULT 'web'" },
+    { name: "user_agent", definition: "TEXT" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+  ],
 };
 
 const CREATE_INDEX_STATEMENTS = [
@@ -780,6 +811,16 @@ export async function ensureD1DatabaseInitialized(
       `D1 schema verification failed after migration. Missing required table(s): ${stillMissing.join(", ")}`
     );
   }
+
+  // 5b. Backfill any blank Android compatibility fields across all existing apps
+  await db
+    .prepare("UPDATE apps SET min_android = 'Android 8.0 (Oreo)' WHERE min_android IS NULL OR TRIM(min_android) = ''")
+    .run()
+    .catch(() => {});
+  await db
+    .prepare("UPDATE apps SET target_android = 'Android 14 (U)' WHERE target_android IS NULL OR TRIM(target_android) = ''")
+    .run()
+    .catch(() => {});
 
   // 6. If apps table is empty and R2 catalog exists, backfill existing records safely via INSERT OR IGNORE
   let restoredFromR2Catalog = 0;

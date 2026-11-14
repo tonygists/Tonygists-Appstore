@@ -98,13 +98,26 @@ function translateNode(node: Node, lang: string) {
     }
 
     if (lang === "en") {
-      if (node.nodeValue !== original) {
+      // Only restore if current text matches a previously translated value
+      if (node.nodeValue !== original && (node as any).__lastTranslated === node.nodeValue) {
         node.nodeValue = original;
       }
+      (node as any).__lastTranslated = null;
     } else {
       const translated = translateString(original, lang);
-      if (translated && translated !== node.nodeValue) {
-        node.nodeValue = translated;
+      if (translated && translated !== original) {
+        if (node.nodeValue !== translated) {
+          node.nodeValue = translated;
+        }
+        (node as any).__lastTranslated = translated;
+      } else {
+        // Also try translating rawText directly in case React changed text dynamically
+        const directTranslated = translateString(rawText, lang);
+        if (directTranslated && directTranslated !== rawText) {
+          (node as any).__origText = rawText;
+          (node as any).__lastTranslated = directTranslated;
+          node.nodeValue = directTranslated;
+        }
       }
     }
   } else if (node.nodeType === Node.ELEMENT_NODE) {
@@ -126,7 +139,9 @@ function translateNode(node: Node, lang: string) {
           elem.setAttribute("placeholder", origPh);
         } else {
           const transPh = translateString(origPh, lang);
-          elem.setAttribute("placeholder", transPh);
+          if (transPh && transPh !== ph) {
+            elem.setAttribute("placeholder", transPh);
+          }
         }
       }
     }
@@ -144,7 +159,9 @@ function translateNode(node: Node, lang: string) {
         elem.setAttribute("title", origTitle);
       } else {
         const transTitle = translateString(origTitle, lang);
-        elem.setAttribute("title", transTitle);
+        if (transTitle && transTitle !== title) {
+          elem.setAttribute("title", transTitle);
+        }
       }
     }
 
@@ -161,11 +178,13 @@ function translateNode(node: Node, lang: string) {
         elem.setAttribute("aria-label", origAria);
       } else {
         const transAria = translateString(origAria, lang);
-        elem.setAttribute("aria-label", transAria);
+        if (transAria && transAria !== ariaLabel) {
+          elem.setAttribute("aria-label", transAria);
+        }
       }
     }
 
-    // Recurse into child nodes
+    // Recurse into child nodes (including <option> elements)
     const children = Array.from(elem.childNodes);
     for (const child of children) {
       translateNode(child, lang);
@@ -237,15 +256,19 @@ export function initAutoTranslator(initialLang: string) {
           });
         } else if (mutation.type === "characterData" && mutation.target) {
           translateNode(mutation.target, currentLanguage);
+        } else if (mutation.type === "attributes" && mutation.target) {
+          translateNode(mutation.target, currentLanguage);
         }
       }
-    }, 40);
+    }, 35);
   });
 
   currentObserver.observe(document.body, {
     childList: true,
     subtree: true,
-    characterData: true
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["placeholder", "title", "aria-label"]
   });
 }
 

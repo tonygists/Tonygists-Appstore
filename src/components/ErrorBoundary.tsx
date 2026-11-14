@@ -6,6 +6,7 @@
 
 import React, { Component, ErrorInfo, ReactNode } from "react";
 import { AlertTriangle, RefreshCw, Home } from "lucide-react";
+import i18n from "../i18n";
 
 interface Props {
   children: ReactNode;
@@ -51,7 +52,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
           <div className="space-y-2">
             <h2 className="text-lg font-black text-slate-950 dark:text-white">
-              {this.props.fallbackTitle || "Something went wrong in this section"}
+              {this.props.fallbackTitle ? i18n.t(this.props.fallbackTitle, this.props.fallbackTitle) : i18n.t("Something went wrong in this section", "Something went wrong in this section")}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed font-mono bg-slate-50 dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 break-words">
               {this.state.error?.message || "An unexpected render error occurred."}
@@ -65,7 +66,7 @@ export class ErrorBoundary extends Component<Props, State> {
               id="error-boundary-retry-btn"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              <span>Retry & Reload</span>
+              <span>{i18n.t("Retry & Reload", "Retry & Reload")}</span>
             </button>
             <button
               onClick={() => {
@@ -75,7 +76,7 @@ export class ErrorBoundary extends Component<Props, State> {
               id="error-boundary-home-btn"
             >
               <Home className="h-3.5 w-3.5" />
-              <span>Return to Store</span>
+              <span>{i18n.t("Return to Store", "Return to Store")}</span>
             </button>
           </div>
         </div>

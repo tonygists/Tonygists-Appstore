@@ -965,30 +965,314 @@ export const DEFAULT_NOTIFICATIONS: SystemNotification[] = [
     id: "notif-welcome",
     title: "Welcome to TonyGists App Store",
     message: "Discover and download high-quality verified Android APK applications directly from TonyGists.",
-    type: "info",
+    body: "Discover and download high-quality verified Android APK applications directly from TonyGists.",
+    type: "general",
     createdAt: new Date().toISOString(),
     created_at: new Date().toISOString()
   }
 ];
 
-export async function getSystemNotifications(): Promise<SystemNotification[]> {
+export function getNotificationReaderId(): string {
+  if (typeof window === "undefined") return "guest";
   try {
-    const res = await fetch("/api/db/notifications");
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.data) && data.data.length > 0) return data.data;
+    const uid = auth.currentUser?.uid || localStorage.getItem("current_uid");
+    if (uid && uid.trim()) return uid.trim();
+    let guestId = localStorage.getItem("tonygists_reader_id");
+    if (!guestId) {
+      guestId = `guest_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      localStorage.setItem("tonygists_reader_id", guestId);
     }
-  } catch (_) {}
-  return DEFAULT_NOTIFICATIONS;
+    return guestId;
+  } catch {
+    return "guest";
+  }
 }
 
-export async function addSystemNotification(notification: any) {
+function normalizeNotificationItem(raw: any): SystemNotification {
+  const msg = String(raw?.message || raw?.body || "").trim();
+  const appTarget = String(raw?.appId || raw?.target_app || "").trim();
+  const created = String(raw?.createdAt || raw?.created_at || new Date().toISOString());
+  const readList = Array.isArray(raw?.readBy)
+    ? raw.readBy
+    : Array.isArray(raw?.isReadBy)
+      ? raw.isReadBy
+      : Array.isArray(raw?.read_by)
+        ? raw.read_by
+        : [];
+  const inferredType = String(raw?.type || (appTarget ? "app_specific" : "general")).trim() || "general";
+  return {
+    id: String(raw?.id || `notif_${Date.now()}`),
+    title: String(raw?.title || "Store Announcement").trim(),
+    message: msg,
+    body: msg,
+    type: inferredType,
+    target_app: appTarget || undefined,
+    appId: appTarget || undefined,
+    target_user: raw?.target_user || undefined,
+    createdAt: created,
+    created_at: created,
+    is_read: Boolean(raw?.is_read),
+    is_archived: Boolean(raw?.is_archived),
+    isReadBy: readList,
+    read_by: readList,
+    deleted_by: Array.isArray(raw?.deleted_by) ? raw.deleted_by : [],
+    archived_by: Array.isArray(raw?.archived_by) ? raw.archived_by : []
+  };
+}
+
+export async function getSystemNotifications(options?: { type?: "all" | "general" | "app_specific"; appId?: string }): Promise<SystemNotification[]> {
+  try {
+    const params = new URLSearchParams();
+    params.set("t", String(Date.now()));
+    if (options?.type && options.type !== "all") {
+      params.set("type", options.type);
+    }
+    if (options?.appId) {
+      params.set("appId", options.appId);
+    }
+    const readerId = getNotificationReaderId();
+    const res = await fetch(`/api/notifications?${params.toString()}`, {
+      cache: "no-store",
+      headers: {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "x-user-id": readerId
+      }
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const rawList = Array.isArray(data?.notifications)
+        ? data.notifications
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+      if (rawList.length > 0) {
+        return rawList.map(normalizeNotificationItem);
+      }
+      // If server returned ok with explicit empty notifications list, return empty array if table has 0 rows or fallback to welcome
+      if (data?.success === true && Array.isArray(rawList) && rawList.length === 0) {
+        return [];
+      }
+    }
+  } catch (err) {
+    console.warn("[getSystemNotifications] fetch failed:", err);
+  }
+  return DEFAULT_NOTIFICATIONS.map(normalizeNotificationItem);
+}
+
+export async function addSystemNotification(notification: any): Promise<{ success: boolean; id: string; notification?: SystemNotification; fcm?: any; message?: string }> {
   const id = notification.id || `notif_${Date.now()}`;
-  return fetch(`/api/db/notifications/${id}`, {
+  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "x-admin-request": "true"
+  };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const messageText = String(notification.message || notification.body || "").trim();
+  const targetApp = String(notification.appId || notification.target_app || "").trim();
+  const payload = {
+    ...notification,
+    id,
+    title: String(notification.title || "").trim(),
+    message: messageText,
+    body: messageText,
+    appId: targetApp || undefined,
+    target_app: targetApp || undefined,
+    type: notification.type || (targetApp ? "app_specific" : "general")
+  };
+
+  const res = await fetch("/api/notifications", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...notification, id })
+    headers,
+    body: JSON.stringify(payload)
   });
+
+  const rawText = await res.text().catch(() => "");
+  let parsed: any = {};
+  try {
+    parsed = rawText ? JSON.parse(rawText) : {};
+  } catch {}
+
+  if (!res.ok || parsed.success === false) {
+    throw new Error(parsed.message || parsed.error || `Failed to broadcast notification (HTTP ${res.status})`);
+  }
+
+  return {
+    success: true,
+    id: parsed.id || id,
+    notification: parsed.notification ? normalizeNotificationItem(parsed.notification) : normalizeNotificationItem(payload),
+    fcm: parsed.fcm,
+    message: parsed.message
+  };
+}
+
+export async function markNotificationAsRead(notificationId?: string): Promise<boolean> {
+  try {
+    const readerId = getNotificationReaderId();
+    const res = await fetch("/api/notifications/read", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-user-id": readerId
+      },
+      body: JSON.stringify({
+        notificationId: notificationId || "all",
+        userId: readerId
+      })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteSystemNotification(notificationId: string): Promise<void> {
+  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
+  const headers: Record<string, string> = {
+    "x-admin-request": "true"
+  };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const res = await fetch(`/api/notifications/${encodeURIComponent(notificationId)}`, {
+    method: "DELETE",
+    headers
+  });
+  const parsed = await res.json().catch(() => ({}));
+  if (!res.ok || parsed.success === false) {
+    throw new Error(parsed.message || `Failed to delete notification (HTTP ${res.status})`);
+  }
+}
+
+declare const __VITE_FIREBASE_VAPID_KEY__: string | undefined;
+
+function getFirebaseVapidKey(): string {
+  try {
+    if (typeof __VITE_FIREBASE_VAPID_KEY__ !== "undefined" && __VITE_FIREBASE_VAPID_KEY__) {
+      return String(__VITE_FIREBASE_VAPID_KEY__).trim();
+    }
+  } catch {}
+  try {
+    const g = globalThis as any;
+    if (g?.__TONYGISTS_VAPID_KEY__) return String(g.__TONYGISTS_VAPID_KEY__).trim();
+    if (typeof process !== "undefined" && process?.env?.VITE_FIREBASE_VAPID_KEY) {
+      return String(process.env.VITE_FIREBASE_VAPID_KEY).trim();
+    }
+  } catch {}
+  return "";
+}
+
+export async function getNotificationNetworkStatus(): Promise<{
+  success: boolean;
+  fcmConfigured: boolean;
+  registeredTokens: number;
+  notificationsCount: number;
+  vapidConfigured: boolean;
+  vapidKey?: string;
+}> {
+  const localVapidKey = getFirebaseVapidKey();
+  try {
+    const res = await fetch(`/api/notifications/status?t=${Date.now()}`, { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      const resolvedVapid = localVapidKey || (typeof data.vapidKey === "string" ? data.vapidKey.trim() : "");
+      return {
+        success: !!data.success,
+        fcmConfigured: !!data.fcmConfigured,
+        registeredTokens: Number(data.registeredTokens ?? data.registeredDevicesCount ?? 0),
+        notificationsCount: Number(data.notificationsCount ?? data.broadcastsCount ?? 0),
+        vapidConfigured: Boolean(resolvedVapid),
+        vapidKey: resolvedVapid || undefined
+      };
+    }
+  } catch {}
+  return {
+    success: false,
+    fcmConfigured: false,
+    registeredTokens: 0,
+    notificationsCount: 0,
+    vapidConfigured: Boolean(localVapidKey)
+  };
+}
+
+export async function registerForPushNotifications(): Promise<{
+  status: "granted" | "denied" | "unsupported" | "saved_sw_only" | "error";
+  message: string;
+  token?: string;
+}> {
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return { status: "unsupported", message: "Browser push notifications are not supported on this device." };
+  }
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      return { status: "denied", message: "Notification permission was declined in your browser settings." };
+    }
+
+    let swReg: ServiceWorkerRegistration | undefined;
+    if ("serviceWorker" in navigator) {
+      swReg = await navigator.serviceWorker.register("/firebase-messaging-sw.js", { scope: "/" });
+      await navigator.serviceWorker.ready;
+    }
+
+    let vapidKey = getFirebaseVapidKey();
+    if (!vapidKey) {
+      const status = await getNotificationNetworkStatus().catch(() => null);
+      if (status?.vapidKey) {
+        vapidKey = status.vapidKey;
+      }
+    }
+
+    if (!vapidKey) {
+      return {
+        status: "saved_sw_only",
+        message: "Browser alerts enabled! Service Worker registered for store broadcasts."
+      };
+    }
+
+    const messagingMod = await import("firebase/messaging");
+    const supported = await messagingMod.isSupported().catch(() => false);
+    if (!supported) {
+      return {
+        status: "saved_sw_only",
+        message: "Browser alerts enabled! In-app broadcasts active (FCM web push not supported on this browser)."
+      };
+    }
+
+    const messaging = messagingMod.getMessaging(app);
+    const fcmToken = await messagingMod.getToken(messaging, {
+      vapidKey,
+      serviceWorkerRegistration: swReg
+    });
+
+    if (fcmToken) {
+      const readerId = getNotificationReaderId();
+      await fetch("/api/notifications/register-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: fcmToken,
+          userId: readerId,
+          platform: /android/i.test(navigator.userAgent) ? "android-web" : "web"
+        })
+      });
+      return {
+        status: "granted",
+        message: "Push notifications & FCM device token activated!",
+        token: fcmToken
+      };
+    }
+
+    return {
+      status: "saved_sw_only",
+      message: "Browser alerts enabled! Ready to receive store broadcasts."
+    };
+  } catch (err: any) {
+    return {
+      status: "error",
+      message: err?.message || "Failed to enable push notifications."
+    };
+  }
 }
 
 export async function addOrUpdateApp(app: any) {

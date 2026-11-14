@@ -57,30 +57,34 @@ const r2AssetManager_1 = require("./src/lib/r2AssetManager");
 const analyticsService_1 = require("./server/analyticsService");
 const permissions_1 = require("./src/lib/permissions");
 function parseVersionFromName(filename) {
-    if (!filename)
+    if (!filename || typeof filename !== "string")
         return {};
-    const matches = [
-        filename.match(/[vV](?:er(?:sion)?)?[_-]?(\d+(?:\.\d+)+)/),
-        filename.match(/[vV](\d+(?:\.\d+)*)/),
-        filename.match(/[\._-]v?(\d+\.\d+\.\d+)/i),
-        filename.match(/[\._-]v?(\d+\.\d+)/i),
-        filename.match(/_v_v(\d+)/i)
+    const cleanName = filename.replace(/\.apk$/i, "").trim();
+    const versionPatterns = [
+        /[vV][_-]?[vV]?[_-]?(\d+(?:[\._]\d+)+)/,
+        /[vV][_-]?[vV]?[_-]?(\d+)/,
+        /version[_-]?(\d+(?:[\._]\d+)*)/i,
+        /[\._-][vV]?(\d+[\._]\d+(?:[\._]\d+)*)/i,
+        /[\._-][vV](\d+)/i
     ];
-    for (const match of matches) {
+    for (const pattern of versionPatterns) {
+        const match = cleanName.match(pattern);
         if (match && match[1]) {
-            const vName = match[1];
-            const parts = vName.split('.').map(p => parseInt(p, 10) || 0);
+            let rawVer = match[1].replace(/_/g, ".");
+            const parts = rawVer.split(".").map(p => parseInt(p, 10) || 0);
             let vCode = 1;
             if (parts.length === 1) {
                 vCode = parts[0];
+                rawVer = `${parts[0]}.0.0`;
             }
             else if (parts.length === 2) {
                 vCode = parts[0] * 100 + parts[1];
+                rawVer = `${parts[0]}.${parts[1]}.0`;
             }
             else if (parts.length >= 3) {
                 vCode = parts[0] * 10000 + parts[1] * 100 + parts[2];
             }
-            return { versionName: vName, versionCode: vCode };
+            return { versionName: rawVer, versionCode: vCode };
         }
     }
     return {};
@@ -96,7 +100,7 @@ try {
 catch (e) {
     console.warn("Could not read firebase-applet-config.json from server startup:", e);
 }
-// Cloudflare D1 Authoritative Execution System (Database: tonygists_db, ID: 72d464e5-75a6-4375-a039-d9a5083c69b7)
+// Cloudflare D1 Authoritative Execution System (Database: tonygists_db, ID: cad68148-e8f4-414b-b8d8-4734bdd6def0)
 let d1Queue = Promise.resolve();
 function extractJsonFromWrangler(stdout) {
     const trimmed = stdout.trim();
@@ -169,6 +173,10 @@ function formatD1AppRow(row) {
         ownerId: row.owner_id || row.ownerId || "",
         version: row.version || "1.0.0",
         versionCode: Number(row.version_code || row.versionCode || 1),
+        minAndroid: String(row.min_android || row.minAndroid || row.minSdk || "").trim() || "Android 8.0 (Oreo)",
+        min_android: String(row.min_android || row.minAndroid || row.minSdk || "").trim() || "Android 8.0 (Oreo)",
+        targetAndroid: String(row.target_android || row.targetAndroid || row.targetSdk || "").trim() || "Android 14 (U)",
+        target_android: String(row.target_android || row.targetAndroid || row.targetSdk || "").trim() || "Android 14 (U)",
         category: row.category || "Utilities",
         pricing: row.pricing || "free",
         status: row.status || "published",
@@ -410,7 +418,7 @@ try {
 catch (e) {
     console.warn("Failed to seed sqlite apps table:", e);
 }
-const CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "72d464e5-75a6-4375-a039-d9a5083c69b7";
+const CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "cad68148-e8f4-414b-b8d8-4734bdd6def0";
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || "";
 const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || "";
 if (CF_API_TOKEN && CF_ACCOUNT_ID) {
@@ -457,18 +465,19 @@ async function executeD1Sql(sql, params = []) {
             }
             else {
                 const errJson = await res.json().catch(() => ({}));
-                // If authentication failed (e.g. token expired, invalid, or missing D1 permissions)
-                if (res.status === 401 || res.status === 403 || errJson.errors?.[0]?.code === 10000 || errJson.errors?.[0]?.code === 1000) {
+                console.warn(`[Cloudflare D1 REST API Warning] HTTP ${res.status}:`, errJson?.errors || errJson);
+                // Fallback gracefully to in-process SQLite on non-200 responses
+                if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 400 || errJson.errors?.[0]?.code === 10000 || errJson.errors?.[0]?.code === 1000) {
                     cfRestApiDisabled = true;
                     if (!cfAuthNoticeLogged) {
                         cfAuthNoticeLogged = true;
-                        console.log("[Cloudflare D1] Cloudflare API Token authentication returned 401 (token requires 'Account > D1 > Edit' permission). Falling back smoothly to local SQLite database.");
+                        console.log("[Cloudflare D1] Cloudflare API Token or D1 ID returned HTTP non-200. Falling back smoothly to local SQLite database engine.");
                     }
                 }
             }
         }
         catch (cfErr) {
-            // Network or transient error, proceed to local SQLite
+            console.warn("[Cloudflare D1 Fetch Warning]:", cfErr?.message || cfErr);
         }
     }
     // 2. Authoritative in-process SQLite execution via better-sqlite3 (No child processes, zero file locking collisions)
@@ -4332,6 +4341,10 @@ async function startServer() {
             keyFeatures: (Array.isArray(incoming.keyFeatures) && incoming.keyFeatures.length > 0 && !incoming.keyFeatures.includes("Battery Saver and Memory Optimization"))
                 ? incoming.keyFeatures
                 : (Array.isArray(existing.keyFeatures) && existing.keyFeatures.length > 0 ? existing.keyFeatures : (incoming.keyFeatures || [])),
+            minAndroid: String(incoming.minAndroid || incoming.min_android || "").trim() || String(existing.minAndroid || existing.min_android || "").trim() || "Android 8.0 (Oreo)",
+            min_android: String(incoming.minAndroid || incoming.min_android || "").trim() || String(existing.minAndroid || existing.min_android || "").trim() || "Android 8.0 (Oreo)",
+            targetAndroid: String(incoming.targetAndroid || incoming.target_android || "").trim() || String(existing.targetAndroid || existing.target_android || "").trim() || "Android 14 (U)",
+            target_android: String(incoming.targetAndroid || incoming.target_android || "").trim() || String(existing.targetAndroid || existing.target_android || "").trim() || "Android 14 (U)",
             moreAppsFromDeveloper: Array.isArray(existing.moreAppsFromDeveloper) ? existing.moreAppsFromDeveloper : [],
         };
         return merged;
@@ -4351,7 +4364,7 @@ async function startServer() {
         apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
         last_updated, updated_at, created_at, initial_release_date, downloads_count,
         average_rating, reviews_count, price, price_currency, is_free, is_featured,
-        published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id
+        published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
       ) VALUES (
         ${escapeSqlString(cleanId)},
         ${escapeSqlString(merged.name || cleanId)},
@@ -4406,7 +4419,9 @@ async function startServer() {
         ${escapeSqlString(merged.pricing || "free")},
         ${escapeSqlString(merged.creatorId || "")},
         ${escapeSqlString(merged.uploadedBy || "")},
-        ${escapeSqlString(merged.ownerId || "")}
+        ${escapeSqlString(merged.ownerId || "")},
+        ${escapeSqlString(String(merged.minAndroid || merged.min_android || "").trim() || "Android 8.0 (Oreo)")},
+        ${escapeSqlString(String(merged.targetAndroid || merged.target_android || "").trim() || "Android 14 (U)")}
       )
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
@@ -4460,7 +4475,9 @@ async function startServer() {
         pricing = excluded.pricing,
         creator_id = excluded.creator_id,
         uploaded_by = excluded.uploaded_by,
-        owner_id = excluded.owner_id;
+        owner_id = excluded.owner_id,
+        min_android = excluded.min_android,
+        target_android = excluded.target_android;
     `;
         // 1. Execute D1 write
         await executeD1Sql(d1UpsertSql);
@@ -4917,6 +4934,159 @@ async function startServer() {
         catch (err) {
             return res.status(500).json({ success: false, message: err?.message || "Failed to delete HTML block." });
         }
+    });
+    // Notifications API routes (matching Worker API contract)
+    app.get(["/api/notifications", "/api/db/notifications"], (req, res) => {
+        try {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+            const col = loadLocalCollection("notifications");
+            const filterType = String(req.query.type || "").trim().toLowerCase();
+            const filterApp = String(req.query.appId || req.query.target_app || "").trim().toLowerCase();
+            let list = Object.entries(col)
+                .map(([id, n]) => {
+                const targetApp = String(n?.appId || n?.targetApp || n?.target_app || "").trim();
+                const readBy = Array.isArray(n?.isReadBy) ? n.isReadBy : (Array.isArray(n?.read_by) ? n.read_by : []);
+                return {
+                    ...n,
+                    id: n?.id || id,
+                    title: n?.title || "Store Alert",
+                    message: n?.message || n?.body || "",
+                    body: n?.body || n?.message || "",
+                    type: n?.type || (targetApp ? "app_specific" : "general"),
+                    appId: targetApp || undefined,
+                    targetApp,
+                    target_app: targetApp,
+                    readBy,
+                    read_by: readBy,
+                    isReadBy: readBy,
+                    createdAt: n?.createdAt || n?.created_at || new Date().toISOString(),
+                    created_at: n?.created_at || n?.createdAt || new Date().toISOString(),
+                };
+            })
+                .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+            if (filterType === "general")
+                list = list.filter(n => !n.target_app);
+            else if (filterType === "app_specific" || filterType === "app")
+                list = list.filter(n => Boolean(n.target_app));
+            if (filterApp)
+                list = list.filter(n => String(n.target_app || "").toLowerCase() === filterApp);
+            return res.json({ success: true, data: list, notifications: list });
+        }
+        catch (err) {
+            return res.status(500).json({ success: false, message: err?.message || String(err) });
+        }
+    });
+    app.get("/api/notifications/status", (_req, res) => {
+        const col = loadLocalCollection("notifications");
+        const tokensCol = loadLocalCollection("fcm_tokens");
+        const broadcastsCount = Object.keys(col).length;
+        const registeredTokens = Object.keys(tokensCol).length;
+        const vapidKey = (process.env.VITE_FIREBASE_VAPID_KEY || process.env.FIREBASE_VAPID_KEY || "").trim();
+        return res.json({
+            success: true,
+            d1Ready: true,
+            broadcastsCount,
+            notificationsCount: broadcastsCount,
+            registeredDevicesCount: registeredTokens,
+            registeredTokens,
+            fcmConfigured: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+            vapidKey: vapidKey || undefined,
+        });
+    });
+    app.post("/api/notifications/register-token", (req, res) => {
+        const token = String(req.body?.token || "").trim();
+        if (!token)
+            return res.status(400).json({ success: false, message: "Missing FCM token." });
+        const tokensCol = loadLocalCollection("fcm_tokens");
+        const now = new Date().toISOString();
+        tokensCol[token] = {
+            token,
+            userId: String(req.body?.userId || ""),
+            platform: String(req.body?.platform || "web"),
+            updatedAt: now,
+            createdAt: tokensCol[token]?.createdAt || now,
+        };
+        saveLocalCollection("fcm_tokens");
+        return res.json({ success: true, message: "Push token registered." });
+    });
+    app.post("/api/notifications/read", (req, res) => {
+        const readerId = String(req.body?.readerId || req.body?.userId || "").trim();
+        const notificationId = String(req.body?.notificationId || req.body?.id || "").trim();
+        const markAll = req.body?.all === true;
+        if (!readerId)
+            return res.status(400).json({ success: false, message: "Missing readerId." });
+        const col = loadLocalCollection("notifications");
+        if (markAll) {
+            for (const k of Object.keys(col)) {
+                const list = Array.isArray(col[k].isReadBy) ? col[k].isReadBy : (Array.isArray(col[k].read_by) ? col[k].read_by : []);
+                if (!list.includes(readerId))
+                    list.push(readerId);
+                col[k].isReadBy = list;
+                col[k].read_by = list;
+            }
+            saveLocalCollection("notifications");
+            return res.json({ success: true, updatedAll: true });
+        }
+        if (!notificationId)
+            return res.status(400).json({ success: false, message: "Missing notificationId." });
+        if (col[notificationId]) {
+            const list = Array.isArray(col[notificationId].isReadBy) ? col[notificationId].isReadBy : [];
+            if (!list.includes(readerId))
+                list.push(readerId);
+            col[notificationId].isReadBy = list;
+            col[notificationId].read_by = list;
+            saveLocalCollection("notifications");
+        }
+        return res.json({ success: true, id: notificationId });
+    });
+    app.post(["/api/notifications", "/api/db/notifications/:docId"], (req, res) => {
+        const rawId = req.params.docId || req.body?.id || "";
+        const id = String(rawId).trim() || `notif_${Date.now()}`;
+        const title = String(req.body?.title || "").trim();
+        const message = String(req.body?.message || req.body?.body || "").trim();
+        if (!title || !message) {
+            return res.status(400).json({ success: false, message: "Notification title and message content are required." });
+        }
+        const targetApp = String(req.body?.appId || req.body?.targetApp || req.body?.target_app || "").trim();
+        const now = String(req.body?.createdAt || req.body?.created_at || new Date().toISOString());
+        const record = {
+            id,
+            title,
+            message,
+            body: message,
+            type: String(req.body?.type || (targetApp ? "app_specific" : "general")),
+            appId: targetApp || undefined,
+            targetApp,
+            target_app: targetApp,
+            targetUser: String(req.body?.targetUser || ""),
+            isReadBy: Array.isArray(req.body?.isReadBy) ? req.body.isReadBy : [],
+            read_by: Array.isArray(req.body?.isReadBy) ? req.body.isReadBy : [],
+            createdAt: now,
+            created_at: now,
+        };
+        const col = loadLocalCollection("notifications");
+        col[id] = record;
+        saveLocalCollection("notifications");
+        const tokensCol = loadLocalCollection("fcm_tokens");
+        return res.json({
+            success: true,
+            id,
+            notification: record,
+            data: record,
+            fcm: {
+                configured: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+                attempted: Object.keys(tokensCol).length,
+                sent: 0,
+                failed: 0,
+                reason: process.env.FIREBASE_SERVICE_ACCOUNT_JSON ? "Saved locally; FCM HTTP v1 dispatch runs on Cloudflare Worker." : "FIREBASE_SERVICE_ACCOUNT_JSON not configured; broadcast saved for in-app bell & drawer."
+            }
+        });
+    });
+    app.delete(["/api/notifications/:docId", "/api/db/notifications/:docId"], (req, res) => {
+        const col = loadLocalCollection("notifications");
+        delete col[req.params.docId];
+        saveLocalCollection("notifications");
+        return res.json({ success: true, id: req.params.docId });
     });
     // Database API Proxy Catch-All for React Client (0 GCP billing!)
     app.get("/api/db/:colName", async (req, res) => {
@@ -5470,7 +5640,7 @@ async function startServer() {
                 cleanData.isWebApk = true;
             }
             const merged = mergeAndProtectApp(existing, cleanData);
-            // Authoritative Save to Cloudflare D1 Database (Database: tonygists_db, ID: 72d464e5-75a6-4375-a039-d9a5083c69b7)
+            // Authoritative Save to Cloudflare D1 Database (Database: tonygists_db, ID: cad68148-e8f4-414b-b8d8-4734bdd6def0)
             try {
                 const cleanId = appData.id;
                 const nowIso = new Date().toISOString();
@@ -5485,7 +5655,7 @@ async function startServer() {
             apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
             last_updated, updated_at, created_at, initial_release_date, downloads_count,
             average_rating, reviews_count, price, price_currency, is_free, is_featured,
-            published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id
+            published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
           ) VALUES (
             ${escapeSqlString(cleanId)},
             ${escapeSqlString(merged.name || cleanId)},
@@ -5540,7 +5710,9 @@ async function startServer() {
             ${escapeSqlString(merged.pricing || "free")},
             ${escapeSqlString(merged.creatorId || "")},
             ${escapeSqlString(merged.uploadedBy || "")},
-            ${escapeSqlString(merged.ownerId || "")}
+            ${escapeSqlString(merged.ownerId || "")},
+            ${escapeSqlString(String(merged.minAndroid || merged.min_android || "").trim() || "Android 8.0 (Oreo)")},
+            ${escapeSqlString(String(merged.targetAndroid || merged.target_android || "").trim() || "Android 14 (U)")}
           )
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
@@ -5594,7 +5766,9 @@ async function startServer() {
             pricing = excluded.pricing,
             creator_id = excluded.creator_id,
             uploaded_by = excluded.uploaded_by,
-            owner_id = excluded.owner_id;
+            owner_id = excluded.owner_id,
+            min_android = excluded.min_android,
+            target_android = excluded.target_android;
         `;
                 // 1. Execute D1 write
                 await executeD1Sql(d1UpsertSql);

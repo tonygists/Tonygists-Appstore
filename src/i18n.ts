@@ -80,12 +80,23 @@ export function translateText(rawText: string, targetLang: string): string {
   }
 
   // 4. Common composite UI pattern translations:
-  // e.g. "12 downloads", "45,000 views", "Showing 1 to 9 of 45 results", "Time Horizon: Today", "Version 1.0.2"
-  
+  // "X Apps found"
+  const appsFoundMatch = trimmed.match(/^([\d,]+)\s+Apps?\s+found$/i);
+  if (appsFoundMatch && dict["Apps found"]) {
+    return `${appsFoundMatch[1]} ${dict["Apps found"]}`;
+  }
+
   // "X downloads" or "X Downloads"
-  const dlMatch = trimmed.match(/^([\d,]+|\d+k|\d+m)\s+downloads?$/i);
+  const dlMatch = trimmed.match(/^([\d,]+|\d+k|\d+m)\+?\s+downloads?$/i);
   if (dlMatch && dict["downloads"]) {
-    return `${dlMatch[1]} ${dict["downloads"]}`;
+    const plus = trimmed.includes("+") ? "+" : "";
+    return `${dlMatch[1]}${plus} ${dict["downloads"]}`;
+  }
+
+  // "X dl"
+  const dlShortMatch = trimmed.match(/^([\d,]+)\s+dl$/i);
+  if (dlShortMatch && dict["dl"]) {
+    return `${dlShortMatch[1]} ${dict["dl"]}`;
   }
 
   // "X views" or "X Views"
@@ -111,10 +122,28 @@ export function translateText(rawText: string, targetLang: string): string {
     return `${showing} ${showMatch[1]} ${ofWord} ${showMatch[2]} ${noun}`;
   }
 
+  // "Verified Android Applications (X)"
+  const verifiedAppsMatch = trimmed.match(/^Verified Android Applications\s*\((\d+)\)$/i);
+  if (verifiedAppsMatch && dict["Verified Android Applications"]) {
+    return `${dict["Verified Android Applications"]} (${verifiedAppsMatch[1]})`;
+  }
+
+  // "What's New in Version X"
+  const whatsNewMatch = trimmed.match(/^What's New in Version\s+(.+)$/i);
+  if (whatsNewMatch && dict["What's New in Version"]) {
+    return `${dict["What's New in Version"]} ${whatsNewMatch[1]}`;
+  }
+
+  // "More Apps from X"
+  const moreAppsMatch = trimmed.match(/^More Apps from\s+(.+)$/i);
+  if (moreAppsMatch && dict["More Apps from"]) {
+    return `${dict["More Apps from"]} ${moreAppsMatch[1]}`;
+  }
+
   // "Version X"
-  if (trimmed.startsWith("Version ") || trimmed.startsWith("v")) {
+  if (/^Version\s+\S+/i.test(trimmed)) {
     const ver = dict["Version"] || "Version";
-    const num = trimmed.replace(/^(Version\s+|v)/i, "");
+    const num = trimmed.replace(/^Version\s+/i, "");
     return `${ver} ${num}`;
   }
 
@@ -123,7 +152,20 @@ export function translateText(rawText: string, targetLang: string): string {
 
 // Build i18next resources object from DICTIONARIES
 const resources: Record<string, { translation: Record<string, string> }> = {
-  en: { translation: {} }
+  en: {
+    translation: {
+      signin: "Sign In",
+      signout: "Sign Out",
+      admin: "Admin Console",
+      wishlist: "Your Wishlist",
+      downloads: "downloads",
+      dl: "downloads",
+      search: "Search apps, games, utilities...",
+      "Apps found": "Apps found",
+      "apps (Page": "apps (Page",
+      copyright: "© 2026 Tonygists. All Rights Reserved. Android APK Marketplace."
+    }
+  }
 };
 
 for (const [langCode, dict] of Object.entries(DICTIONARIES)) {

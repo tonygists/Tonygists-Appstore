@@ -76,14 +76,64 @@ export default function AppDetailsView({
     refreshAppState,
   } = useDownload();
 
-  const dlItem = downloads[app.id];
-  const appStatus = getAppStatus(app);
+  const [liveApp, setLiveApp] = useState<AppDetails | null>(null);
+  const displayApp: AppDetails = liveApp && liveApp.id === app.id ? liveApp : app;
 
-  const [localDownloadsCount, setLocalDownloadsCount] = useState(app.downloadsCount || 0);
+  const pickNonBlank = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim().length > 0) return v.trim();
+    }
+    return "";
+  };
+
+  const resolvedMinAndroid =
+    pickNonBlank(
+      displayApp.minAndroid,
+      (displayApp as any).min_android,
+      (displayApp as any).minSdk,
+      app.minAndroid,
+      (app as any).min_android
+    ) || "Android 8.0 (Oreo)";
+
+  const resolvedTargetAndroid =
+    pickNonBlank(
+      displayApp.targetAndroid,
+      (displayApp as any).target_android,
+      (displayApp as any).targetSdk,
+      app.targetAndroid,
+      (app as any).target_android
+    ) || "Android 14 (U)";
+
+  const dlItem = downloads[displayApp.id];
+  const appStatus = getAppStatus(displayApp);
+
+  const [localDownloadsCount, setLocalDownloadsCount] = useState(displayApp.downloadsCount || 0);
+  const [wishlistNotice, setWishlistNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setLocalDownloadsCount(prev => Math.max(prev, app.downloadsCount || 0));
-  }, [app.id, app.downloadsCount]);
+    setLiveApp(null);
+    let cancelled = false;
+    fetch(`/api/apps/${encodeURIComponent(app.id)}?t=${Date.now()}`, {
+      cache: "no-store",
+      headers: { "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache" }
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const fresh = data.app || (data.id ? data : null);
+        if (fresh && fresh.id) {
+          setLiveApp((prev) => ({ ...app, ...(prev || {}), ...fresh }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [app.id]);
+
+  useEffect(() => {
+    setLocalDownloadsCount(prev => Math.max(prev, displayApp.downloadsCount || 0));
+  }, [displayApp.id, displayApp.downloadsCount]);
 
   useEffect(() => {
     const handleDownloadUpdated = (e: any) => {
@@ -200,11 +250,12 @@ export default function AppDetailsView({
 
   async function handleWishlistToggle() {
     if (!userProfile) {
-      alert("Please sign in to manage your wishlist.");
+      setWishlistNotice(t("Please sign in to manage your wishlist.", "Please sign in to manage your wishlist."));
+      setTimeout(() => setWishlistNotice(null), 4000);
       return;
     }
     try {
-      const updated = await toggleWishlist(userProfile.uid, app.id, isWishlisted);
+      const updated = await toggleWishlist(userProfile.uid, displayApp.id, isWishlisted);
       if (updated) {
         onUpdateProfile(updated);
       }
@@ -332,25 +383,32 @@ export default function AppDetailsView({
             className={`p-2.5 rounded-xl border transition-all ${
               isWishlisted
                 ? "bg-indigo-50 border-indigo-200 dark:bg-indigo-950/40 dark:border-indigo-900 text-indigo-600"
-                : "bg-white border-slate-200 dark:bg-slate-900 dark:border-slate-800 text-slate-500 hover:text-indigo-500 hover:bg-slate-50"
+                : "bg-white border-slate-200 dark:bg-slate-900 dark:border-slate-800 text-slate-500 hover:text-indigo-500 hover:bg-slate-50 dark:hover:bg-slate-800"
             }`}
             id="wishlist-toggle-btn"
-            title={isWishlisted ? "Remove from wishlist" : "Add to wishlist"}
+            title={isWishlisted ? t("Remove from wishlist", "Remove from wishlist") : t("Add to wishlist", "Add to wishlist")}
           >
             <Heart className={`h-5 w-5 ${isWishlisted ? "fill-current" : ""}`} />
           </button>
 
           <button
             onClick={handleShare}
-            className="p-2.5 rounded-xl bg-white border border-slate-200 dark:bg-slate-900 dark:border-slate-800 text-slate-500 hover:text-indigo-500 hover:bg-slate-50 transition-colors"
+            className="p-2.5 rounded-xl bg-white border border-slate-200 dark:bg-slate-900 dark:border-slate-800 text-slate-500 hover:text-indigo-500 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
             id="share-btn"
-            title="Copy Store link"
+            title={t("Copy Store link", "Copy Store link")}
           >
             <Share2 className="h-5 w-5" />
           </button>
           {isCopied && <span className="absolute right-10 top-16 text-xs bg-indigo-600 text-white px-2 py-1 rounded">{t("Link Copied!", "Link Copied!")}</span>}
         </div>
       </div>
+
+      {wishlistNotice && (
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs font-bold text-amber-800 dark:text-amber-300 flex items-center justify-between">
+          <span>{wishlistNotice}</span>
+          <button onClick={() => setWishlistNotice(null)} className="text-amber-600 hover:underline ml-3">{t("Dismiss", "Dismiss")}</button>
+        </div>
+      )}
 
       {/* Feature Graphic / Hero Promotional Banner */}
       <div className="relative h-48 sm:h-72 w-full rounded-3xl overflow-hidden shadow-sm" id="promo-hero-banner">
@@ -442,16 +500,16 @@ export default function AppDetailsView({
             <div className="border-r border-slate-200/50 dark:border-slate-700/50 py-1">
               <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("File Size", "File Size")}</span>
               <span className="text-base font-black text-slate-800 dark:text-slate-200 block mt-1">
-                {app.apkSize || (app as any).apkFileSize || (app as any).fileSize || "24.5 MB"}
+                {pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || "24.5 MB"}
               </span>
             </div>
             <div className="py-1">
               <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("Version", "Version")}</span>
               <span className="text-base font-black text-slate-800 dark:text-slate-200 block mt-1">
-                {app.version}
+                {displayApp.version}
               </span>
               <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mt-1">
-                {t("Last Updated", "Last Updated")}: <strong className="text-indigo-600 dark:text-indigo-400 font-bold">{getLastUpdatedDate(app)}</strong>
+                {t("Last Updated", "Last Updated")}: <strong className="text-indigo-600 dark:text-indigo-400 font-bold">{getLastUpdatedDate(displayApp)}</strong>
               </span>
             </div>
           </div>
@@ -846,35 +904,35 @@ export default function AppDetailsView({
             <div className="space-y-3 text-xs" id="specs-list">
               <div className="flex justify-between items-start border-b border-slate-200/40 dark:border-slate-700/40 pb-2 gap-2">
                 <span className="text-slate-400 shrink-0">{t("Android Package Name", "Android Package Name")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono text-[10px] break-all max-w-[65%]">{app.packageName || `com.tonygists.${app.id.replace(/-/g, "")}`}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono text-[10px] break-all max-w-[65%]">{pickNonBlank(displayApp.packageName) || `com.tonygists.${displayApp.id.replace(/-/g, "")}`}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Initial Release Date", "Initial Release Date")}</span>
-                <strong className="text-emerald-600 dark:text-emerald-400 text-right font-bold">{getInitialReleaseDate(app)}</strong>
+                <strong className="text-emerald-600 dark:text-emerald-400 text-right font-bold">{getInitialReleaseDate(displayApp)}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Last Updated", "Last Updated")}</span>
-                <strong className="text-indigo-600 dark:text-indigo-400 text-right font-bold">{getLastUpdatedDate(app)}</strong>
+                <strong className="text-indigo-600 dark:text-indigo-400 text-right font-bold">{getLastUpdatedDate(displayApp)}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Version Name", "Version Name")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono font-semibold">{app.version}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono font-semibold">{displayApp.version}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Release Version Code", "Release Version Code")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono">{app.versionCode || 1}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right font-mono">{displayApp.versionCode || 1}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Min Android Required", "Min Android Required")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.minAndroid || (app as any).min_android || "Android 8.0 (Oreo)"}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right" id="spec-min-android-value">{resolvedMinAndroid}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("Target Android Version", "Target Android Version")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.targetAndroid || (app as any).target_android || "Android 14 (U)"}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right" id="spec-target-android-value">{resolvedTargetAndroid}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("APK Bundle Size", "APK Bundle Size")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{app.apkSize || (app as any).apkFileSize || (app as any).fileSize || "24.5 MB"}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right">{pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || "24.5 MB"}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("License Model", "License Model")}</span>
@@ -993,16 +1051,16 @@ export default function AppDetailsView({
                     required
                     value={reportReason}
                     onChange={(e) => setReportReason(e.target.value)}
-                    className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-semibold"
+                    className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-semibold"
                     id="report-reason-dropdown"
                   >
-                    <option value="Malware">Malware</option>
-                    <option value="Fake App">Fake App</option>
-                    <option value="Copyright Violation">Copyright Violation</option>
-                    <option value="Spam">Spam</option>
-                    <option value="Offensive Content">Offensive Content</option>
-                    <option value="Scam/Fraud">Scam / Fraud</option>
-                    <option value="Other">Other</option>
+                    <option value="Malware">{t("Malware", "Malware")}</option>
+                    <option value="Fake App">{t("Fake App", "Fake App")}</option>
+                    <option value="Copyright Violation">{t("Copyright Violation", "Copyright Violation")}</option>
+                    <option value="Spam">{t("Spam", "Spam")}</option>
+                    <option value="Offensive Content">{t("Offensive Content", "Offensive Content")}</option>
+                    <option value="Scam/Fraud">{t("Scam / Fraud", "Scam / Fraud")}</option>
+                    <option value="Other">{t("Other", "Other")}</option>
                   </select>
                 </div>
 
@@ -1203,7 +1261,7 @@ export default function AppDetailsView({
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Share2 className="h-4 w-4 text-indigo-500" />
-                Share Application
+                {t("Share Application", "Share Application")}
               </h3>
               <button
                 onClick={() => setShowShareFallbackModal(false)}
@@ -1214,11 +1272,11 @@ export default function AppDetailsView({
             </div>
 
             <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 rounded-2xl text-amber-800 dark:text-amber-300 text-xs font-semibold">
-              Sharing is not available on this device.
+              {t("Sharing is not available on this device.", "Sharing is not available on this device.")}
             </div>
 
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              You can copy the direct link below to share <strong>{app.name}</strong> on WhatsApp, Facebook, X, or Telegram:
+              {t("You can copy the direct link below to share", "You can copy the direct link below to share")} <strong>{app.name}</strong>:
             </p>
 
             <div className="p-2.5 bg-slate-100 dark:bg-slate-800 rounded-xl text-xs font-mono text-slate-700 dark:text-slate-300 truncate select-all">
@@ -1239,13 +1297,13 @@ export default function AppDetailsView({
                 id="fallback-copy-btn"
               >
                 <Copy className="h-4 w-4" />
-                {shareCopied ? "Link Copied!" : "Copy Link"}
+                {shareCopied ? t("Link Copied!", "Link Copied!") : t("Copy Link", "Copy Link")}
               </button>
               <button
                 onClick={() => setShowShareFallbackModal(false)}
-                className="px-4 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                className="px-4 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
               >
-                Close
+                {t("Close", "Close")}
               </button>
             </div>
           </div>

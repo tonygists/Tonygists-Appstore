@@ -1,4 +1,7 @@
-import { assert } from "console";
+import assert from "node:assert/strict";
+import fs from "fs";
+import path from "path";
+import { fr } from "./src/locales/fr";
 
 // Test 1: Filename Version Extraction Helper
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
@@ -49,6 +52,16 @@ function resolveNextVersionCode(currentVc: number, incomingVc: number, isIdentic
   return incomingVc;
 }
 
+// Test 4: Android Specifications Sync Resolution (matches AppDetailsView/worker/server)
+function pickNonBlankSpec(fallback: string, ...candidates: Array<unknown>): string {
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return fallback;
+}
+
 async function runTests() {
   console.log("==========================================");
   console.log("RUNNING TONYGISTS APP STORE RELEASE TESTS");
@@ -94,6 +107,49 @@ async function runTests() {
   console.log(`  Current VC: 1, Incoming VC: 10, Identical SHA: false -> Next VC: ${vcResult3}`);
   assert(vcResult3 === 10, "Expected VC 10 when explicit higher incoming VC provided");
   console.log("  ✓ Version Code Validation tests passed.");
+
+  // Test 4 Execution: D1 Schema Completeness
+  console.log("\n[Test 4] D1 Schema & Migrations Verification:");
+  const schemaSrc = fs.readFileSync(path.resolve("d1SchemaInitializer.ts"), "utf-8");
+  for (const requiredToken of ["fcm_tokens", "read_by", "min_android", "target_android", "CREATE TABLE IF NOT EXISTS apps"]) {
+    assert(schemaSrc.includes(requiredToken), `d1SchemaInitializer.ts missing required schema token: ${requiredToken}`);
+  }
+  console.log("  ✓ d1SchemaInitializer.ts contains fcm_tokens, notifications.read_by, apps.min_android, and apps.target_android.");
+
+  // Test 5 Execution: Android Specs Normalization
+  console.log("\n[Test 5] Admin-to-Public Android Specs Resolution:");
+  const minVal = pickNonBlankSpec("Android 8.0 (Oreo)", "   ", "", "Android 8.0 (Oreo)", undefined);
+  const targetVal = pickNonBlankSpec("Android 14 (U)", null, "  Android 14 (U) ");
+  const fallbackMin = pickNonBlankSpec("Android 8.0 (Oreo)", "", "   ", null);
+  assert(minVal === "Android 8.0 (Oreo)", `Expected "Android 8.0 (Oreo)", got "${minVal}"`);
+  assert(targetVal === "Android 14 (U)", `Expected "Android 14 (U)", got "${targetVal}"`);
+  assert(fallbackMin === "Android 8.0 (Oreo)", `Expected fallback "Android 8.0 (Oreo)", got "${fallbackMin}"`);
+  console.log("  ✓ Android minAndroid / targetAndroid normalization never produces blanks.");
+
+  // Test 6 Execution: French Translation Coverage
+  console.log("\n[Test 6] French (fr) Translation Completeness:");
+  const requiredFrKeys = [
+    "signin", "signout", "admin", "wishlist", "downloads", "dl", "search",
+    "Apps found", "apps (Page", "copyright",
+    "Games", "Productivity", "Utilities", "Social & Communication", "Entertainment", "Finance", "Tools", "Photography", "Education",
+    "Store Broadcasts", "Mark all read", "Enable Push Alerts", "All", "General", "App Updates",
+    "General Broadcast", "App Update", "View App Upgrade →", "No store alerts are broadcast at this time.",
+    "Min Android Required", "Target Android Version", "Application Specifications",
+    "Browse Specifications", "Install APK", "Broadcast Push Notification"
+  ];
+  for (const key of requiredFrKeys) {
+    assert(typeof fr[key] === "string" && fr[key].trim().length > 0, `Missing French translation for key: "${key}"`);
+  }
+  console.log(`  ✓ Verified ${requiredFrKeys.length} critical keys + ${Object.keys(fr).length} total keys in src/locales/fr.ts.`);
+
+  // Test 7 Execution: Tailwind Dark Mode & Theme Verification
+  console.log("\n[Test 7] Tailwind & Light/Dark Theme Config Verification:");
+  const twSrc = fs.readFileSync(path.resolve("tailwind.config.js"), "utf-8");
+  assert(twSrc.includes("darkMode: 'class'") || twSrc.includes('darkMode: "class"'), "tailwind.config.js missing darkMode: 'class'");
+  assert(twSrc.includes("slate") && twSrc.includes("850"), "tailwind.config.js missing custom slate intermediate shades");
+  const cssSrc = fs.readFileSync(path.resolve("src/index.css"), "utf-8");
+  assert(cssSrc.includes("html.dark") && cssSrc.includes("select option"), "src/index.css missing theme-aware html.dark & select option styling");
+  console.log("  ✓ Tailwind darkMode:'class' and theme-aware CSS rules verified.");
 
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");

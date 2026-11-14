@@ -3,20 +3,28 @@ import ReactDOM from "react-dom/client";
 import App from "./App.tsx";
 import "./index.css";
 
-// Safely unregister any legacy service workers and clear obsolete caches
-// to ensure Firefox and other browsers always fetch fresh production data
+// Safely unregister legacy non-messaging service workers while preserving FCM push worker
 if (typeof window !== "undefined") {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.getRegistrations().then(registrations => {
       for (const registration of registrations) {
-        registration.unregister().catch(() => {});
+        const scriptUrl =
+          registration.active?.scriptURL ||
+          registration.waiting?.scriptURL ||
+          registration.installing?.scriptURL ||
+          "";
+        if (!scriptUrl.includes("firebase-messaging-sw.js")) {
+          registration.unregister().catch(() => {});
+        }
       }
     }).catch(() => {});
   }
   if ("caches" in window) {
     caches.keys().then(cacheNames => {
       for (const cacheName of cacheNames) {
-        caches.delete(cacheName).catch(() => {});
+        if (!cacheName.includes("fcm")) {
+          caches.delete(cacheName).catch(() => {});
+        }
       }
     }).catch(() => {});
   }

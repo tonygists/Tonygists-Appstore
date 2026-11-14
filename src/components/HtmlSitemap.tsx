@@ -1,6 +1,7 @@
 import React from "react";
 import { AppDetails } from "../types";
 import { Globe, ArrowRight, Layers, FileText, Rss, Download, Sparkles } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 interface HtmlSitemapProps {
   apps: AppDetails[];
@@ -13,6 +14,7 @@ interface HtmlSitemapProps {
 }
 
 export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCategory, onNavigateCategory, onNavigate, onBack }: HtmlSitemapProps) {
+  const { t } = useTranslation();
   const categories = Array.from(new Set(apps.map(a => a.category || "Utilities"))).sort();
   const sortedApps = [...apps].sort((a, b) => a.name.localeCompare(b.name));
 
@@ -41,10 +43,10 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-8 rounded-3xl shadow-xl space-y-4 border border-slate-800" id="sitemap-header">
         <div className="flex items-center gap-2 text-indigo-400 font-extrabold text-xs uppercase tracking-widest">
-          <Globe className="h-4 w-4" /> Index & Site Directory
+          <Globe className="h-4 w-4" /> {t("Index & Site Directory", "Index & Site Directory")}
         </div>
         <h1 className="text-3xl sm:text-4xl font-black tracking-tight" id="sitemap-h1">
-          {customTitle || "TonyGists App Store HTML Sitemap"}
+          {customTitle || t("TonyGists App Store HTML Sitemap", "TonyGists App Store HTML Sitemap")}
         </h1>
         <p className="text-sm text-slate-300 max-w-2xl leading-relaxed font-semibold">
           Comprehensive HTML sitemap indexing all published Android applications, games, category archives, direct APK download routes, and news feeds for search engines (Google, Bing, Yahoo, Yandex, DuckDuckGo) and visitors.
@@ -58,7 +60,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
           <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
             <h2 className="text-xl font-black text-slate-900 dark:text-white flex items-center gap-2" id="apps-index-h2">
               <Download className="h-5 w-5 text-indigo-500" />
-              Verified Android Applications ({sortedApps.length})
+              {t("Verified Android Applications", "Verified Android Applications")} ({sortedApps.length})
             </h2>
             <span className="text-xs text-slate-400 font-mono font-bold">100% Direct APKs</span>
           </div>
@@ -112,7 +114,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
           <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
             <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2" id="categories-h2">
               <Layers className="h-4 w-4 text-indigo-500" />
-              App Store Categories
+              {t("App Store Categories", "App Store Categories")}
             </h2>
             <div className="space-y-2">
               {categories.map((cat) => (
@@ -128,7 +130,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
                   className="flex items-center justify-between p-2.5 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-300 hover:text-indigo-600 transition-colors"
                   id={`sitemap-cat-${cat}`}
                 >
-                  <span>{cat} Applications</span>
+                  <span>{t(cat, cat)}</span>
                   <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
                 </a>
               ))}
@@ -139,7 +141,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
           <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
             <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2" id="trending-topics-h2">
               <Sparkles className="h-4 w-4 text-amber-500" />
-              Popular Topics & Keywords
+              {t("Popular Topics & Keywords", "Popular Topics & Keywords")}
             </h2>
             <div className="space-y-2">
               {trendingSearches.map((item) => (
@@ -159,7 +161,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
           <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
             <h2 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2" id="system-feeds-h2">
               <FileText className="h-4 w-4 text-emerald-500" />
-              System Pages & Feeds
+              {t("System Pages & Feeds", "System Pages & Feeds")}
             </h2>
             <div className="space-y-2 text-xs font-bold">
               <a
@@ -172,7 +174,7 @@ export default function HtmlSitemap({ apps, customTitle, onSelectApp, onSelectCa
                 }}
                 className="flex items-center gap-2 p-2 hover:text-indigo-600 transition-colors"
               >
-                Store Homepage
+                {t("Store Homepage", "Store Homepage")}
               </a>
               <a
                 href="/terms"
