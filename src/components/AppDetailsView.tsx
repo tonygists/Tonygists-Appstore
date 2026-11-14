@@ -340,8 +340,9 @@ export default function AppDetailsView({
         screenshot_url: uploadedScreenshotUrl || reportScreenshotPreview,
         user_id: userProfile?.uid || "guest",
         ip_address: clientIp,
-        device: navigator.userAgent || "Web Device",
-        browser: navigator.vendor || "Web Browser",
+        device: navigator.platform || navigator.userAgent || "Web Device",
+        browser: navigator.vendor || navigator.userAgent || "Web Browser",
+        user_agent: navigator.userAgent || "",
         app_version: app.version || "1.0.0"
       });
 

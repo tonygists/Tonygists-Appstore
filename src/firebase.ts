@@ -13,7 +13,7 @@ import {
   type User as FirebaseUser
 } from "firebase/auth";
 import firebaseConfig from "../firebase-applet-config.json";
-import { AppDetails, UserProfile, AboutInfoSettings, SystemNotification, HtmlBlock, Review } from "./types";
+import { AppDetails, UserProfile, AboutInfoSettings, SystemNotification, HtmlBlock, Review, FraudReport, FraudReportEmailLog } from "./types";
 import { DEFAULT_APPS } from "./data/initialApps";
 
 // Initialize Firebase Auth
@@ -169,17 +169,38 @@ export async function recordDownload(userIdOrAppId?: any, maybeAppId?: any, mayb
   if (!targetId) return null;
   return fetch(`/api/apps/${targetId}/download`, { method: "POST" }).catch(() => {});
 }
-export async function submitFraudReport(data: any): Promise<any> {
+async function getClientAuthToken(): Promise<string> {
   try {
-    const res = await fetch("/api/fraud/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data)
-    });
-    return await res.json();
-  } catch {
-    return { id: `report-${Date.now()}` };
+    if (auth.currentUser) {
+      const idToken = await auth.currentUser.getIdToken().catch(() => "");
+      if (idToken) return idToken;
+    }
+  } catch {}
+  try {
+    const uid = localStorage.getItem("current_uid") || "";
+    if (uid.startsWith("user_")) return uid;
+  } catch {}
+  return "";
+}
+
+async function getClientAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extra };
+  const token = await getClientAuthToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  return headers;
+}
+
+export async function submitFraudReport(data: any): Promise<any> {
+  const res = await fetch("/api/fraud/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to submit fraud report (HTTP ${res.status})`);
   }
+  return json;
 }
 export async function getReviews(appId: string) {
   if (!appId) return [];
@@ -748,24 +769,99 @@ export async function updateAppStatusTransaction(appId: string, status: string) 
   return res.json().catch(() => ({ success: true }));
 }
 
-export function subscribeToFraudReports(cb: any) {
-  fetch("/api/db/fraud_reports")
-    .then(r => r.json())
-    .then(data => { if (data && Array.isArray(data.data)) cb(data.data); })
-    .catch(() => cb([]));
-  return () => {};
+export async function getFraudReports(): Promise<FraudReport[]> {
+  const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+  const res = await fetch("/api/db/fraud_reports", { headers, cache: "no-store" });
+  const json = await res.json().catch(() => ({}));
+  if (res.ok && json && Array.isArray(json.data)) {
+    return json.data;
+  }
+  return [];
+}
+
+export function subscribeToFraudReports(cb: (reports: FraudReport[]) => void) {
+  let cancelled = false;
+  const load = async () => {
+    try {
+      const list = await getFraudReports();
+      if (!cancelled) cb(list);
+    } catch {
+      if (!cancelled) cb([]);
+    }
+  };
+  load();
+  const unsubAuth = firebaseOnAuthStateChanged(auth, (user) => {
+    if (user && !cancelled) load();
+  });
+  return () => {
+    cancelled = true;
+    unsubAuth();
+  };
 }
 
 export async function updateFraudReportStatus(reportId: string, status: string) {
-  return fetch(`/api/db/fraud_reports/${reportId}`, {
+  const headers = await getClientAuthHeaders({
+    "Content-Type": "application/json",
+    "x-admin-request": "true"
+  });
+  const res = await fetch(`/api/db/fraud_reports/${encodeURIComponent(reportId)}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ status, updatedAt: new Date().toISOString() })
   });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to update fraud report status (HTTP ${res.status})`);
+  }
+  return json;
 }
 
 export async function deleteFraudReport(reportId: string) {
-  return fetch(`/api/db/fraud_reports/${reportId}`, { method: "DELETE" });
+  const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+  const res = await fetch(`/api/db/fraud_reports/${encodeURIComponent(reportId)}`, {
+    method: "DELETE",
+    headers
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to delete fraud report (HTTP ${res.status})`);
+  }
+  return json;
+}
+
+export async function getFraudReportEmails(reportId: string): Promise<FraudReportEmailLog[]> {
+  const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+  const res = await fetch(`/api/admin/fraud-reports/${encodeURIComponent(reportId)}/emails`, {
+    headers,
+    cache: "no-store"
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to load email history (HTTP ${res.status})`);
+  }
+  return Array.isArray(json.emails) ? json.emails : [];
+}
+
+export async function sendFraudReportEmail(
+  reportId: string,
+  payload: { to: string; subject: string; message: string }
+): Promise<{ success: boolean; message: string; emailRecord?: FraudReportEmailLog }> {
+  const headers = await getClientAuthHeaders({
+    "Content-Type": "application/json",
+    "x-admin-request": "true"
+  });
+  const res = await fetch(`/api/admin/fraud-reports/${encodeURIComponent(reportId)}/email`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload)
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    const err: any = new Error(json.message || `Failed to send email via Resend (HTTP ${res.status})`);
+    if (json.emailRecord) err.emailRecord = json.emailRecord;
+    throw err;
+  }
+  return json;
 }
 
 export const DEFAULT_ABOUT_INFO: AboutInfoSettings = {

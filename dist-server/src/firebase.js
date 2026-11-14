@@ -74,9 +74,12 @@ exports.fetchUserProfile = fetchUserProfile;
 exports.getPaymentSettings = getPaymentSettings;
 exports.savePaymentSettings = savePaymentSettings;
 exports.updateAppStatusTransaction = updateAppStatusTransaction;
+exports.getFraudReports = getFraudReports;
 exports.subscribeToFraudReports = subscribeToFraudReports;
 exports.updateFraudReportStatus = updateFraudReportStatus;
 exports.deleteFraudReport = deleteFraudReport;
+exports.getFraudReportEmails = getFraudReportEmails;
+exports.sendFraudReportEmail = sendFraudReportEmail;
 exports.saveAboutInfo = saveAboutInfo;
 exports.getPremiumRequests = getPremiumRequests;
 exports.updatePremiumRequestStatus = updatePremiumRequestStatus;
@@ -254,18 +257,41 @@ async function recordDownload(userIdOrAppId, maybeAppId, maybeAppName) {
         return null;
     return fetch(`/api/apps/${targetId}/download`, { method: "POST" }).catch(() => { });
 }
-async function submitFraudReport(data) {
+async function getClientAuthToken() {
     try {
-        const res = await fetch("/api/fraud/report", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(data)
-        });
-        return await res.json();
+        if (exports.auth.currentUser) {
+            const idToken = await exports.auth.currentUser.getIdToken().catch(() => "");
+            if (idToken)
+                return idToken;
+        }
     }
-    catch {
-        return { id: `report-${Date.now()}` };
+    catch { }
+    try {
+        const uid = localStorage.getItem("current_uid") || "";
+        if (uid.startsWith("user_"))
+            return uid;
     }
+    catch { }
+    return "";
+}
+async function getClientAuthHeaders(extra = {}) {
+    const headers = { ...extra };
+    const token = await getClientAuthToken();
+    if (token)
+        headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+}
+async function submitFraudReport(data) {
+    const res = await fetch("/api/fraud/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.success === false) {
+        throw new Error(json.message || `Failed to submit fraud report (HTTP ${res.status})`);
+    }
+    return json;
 }
 async function getReviews(appId) {
     if (!appId)
@@ -824,23 +850,96 @@ async function updateAppStatusTransaction(appId, status) {
     }
     return res.json().catch(() => ({ success: true }));
 }
+async function getFraudReports() {
+    const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+    const res = await fetch("/api/db/fraud_reports", { headers, cache: "no-store" });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json && Array.isArray(json.data)) {
+        return json.data;
+    }
+    return [];
+}
 function subscribeToFraudReports(cb) {
-    fetch("/api/db/fraud_reports")
-        .then(r => r.json())
-        .then(data => { if (data && Array.isArray(data.data))
-        cb(data.data); })
-        .catch(() => cb([]));
-    return () => { };
+    let cancelled = false;
+    const load = async () => {
+        try {
+            const list = await getFraudReports();
+            if (!cancelled)
+                cb(list);
+        }
+        catch {
+            if (!cancelled)
+                cb([]);
+        }
+    };
+    load();
+    const unsubAuth = (0, auth_1.onAuthStateChanged)(exports.auth, (user) => {
+        if (user && !cancelled)
+            load();
+    });
+    return () => {
+        cancelled = true;
+        unsubAuth();
+    };
 }
 async function updateFraudReportStatus(reportId, status) {
-    return fetch(`/api/db/fraud_reports/${reportId}`, {
+    const headers = await getClientAuthHeaders({
+        "Content-Type": "application/json",
+        "x-admin-request": "true"
+    });
+    const res = await fetch(`/api/db/fraud_reports/${encodeURIComponent(reportId)}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ status, updatedAt: new Date().toISOString() })
     });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.success === false) {
+        throw new Error(json.message || `Failed to update fraud report status (HTTP ${res.status})`);
+    }
+    return json;
 }
 async function deleteFraudReport(reportId) {
-    return fetch(`/api/db/fraud_reports/${reportId}`, { method: "DELETE" });
+    const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+    const res = await fetch(`/api/db/fraud_reports/${encodeURIComponent(reportId)}`, {
+        method: "DELETE",
+        headers
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.success === false) {
+        throw new Error(json.message || `Failed to delete fraud report (HTTP ${res.status})`);
+    }
+    return json;
+}
+async function getFraudReportEmails(reportId) {
+    const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+    const res = await fetch(`/api/admin/fraud-reports/${encodeURIComponent(reportId)}/emails`, {
+        headers,
+        cache: "no-store"
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.success === false) {
+        throw new Error(json.message || `Failed to load email history (HTTP ${res.status})`);
+    }
+    return Array.isArray(json.emails) ? json.emails : [];
+}
+async function sendFraudReportEmail(reportId, payload) {
+    const headers = await getClientAuthHeaders({
+        "Content-Type": "application/json",
+        "x-admin-request": "true"
+    });
+    const res = await fetch(`/api/admin/fraud-reports/${encodeURIComponent(reportId)}/email`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.success === false) {
+        const err = new Error(json.message || `Failed to send email via Resend (HTTP ${res.status})`);
+        if (json.emailRecord)
+            err.emailRecord = json.emailRecord;
+        throw err;
+    }
+    return json;
 }
 exports.DEFAULT_ABOUT_INFO = {
     aboutTitle: "About TonyGists App Store",

@@ -55,6 +55,7 @@ const auth_1 = require("firebase-admin/auth");
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const r2AssetManager_1 = require("./src/lib/r2AssetManager");
 const analyticsService_1 = require("./server/analyticsService");
+const dateFormat_1 = require("./src/lib/dateFormat");
 const permissions_1 = require("./src/lib/permissions");
 function parseVersionFromName(filename) {
     if (!filename || typeof filename !== "string")
@@ -5088,10 +5089,374 @@ async function startServer() {
         saveLocalCollection("notifications");
         return res.json({ success: true, id: req.params.docId });
     });
+    // Fraud Report Admin Auth Helper (verifies Bearer JWT via Firebase JWKS / Admin SDK or D1 user_* session)
+    const serverAdminEmails = new Set([
+        "tonygists2@gmail.com",
+        "tonygiststv@gmail.com",
+        "tonygists@gmail.com",
+        "tonyonosemudiana@gmail.com",
+        "honestwebsolutions@gmail.com",
+    ]);
+    let serverJwksCache = null;
+    async function authenticateExpressAdmin(req) {
+        const authHeader = String(req.headers.authorization || "");
+        const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+        if (!token || token === "null" || token === "undefined") {
+            return { ok: false, status: 401, message: "Authentication required. Please sign in as an administrator." };
+        }
+        let uid = "";
+        let email = "";
+        let dbRole = "";
+        if (token.split(".").length === 3) {
+            try {
+                const decoded = await (0, auth_1.getAuth)().verifyIdToken(token);
+                uid = decoded.uid;
+                email = String(decoded.email || "").toLowerCase().trim();
+            }
+            catch {
+                try {
+                    const [headerB64, payloadB64, sigB64] = token.split(".");
+                    const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+                    const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+                    const nowSec = Math.floor(Date.now() / 1000);
+                    if (header?.alg !== "RS256" || !header?.kid || typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
+                        return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+                    }
+                    if (payload?.aud !== "tonygists-app-store-ad00c" || payload?.iss !== "https://securetoken.google.com/tonygists-app-store-ad00c") {
+                        return { ok: false, status: 401, message: "Invalid authentication token claims." };
+                    }
+                    if (!serverJwksCache || Date.now() - serverJwksCache.fetchedAt > 3600_000 || !serverJwksCache.keys.some((k) => k.kid === header.kid)) {
+                        const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+                        const jwksJson = await jwksRes.json();
+                        serverJwksCache = { keys: Array.isArray(jwksJson?.keys) ? jwksJson.keys : [], fetchedAt: Date.now() };
+                    }
+                    const jwk = serverJwksCache.keys.find((k) => k.kid === header.kid);
+                    if (!jwk) {
+                        return { ok: false, status: 401, message: "Unable to verify authentication key." };
+                    }
+                    const pubKey = crypto_1.default.createPublicKey({ key: jwk, format: "jwk" });
+                    const valid = crypto_1.default.verify("RSA-SHA256", Buffer.from(`${headerB64}.${payloadB64}`), pubKey, Buffer.from(sigB64, "base64url"));
+                    if (!valid) {
+                        return { ok: false, status: 401, message: "Invalid authentication token signature." };
+                    }
+                    uid = String(payload.user_id || payload.sub || "").trim();
+                    email = String(payload.email || "").toLowerCase().trim();
+                }
+                catch {
+                    return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+                }
+            }
+        }
+        else if (token.startsWith("user_")) {
+            const rows = await executeD1Sql("SELECT id, email, role FROM users WHERE id = ? LIMIT 1", [token]).catch(() => []);
+            if (!rows || rows.length === 0) {
+                return { ok: false, status: 401, message: "Invalid or expired session token." };
+            }
+            uid = String(rows[0].id || "");
+            email = String(rows[0].email || "").toLowerCase().trim();
+            dbRole = String(rows[0].role || "user").toLowerCase().trim();
+        }
+        else {
+            return { ok: false, status: 401, message: "Invalid authorization credentials." };
+        }
+        if (serverAdminEmails.has(email)) {
+            return { ok: true, uid, email, role: "super_admin" };
+        }
+        if (!dbRole) {
+            const rows = await executeD1Sql("SELECT role FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1", [uid, email]).catch(() => []);
+            dbRole = String(rows?.[0]?.role || "user").toLowerCase().trim();
+        }
+        if (dbRole === "super_admin" || dbRole === "admin") {
+            return { ok: true, uid, email, role: dbRole };
+        }
+        return { ok: false, status: 403, message: "Forbidden: administrator privileges required." };
+    }
+    function formatExpressFraudReportRow(row) {
+        if (!row || typeof row !== "object")
+            return null;
+        const createdIso = (0, dateFormat_1.normalizeToIsoTimestamp)((0, dateFormat_1.pickFraudReportTimestamp)(row));
+        const updatedIso = (0, dateFormat_1.normalizeToIsoTimestamp)(row.updated_at ?? row.updatedAt) || createdIso;
+        return {
+            id: String(row.id || ""),
+            app_id: String(row.app_id || row.appId || ""),
+            app_name: String(row.app_name || row.appName || ""),
+            user_id: String(row.user_id || row.userId || "guest"),
+            reporter_name: String(row.reporter_name || row.reporterName || ""),
+            email: String(row.email || ""),
+            reason: String(row.reason || "Other"),
+            description: String(row.description || ""),
+            screenshot_url: String(row.screenshot_url || row.screenshotUrl || ""),
+            ip_address: String(row.ip_address || row.ipAddress || ""),
+            device: String(row.device || ""),
+            browser: String(row.browser || ""),
+            user_agent: String(row.user_agent || row.userAgent || row.device || ""),
+            app_version: String(row.app_version || row.appVersion || ""),
+            status: (0, dateFormat_1.normalizeFraudStatus)(row.status),
+            created_at: createdIso,
+            updated_at: updatedIso,
+            email_count: Number(row.email_count || 0),
+        };
+    }
+    app.post("/api/fraud/report", express_1.default.json(), async (req, res) => {
+        try {
+            const body = req.body || {};
+            const id = String(body.id || `report-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).trim();
+            const appId = String(body.app_id || body.appId || "").trim();
+            const description = String(body.description || "").trim();
+            if (!appId || !description) {
+                return res.status(400).json({ success: false, message: "Application ID and report description are required." });
+            }
+            const nowIso = new Date().toISOString();
+            const ipAddress = String(body.ip_address || body.ipAddress || req.ip || "").trim();
+            const userAgent = String(body.user_agent || body.userAgent || req.headers["user-agent"] || body.device || "").trim();
+            const device = String(body.device || userAgent || "").trim();
+            const browser = String(body.browser || "").trim();
+            const status = (0, dateFormat_1.normalizeFraudStatus)(body.status || "Pending");
+            const appName = String(body.app_name || body.appName || "").trim();
+            const userId = String(body.user_id || body.userId || "guest").trim();
+            const reporterName = String(body.reporter_name || body.reporterName || "").trim();
+            const email = String(body.email || "").trim();
+            const reason = String(body.reason || "Other").trim();
+            const screenshotUrl = String(body.screenshot_url || body.screenshotUrl || "").trim();
+            const appVersion = String(body.app_version || body.appVersion || "").trim();
+            await executeD1Sql(`
+        INSERT INTO fraud_reports (
+          id, app_id, app_name, user_id, reporter_name, email, reason, description,
+          screenshot_url, ip_address, device, browser, user_agent, app_version,
+          status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          app_id = excluded.app_id,
+          app_name = excluded.app_name,
+          reporter_name = excluded.reporter_name,
+          email = excluded.email,
+          reason = excluded.reason,
+          description = excluded.description,
+          screenshot_url = excluded.screenshot_url,
+          ip_address = excluded.ip_address,
+          device = excluded.device,
+          browser = excluded.browser,
+          user_agent = excluded.user_agent,
+          app_version = excluded.app_version,
+          status = excluded.status,
+          created_at = COALESCE(fraud_reports.created_at, excluded.created_at),
+          updated_at = excluded.updated_at
+      `, [
+                id, appId, appName, userId, reporterName, email, reason, description,
+                screenshotUrl, ipAddress, device, browser, userAgent, appVersion,
+                status, nowIso, nowIso
+            ]);
+            return res.json({
+                success: true,
+                ...formatExpressFraudReportRow({
+                    id, app_id: appId, app_name: appName, user_id: userId, reporter_name: reporterName,
+                    email, reason, description, screenshot_url: screenshotUrl, ip_address: ipAddress,
+                    device, browser, user_agent: userAgent, app_version: appVersion, status,
+                    created_at: nowIso, updated_at: nowIso
+                })
+            });
+        }
+        catch (err) {
+            return res.status(500).json({ success: false, message: err?.message || "Failed to save fraud report." });
+        }
+    });
+    app.get("/api/admin/fraud-reports/:reportId/emails", async (req, res) => {
+        const authResult = await authenticateExpressAdmin(req);
+        if (!authResult.ok && "status" in authResult) {
+            return res.status(authResult.status).json({ success: false, message: authResult.message });
+        }
+        const reportId = String(req.params.reportId || "").trim();
+        const rows = await executeD1Sql("SELECT * FROM fraud_report_emails WHERE report_id = ? ORDER BY sent_at DESC", [reportId]).catch(() => []);
+        return res.json({ success: true, emails: rows || [] });
+    });
+    app.post("/api/admin/fraud-reports/:reportId/email", express_1.default.json(), async (req, res) => {
+        const authResult = await authenticateExpressAdmin(req);
+        if (!authResult.ok && "status" in authResult) {
+            return res.status(authResult.status).json({ success: false, message: authResult.message });
+        }
+        const reportId = String(req.params.reportId || "").trim();
+        if (!reportId) {
+            return res.status(400).json({ success: false, message: "Missing fraud report ID." });
+        }
+        const rows = await executeD1Sql("SELECT * FROM fraud_reports WHERE id = ? LIMIT 1", [reportId]).catch(() => []);
+        const reportRow = rows?.[0];
+        if (!reportRow) {
+            return res.status(404).json({ success: false, message: "Fraud report not found." });
+        }
+        const report = formatExpressFraudReportRow(reportRow);
+        const reportEmail = String(report.email || "").trim().toLowerCase();
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!reportEmail || !emailRegex.test(reportEmail)) {
+            return res.status(400).json({ success: false, message: "This fraud report does not contain a valid reporter email address." });
+        }
+        const requestedTo = req.body?.to !== undefined ? String(req.body.to || "").trim().toLowerCase() : reportEmail;
+        if (requestedTo !== reportEmail) {
+            return res.status(400).json({
+                success: false,
+                message: "Recipient address must match the stored reporter email for this fraud report."
+            });
+        }
+        const cleanSubject = String(req.body?.subject || "").replace(/[\r\n]+/g, " ").trim();
+        const cleanMessage = String(req.body?.message || "").trim();
+        if (!cleanSubject || cleanSubject.length > 200) {
+            return res.status(400).json({ success: false, message: "Please provide a valid email subject (1-200 characters)." });
+        }
+        if (!cleanMessage || cleanMessage.length > 10000) {
+            return res.status(400).json({ success: false, message: "Please enter a valid message body (1-10,000 characters)." });
+        }
+        const resendApiKey = String(process.env.RESEND_API_KEY || "").trim();
+        const resendFromEmail = String(process.env.RESEND_FROM_EMAIL || "").trim();
+        if (!resendApiKey) {
+            return res.status(500).json({
+                success: false,
+                message: "Email service is not configured. Missing RESEND_API_KEY environment secret."
+            });
+        }
+        if (!resendFromEmail) {
+            return res.status(500).json({
+                success: false,
+                message: "Email sender is not configured. Missing RESEND_FROM_EMAIL environment variable."
+            });
+        }
+        const fromAngle = resendFromEmail.match(/<([^>]+)>/);
+        const extractedFrom = (fromAngle ? fromAngle[1] : resendFromEmail).trim().toLowerCase();
+        if (!emailRegex.test(extractedFrom)) {
+            return res.status(500).json({ success: false, message: "Invalid RESEND_FROM_EMAIL format configured on server." });
+        }
+        if (/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractedFrom)) {
+            return res.status(500).json({
+                success: false,
+                message: "RESEND_FROM_EMAIL must use your verified Resend sending domain rather than a personal webmail address."
+            });
+        }
+        const escapeHtmlStr = (s) => s
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+        const nowIso = new Date().toISOString();
+        const emailLogId = `fmail_${Date.now()}_${crypto_1.default.randomUUID().slice(0, 8)}`;
+        const safeHtml = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; color: #0f172a;">
+        <div style="border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px;">
+          <h2 style="margin: 0; font-size: 18px; color: #1e293b;">Tonygists App Store &mdash; Trust &amp; Safety</h2>
+          <p style="margin: 6px 0 0; font-size: 12px; color: #64748b;">
+            Report ID: <strong>${escapeHtmlStr(report.id)}</strong> &bull; Application: <strong>${escapeHtmlStr(report.app_name || report.app_id)}</strong>
+          </p>
+        </div>
+        <div style="font-size: 14px; line-height: 1.65; color: #1e293b; white-space: pre-wrap;">${escapeHtmlStr(cleanMessage)}</div>
+        <div style="margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
+          Tonygists Store Moderation Team &bull; Replies to this email help our security team follow up on your report.
+        </div>
+      </div>
+    `.trim();
+        let emailStatus = "Failed";
+        let resendEmailId = null;
+        let errorMessage = null;
+        let httpStatus = 200;
+        try {
+            const resendRes = await fetch("https://api.resend.com/emails", {
+                method: "POST",
+                headers: {
+                    "Authorization": `Bearer ${resendApiKey}`,
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    from: resendFromEmail,
+                    to: [reportEmail],
+                    subject: cleanSubject,
+                    text: cleanMessage,
+                    html: safeHtml
+                })
+            });
+            const resText = await resendRes.text();
+            let resJson = {};
+            try {
+                resJson = resText ? JSON.parse(resText) : {};
+            }
+            catch { }
+            if (resendRes.ok && resJson?.id) {
+                emailStatus = "Sent";
+                resendEmailId = String(resJson.id);
+            }
+            else {
+                emailStatus = "Failed";
+                errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend returned HTTP ${resendRes.status}`);
+                httpStatus = resendRes.status >= 400 && resendRes.status < 500 ? resendRes.status : 502;
+            }
+        }
+        catch (netErr) {
+            emailStatus = "Failed";
+            errorMessage = netErr?.message || "Failed to reach Resend email service.";
+            httpStatus = 502;
+        }
+        await executeD1Sql(`
+      INSERT INTO fraud_report_emails (
+        id, report_id, app_id, recipient_email, sender_email, subject, message,
+        status, resend_email_id, error_message, admin_id, admin_email, sent_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+            emailLogId,
+            report.id,
+            report.app_id || "",
+            reportEmail,
+            extractedFrom,
+            cleanSubject,
+            cleanMessage,
+            emailStatus,
+            resendEmailId,
+            errorMessage,
+            authResult.uid,
+            authResult.email,
+            nowIso
+        ]).catch(() => { });
+        const emailRecord = {
+            id: emailLogId,
+            report_id: report.id,
+            app_id: report.app_id || "",
+            recipient_email: reportEmail,
+            sender_email: extractedFrom,
+            subject: cleanSubject,
+            message: cleanMessage,
+            status: emailStatus,
+            resend_email_id: resendEmailId,
+            error_message: errorMessage,
+            admin_id: authResult.uid,
+            admin_email: authResult.email,
+            sent_at: nowIso
+        };
+        if (emailStatus !== "Sent") {
+            return res.status(httpStatus).json({
+                success: false,
+                message: errorMessage || "Failed to send email via Resend.",
+                emailRecord
+            });
+        }
+        return res.json({
+            success: true,
+            message: `Email sent to ${reportEmail}.`,
+            emailRecord
+        });
+    });
     // Database API Proxy Catch-All for React Client (0 GCP billing!)
     app.get("/api/db/:colName", async (req, res) => {
         try {
             const colName = req.params.colName;
+            if (colName === "fraud_reports") {
+                const authResult = await authenticateExpressAdmin(req);
+                if (!authResult.ok && "status" in authResult) {
+                    return res.status(authResult.status).json({ success: false, message: authResult.message });
+                }
+                const rows = await executeD1Sql(`
+          SELECT fr.*,
+            (SELECT COUNT(*) FROM fraud_report_emails fre WHERE fre.report_id = fr.id) as email_count
+          FROM fraud_reports fr
+          ORDER BY COALESCE(fr.created_at, fr.updated_at, '') DESC
+        `).catch(() => []);
+                const formatted = (rows || []).map(formatExpressFraudReportRow).filter(Boolean);
+                return res.json({ success: true, data: formatted });
+            }
             const col = loadLocalCollection(colName);
             let results = Object.keys(col).map(id => ({ id, ...col[id] }));
             // Handle simple where queries from client, e.g. /api/db/apps?packageName=xxx
@@ -5125,6 +5490,21 @@ async function startServer() {
     app.get("/api/db/:colName/:docId", async (req, res) => {
         try {
             const { colName, docId } = req.params;
+            if (colName === "fraud_reports") {
+                const authResult = await authenticateExpressAdmin(req);
+                if (!authResult.ok && "status" in authResult) {
+                    return res.status(authResult.status).json({ success: false, message: authResult.message });
+                }
+                const rows = await executeD1Sql(`
+          SELECT fr.*,
+            (SELECT COUNT(*) FROM fraud_report_emails fre WHERE fre.report_id = fr.id) as email_count
+          FROM fraud_reports fr WHERE fr.id = ? LIMIT 1
+        `, [docId]).catch(() => []);
+                if (!rows?.[0]) {
+                    return res.status(404).json({ success: false, error: "Fraud report not found" });
+                }
+                return res.json({ success: true, data: formatExpressFraudReportRow(rows[0]) });
+            }
             const col = loadLocalCollection(colName);
             const docData = col[docId];
             if (!docData) {
@@ -5143,6 +5523,21 @@ async function startServer() {
     app.post("/api/db/:colName/:docId", async (req, res) => {
         try {
             const { colName, docId } = req.params;
+            if (colName === "fraud_reports") {
+                const authResult = await authenticateExpressAdmin(req);
+                if (!authResult.ok && "status" in authResult) {
+                    return res.status(authResult.status).json({ success: false, message: authResult.message });
+                }
+                const rows = await executeD1Sql("SELECT * FROM fraud_reports WHERE id = ? LIMIT 1", [docId]).catch(() => []);
+                if (!rows?.[0]) {
+                    return res.status(404).json({ success: false, message: "Fraud report not found." });
+                }
+                const nowIso = new Date().toISOString();
+                const nextStatus = req.body?.status !== undefined ? (0, dateFormat_1.normalizeFraudStatus)(req.body.status) : (0, dateFormat_1.normalizeFraudStatus)(rows[0].status);
+                await executeD1Sql("UPDATE fraud_reports SET status = ?, updated_at = ? WHERE id = ?", [nextStatus, nowIso, docId]);
+                const updatedRows = await executeD1Sql("SELECT * FROM fraud_reports WHERE id = ? LIMIT 1", [docId]).catch(() => []);
+                return res.json({ success: true, data: formatExpressFraudReportRow(updatedRows?.[0] || { ...rows[0], status: nextStatus, updated_at: nowIso }) });
+            }
             const col = loadLocalCollection(colName);
             const existing = col[docId] || {};
             const incoming = { ...req.body };
@@ -5183,6 +5578,15 @@ async function startServer() {
     app.delete("/api/db/:colName/:docId", async (req, res) => {
         try {
             const { colName, docId } = req.params;
+            if (colName === "fraud_reports") {
+                const authResult = await authenticateExpressAdmin(req);
+                if (!authResult.ok && "status" in authResult) {
+                    return res.status(authResult.status).json({ success: false, message: authResult.message });
+                }
+                await executeD1Sql("DELETE FROM fraud_reports WHERE id = ?", [docId]).catch(() => { });
+                await executeD1Sql("DELETE FROM fraud_report_emails WHERE report_id = ?", [docId]).catch(() => { });
+                return res.json({ success: true, id: docId });
+            }
             const col = loadLocalCollection(colName);
             delete col[docId];
             saveLocalCollection(colName);

@@ -9,5 +9,5 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "include": ["cf.d.ts", "d1SchemaInitializer.ts", "worker.ts", "workerExtraRoutes.ts", "functions/**/*.ts", "src/lib/apkBinaryParser.ts"]
+  "include": ["cf.d.ts", "d1SchemaInitializer.ts", "worker.ts", "workerExtraRoutes.ts", "functions/**/*.ts", "src/lib/apkBinaryParser.ts", "src/lib/dateFormat.ts"]
 }

@@ -414,10 +414,31 @@ export interface FraudReport {
   ip_address?: string;
   device?: string;
   browser?: string;
+  user_agent?: string;
   status: "Pending" | "Reviewing" | "Resolved" | "Rejected";
-  created_at: string;
-  updated_at: string;
+  created_at?: string | null;
+  createdAt?: string | null;
+  submitted_at?: string | null;
+  updated_at?: string | null;
+  updatedAt?: string | null;
   app_version?: string;
+  email_count?: number;
+}
+
+export interface FraudReportEmailLog {
+  id: string;
+  report_id: string;
+  app_id?: string;
+  recipient_email: string;
+  sender_email: string;
+  subject: string;
+  message: string;
+  status: "Sent" | "Failed";
+  resend_email_id?: string | null;
+  error_message?: string | null;
+  admin_id?: string | null;
+  admin_email?: string | null;
+  sent_at: string;
 }
 
 export interface StoreNotification {

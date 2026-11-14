@@ -13,6 +13,8 @@ export interface Env {
   BUCKET?: R2Bucket;
   R2_PUBLIC_URL?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  RESEND_API_KEY?: string;
+  RESEND_FROM_EMAIL?: string;
 }
 
 let schemaVerified = false;

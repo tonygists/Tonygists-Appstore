@@ -127,6 +127,8 @@ import {
 import { motion } from "motion/react";
 import { uploadFileDirectToR2, R2UploadProgress } from "../lib/r2Uploader";
 import AnalyticsDashboard from "./AnalyticsDashboard";
+import FraudReportModals from "./FraudReportModals";
+import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
   PERMISSION_CATEGORIES,
@@ -553,9 +555,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [fraudSearchQuery, setFraudSearchQuery] = useState("");
   const [fraudStatusFilter, setFraudStatusFilter] = useState<"ALL" | "Pending" | "Reviewing" | "Resolved" | "Rejected">("ALL");
   const [selectedFraudReportModal, setSelectedFraudReportModal] = useState<FraudReport | null>(null);
-  const [emailModalReport, setEmailModalReport] = useState<FraudReport | null>(null);
-  const [emailSubject, setEmailSubject] = useState("");
-  const [emailBody, setEmailBody] = useState("");
+  const [confirmDeleteFraudId, setConfirmDeleteFraudId] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = subscribeToFraudReports((reports) => {
@@ -4650,14 +4650,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     {report.status}
                                   </span>
                                 </td>
-                                <td className="p-3.5 text-slate-500 text-[10px]">
-                                  {new Date(report.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                                <td className="p-3.5 text-slate-500 dark:text-slate-400 text-[11px] tabular-nums whitespace-nowrap">
+                                  {formatLagosDateTime(pickFraudReportTimestamp(report), { short: true })}
                                 </td>
                                 <td className="p-3.5 text-right">
-                                  <div className="flex items-center justify-end gap-1">
+                                  <div className="flex items-center justify-end gap-1.5">
                                     <button
+                                      type="button"
                                       onClick={() => setSelectedFraudReportModal(report)}
-                                      className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer"
+                                      className="p-1.5 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer"
                                       title="View Report Details"
                                     >
                                       <Eye className="h-3.5 w-3.5" />
@@ -4666,29 +4667,65 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     
                                     {report.status !== "Resolved" && (
                                       <button
+                                        type="button"
                                         onClick={async () => {
-                                          await updateFraudReportStatus(report.id, "Resolved");
-                                          setSuccessMsg(`Report #${report.id} marked as Resolved.`);
+                                          try {
+                                            const res = await updateFraudReportStatus(report.id, "Resolved");
+                                            setFraudReports((prev) =>
+                                              prev.map((item) =>
+                                                item.id === report.id
+                                                  ? { ...item, ...(res?.data || {}), status: "Resolved" }
+                                                  : item
+                                              )
+                                            );
+                                            setSuccessMsg(`Report #${report.id} marked as Resolved.`);
+                                          } catch (err: any) {
+                                            setErrorMsg(err?.message || "Failed to resolve report.");
+                                          }
                                         }}
-                                        className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 hover:bg-emerald-200 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold transition-all cursor-pointer"
+                                        className="p-1.5 px-2 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 hover:bg-emerald-200 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold transition-all cursor-pointer"
                                         title="Mark Resolved"
                                       >
                                         Resolve
                                       </button>
                                     )}
 
-                                    <button
-                                      onClick={async () => {
-                                        if (confirm(`Delete fraud report #${report.id}?`)) {
-                                          await deleteFraudReport(report.id);
-                                          setSuccessMsg(`Report #${report.id} removed.`);
-                                        }
-                                      }}
-                                      className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-400 text-[11px] font-bold transition-all cursor-pointer"
-                                      title="Delete Report"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                    </button>
+                                    {confirmDeleteFraudId === report.id ? (
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              await deleteFraudReport(report.id);
+                                              setFraudReports((prev) => prev.filter((item) => item.id !== report.id));
+                                              setConfirmDeleteFraudId(null);
+                                              setSuccessMsg(`Report #${report.id} removed.`);
+                                            } catch (err: any) {
+                                              setErrorMsg(err?.message || "Failed to delete report.");
+                                            }
+                                          }}
+                                          className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                                        >
+                                          Confirm
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteFraudId(null)}
+                                          className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-bold cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteFraudId(report.id)}
+                                        className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-400 text-[11px] font-bold transition-all cursor-pointer"
+                                        title="Delete Report"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -10586,234 +10623,21 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         </div>
       )}
 
-      {/* FRAUD REPORT DETAILS MODAL */}
-      {selectedFraudReportModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in" id="fraud-details-modal">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <div>
-                <span className="text-[10px] font-mono text-slate-400 block font-bold">REPORT #{selectedFraudReportModal.id}</span>
-                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-                  <ShieldAlert className="h-5 w-5 text-rose-500" />
-                  Fraud & Abuse Report Details
-                </h3>
-              </div>
-              <button
-                onClick={() => setSelectedFraudReportModal(null)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-1"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Target App & Reason */}
-            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/50 rounded-2xl border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-              <div>
-                <span className="text-[10px] font-bold text-slate-400 uppercase block">Target App</span>
-                <span className="text-sm font-black text-slate-900 dark:text-white">{selectedFraudReportModal.app_name}</span>
-                <span className="text-[10px] font-mono text-slate-500 block">App ID: {selectedFraudReportModal.app_id}</span>
-              </div>
-              <div className="text-right">
-                <span className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-xs font-black block mb-1">
-                  {selectedFraudReportModal.reason}
-                </span>
-                <span className="text-[10px] font-bold text-slate-500 capitalize">
-                  Status: {selectedFraudReportModal.status}
-                </span>
-              </div>
-            </div>
-
-            {/* Description */}
-            <div className="space-y-1">
-              <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">Reported Issue Description</label>
-              <div className="p-3 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 leading-relaxed font-medium">
-                {selectedFraudReportModal.description}
-              </div>
-            </div>
-
-            {/* Screenshot if available */}
-            {selectedFraudReportModal.screenshot_url && (
-              <div className="space-y-1">
-                <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">Screenshot Evidence</label>
-                <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-950 max-h-48 flex items-center justify-center p-2">
-                  <a href={selectedFraudReportModal.screenshot_url} target="_blank" rel="noreferrer">
-                    <img src={selectedFraudReportModal.screenshot_url} alt="Proof" className="max-h-44 object-contain rounded-lg hover:opacity-90 transition-opacity cursor-zoom-in" />
-                  </a>
-                </div>
-              </div>
-            )}
-
-            {/* Metadata grid */}
-            <div className="grid grid-cols-2 gap-2 text-[11px] p-3 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-100 dark:border-slate-800/80 text-slate-600 dark:text-slate-300">
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">Reporter Name:</strong>
-                {selectedFraudReportModal.reporter_name || "Anonymous"}
-              </div>
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">Reporter Email:</strong>
-                {selectedFraudReportModal.email || "None"}
-              </div>
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">User ID:</strong>
-                <span className="font-mono text-[10px]">{selectedFraudReportModal.user_id || "guest"}</span>
-              </div>
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">IP Address:</strong>
-                <span className="font-mono text-[10px]">{selectedFraudReportModal.ip_address || "127.0.0.1"}</span>
-              </div>
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">Device / OS:</strong>
-                <span className="truncate block">{selectedFraudReportModal.device || "Web Device"}</span>
-              </div>
-              <div>
-                <strong className="text-slate-400 block text-[10px] uppercase">Submitted Date:</strong>
-                {new Date(selectedFraudReportModal.created_at).toLocaleString()}
-              </div>
-            </div>
-
-            {/* Moderation Controls */}
-            <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <label className="text-[11px] font-bold text-slate-500 uppercase block">Moderation Actions</label>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  onClick={async () => {
-                    await updateFraudReportStatus(selectedFraudReportModal.id, "Reviewing");
-                    setSelectedFraudReportModal(prev => prev ? { ...prev, status: "Reviewing" } : null);
-                    setSuccessMsg(`Status set to Under Review`);
-                  }}
-                  className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
-                >
-                  Mark Under Review
-                </button>
-                <button
-                  onClick={async () => {
-                    await updateFraudReportStatus(selectedFraudReportModal.id, "Resolved");
-                    setSelectedFraudReportModal(prev => prev ? { ...prev, status: "Resolved" } : null);
-                    setSuccessMsg(`Status set to Resolved`);
-                  }}
-                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
-                >
-                  Mark Resolved
-                </button>
-                <button
-                  onClick={async () => {
-                    await updateFraudReportStatus(selectedFraudReportModal.id, "Rejected");
-                    setSelectedFraudReportModal(prev => prev ? { ...prev, status: "Rejected" } : null);
-                    setSuccessMsg(`Report marked as Rejected`);
-                  }}
-                  className="px-3 py-2 bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
-                >
-                  Reject Report
-                </button>
-              </div>
-
-              <div className="flex flex-wrap gap-2 pt-2">
-                <button
-                  onClick={async () => {
-                    if (confirm(`Ban/Suspend app "${selectedFraudReportModal.app_name}" from Tonygists Store?`)) {
-                      await updateAppStatusTransaction(selectedFraudReportModal.app_id, "suspended");
-                      await updateFraudReportStatus(selectedFraudReportModal.id, "Resolved");
-                      setSuccessMsg(`Application "${selectedFraudReportModal.app_name}" has been suspended/banned!`);
-                      setSelectedFraudReportModal(null);
-                    }
-                  }}
-                  className="px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-sm"
-                >
-                  <Ban className="h-4 w-4" /> Suspend / Ban App
-                </button>
-
-                {selectedFraudReportModal.email && (
-                  <button
-                    onClick={() => {
-                      setEmailModalReport(selectedFraudReportModal);
-                      setEmailSubject(`Update regarding your report for ${selectedFraudReportModal.app_name}`);
-                      setEmailBody(`Hello ${selectedFraudReportModal.reporter_name || "Valued User"},\n\nThank you for submitting a fraud report for "${selectedFraudReportModal.app_name}". Our moderation team has reviewed your submission (Report ID: ${selectedFraudReportModal.id}).\n\nAction Taken:\nWe have investigated the reported issue and taken appropriate moderation actions on Tonygists Store.\n\nBest regards,\nTonygists Store Support`);
-                    }}
-                    className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Mail className="h-4 w-4" /> Email Reporter
-                  </button>
-                )}
-
-                <button
-                  onClick={async () => {
-                    if (confirm(`Delete this report permanently?`)) {
-                      await deleteFraudReport(selectedFraudReportModal.id);
-                      setSelectedFraudReportModal(null);
-                      setSuccessMsg("Fraud report deleted.");
-                    }
-                  }}
-                  className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 text-rose-600 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                >
-                  Delete Report
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* EMAIL REPORTER MODAL */}
-      {emailModalReport && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in" id="email-reporter-modal">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-md w-full space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Mail className="h-4 w-4 text-indigo-500" />
-                Email Reporter ({emailModalReport.email})
-              </h3>
-              <button
-                onClick={() => setEmailModalReport(null)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer p-1"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">Subject</label>
-                <input
-                  type="text"
-                  value={emailSubject}
-                  onChange={(e) => setEmailSubject(e.target.value)}
-                  className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-slate-900 dark:text-white font-semibold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">Message Body</label>
-                <textarea
-                  rows={6}
-                  value={emailBody}
-                  onChange={(e) => setEmailBody(e.target.value)}
-                  className="w-full text-xs p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-slate-900 dark:text-white"
-                />
-              </div>
-            </div>
-
-            <div className="flex gap-2 pt-2">
-              <button
-                onClick={() => {
-                  const mailtoUrl = `mailto:${emailModalReport.email}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
-                  window.location.href = mailtoUrl;
-                  setEmailModalReport(null);
-                }}
-                className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer flex items-center justify-center gap-2"
-              >
-                <Mail className="h-4 w-4" />
-                Open Email Client (Mailto)
-              </button>
-              <button
-                onClick={() => setEmailModalReport(null)}
-                className="px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* RESPONSIVE FRAUD REPORT DETAILS & INBUILT RESEND EMAIL MODALS */}
+      <FraudReportModals
+        selectedReport={selectedFraudReportModal}
+        onCloseReport={() => setSelectedFraudReportModal(null)}
+        onReportUpdated={(updated) => {
+          setSelectedFraudReportModal(updated);
+          setFraudReports((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        }}
+        onReportDeleted={(reportId) => {
+          setFraudReports((prev) => prev.filter((r) => r.id !== reportId));
+          setSelectedFraudReportModal(null);
+        }}
+        onSuccess={(msg) => setSuccessMsg(msg)}
+        onError={(msg) => setErrorMsg(msg)}
+      />
 
       {/* REVOKE PREMIUM CONFIRMATION MODAL */}
       {userToRevoke && (

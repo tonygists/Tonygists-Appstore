@@ -341,3 +341,46 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at TEXT NOT NULL,
   tables_count INTEGER DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS fraud_reports (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  app_name TEXT,
+  user_id TEXT,
+  reporter_name TEXT,
+  email TEXT,
+  reason TEXT NOT NULL,
+  description TEXT,
+  screenshot_url TEXT,
+  ip_address TEXT,
+  device TEXT,
+  browser TEXT,
+  user_agent TEXT,
+  app_version TEXT,
+  status TEXT DEFAULT 'Pending',
+  created_at TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fraud_report_emails (
+  id TEXT PRIMARY KEY,
+  report_id TEXT NOT NULL,
+  app_id TEXT,
+  recipient_email TEXT NOT NULL,
+  sender_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL,
+  resend_email_id TEXT,
+  error_message TEXT,
+  admin_id TEXT,
+  admin_email TEXT,
+  sent_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fraud_reports_app ON fraud_reports(app_id);
+CREATE INDEX IF NOT EXISTS idx_fraud_reports_status ON fraud_reports(status);
+CREATE INDEX IF NOT EXISTS idx_fraud_reports_created_at ON fraud_reports(created_at);
+CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_report ON fraud_report_emails(report_id);
+CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_sent_at ON fraud_report_emails(sent_at);
+

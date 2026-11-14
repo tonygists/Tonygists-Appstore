@@ -4,8 +4,14 @@
  * on deployment/cold-start without ever dropping tables or overwriting existing records.
  */
 
+import {
+  normalizeToIsoTimestamp,
+  normalizeFraudStatus,
+  pickFraudReportTimestamp,
+} from "./src/lib/dateFormat";
+
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -29,6 +35,8 @@ export const REQUIRED_TABLES = [
   "analytics_daily_aggregates",
   "analytics_download_events",
   "publishing_audit_logs",
+  "fraud_reports",
+  "fraud_report_emails",
   "kv_documents",
 ] as const;
 
@@ -368,6 +376,42 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     error_details TEXT
   )`,
 
+  fraud_reports: `CREATE TABLE IF NOT EXISTS fraud_reports (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    app_name TEXT,
+    user_id TEXT,
+    reporter_name TEXT,
+    email TEXT,
+    reason TEXT NOT NULL,
+    description TEXT,
+    screenshot_url TEXT,
+    ip_address TEXT,
+    device TEXT,
+    browser TEXT,
+    user_agent TEXT,
+    app_version TEXT,
+    status TEXT DEFAULT 'Pending',
+    created_at TEXT,
+    updated_at TEXT
+  )`,
+
+  fraud_report_emails: `CREATE TABLE IF NOT EXISTS fraud_report_emails (
+    id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL,
+    app_id TEXT,
+    recipient_email TEXT NOT NULL,
+    sender_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resend_email_id TEXT,
+    error_message TEXT,
+    admin_id TEXT,
+    admin_email TEXT,
+    sent_at TEXT NOT NULL
+  )`,
+
   kv_documents: `CREATE TABLE IF NOT EXISTS kv_documents (
     collection TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -529,6 +573,30 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "created_at", definition: "TEXT" },
     { name: "updated_at", definition: "TEXT" },
   ],
+  fraud_reports: [
+    { name: "app_name", definition: "TEXT" },
+    { name: "user_id", definition: "TEXT" },
+    { name: "reporter_name", definition: "TEXT" },
+    { name: "email", definition: "TEXT" },
+    { name: "description", definition: "TEXT" },
+    { name: "screenshot_url", definition: "TEXT" },
+    { name: "ip_address", definition: "TEXT" },
+    { name: "device", definition: "TEXT" },
+    { name: "browser", definition: "TEXT" },
+    { name: "user_agent", definition: "TEXT" },
+    { name: "app_version", definition: "TEXT" },
+    { name: "status", definition: "TEXT DEFAULT 'Pending'" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+  ],
+  fraud_report_emails: [
+    { name: "app_id", definition: "TEXT" },
+    { name: "resend_email_id", definition: "TEXT" },
+    { name: "error_message", definition: "TEXT" },
+    { name: "admin_id", definition: "TEXT" },
+    { name: "admin_email", definition: "TEXT" },
+    { name: "sent_at", definition: "TEXT" },
+  ],
 };
 
 const CREATE_INDEX_STATEMENTS = [
@@ -554,6 +622,11 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_dl_events_date ON analytics_download_events(reporting_date)",
   "CREATE INDEX IF NOT EXISTS idx_publishing_audit_app_id ON publishing_audit_logs(app_id)",
   "CREATE INDEX IF NOT EXISTS idx_publishing_audit_created_at ON publishing_audit_logs(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_fraud_reports_app ON fraud_reports(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_fraud_reports_status ON fraud_reports(status)",
+  "CREATE INDEX IF NOT EXISTS idx_fraud_reports_created_at ON fraud_reports(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_report ON fraud_report_emails(report_id)",
+  "CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_sent_at ON fraud_report_emails(sent_at)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
@@ -821,6 +894,71 @@ export async function ensureD1DatabaseInitialized(
     .prepare("UPDATE apps SET target_android = 'Android 14 (U)' WHERE target_android IS NULL OR TRIM(target_android) = ''")
     .run()
     .catch(() => {});
+
+  // 5c. Non-destructive backfill of legacy kv_documents fraud_reports into fraud_reports table
+  try {
+    await db
+      .prepare("UPDATE fraud_reports SET created_at = NULL WHERE LOWER(TRIM(COALESCE(created_at, ''))) = 'invalid date'")
+      .run()
+      .catch(() => {});
+
+    const { results: kvFraudRows } = await db
+      .prepare("SELECT id, data, updated_at FROM kv_documents WHERE collection = 'fraud_reports'")
+      .all<{ id: string; data: string; updated_at?: string }>()
+      .catch(() => ({ results: [] as Array<{ id: string; data: string; updated_at?: string }> }));
+
+    let migratedFraudCount = 0;
+    for (const kvRow of kvFraudRows || []) {
+      let parsed: Record<string, any> = {};
+      try {
+        parsed = kvRow.data ? JSON.parse(kvRow.data) : {};
+      } catch {
+        parsed = {};
+      }
+      const id = String(parsed.id || kvRow.id || "").trim();
+      if (!id) continue;
+      // Only migrate rows that actually look like fraud reports (skip broken status-only stubs unless no app_id)
+      const createdAtIso = normalizeToIsoTimestamp(pickFraudReportTimestamp(parsed));
+      const updatedAtIso = normalizeToIsoTimestamp(parsed.updated_at ?? parsed.updatedAt ?? kvRow.updated_at) || createdAtIso;
+      const status = normalizeFraudStatus(parsed.status);
+
+      await db
+        .prepare(`
+          INSERT OR IGNORE INTO fraud_reports (
+            id, app_id, app_name, user_id, reporter_name, email, reason, description,
+            screenshot_url, ip_address, device, browser, user_agent, app_version,
+            status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .bind(
+          id,
+          String(parsed.app_id || parsed.appId || ""),
+          String(parsed.app_name || parsed.appName || ""),
+          String(parsed.user_id || parsed.userId || "guest"),
+          String(parsed.reporter_name || parsed.reporterName || ""),
+          String(parsed.email || ""),
+          String(parsed.reason || "Other"),
+          String(parsed.description || ""),
+          String(parsed.screenshot_url || parsed.screenshotUrl || ""),
+          String(parsed.ip_address || parsed.ipAddress || ""),
+          String(parsed.device || ""),
+          String(parsed.browser || ""),
+          String(parsed.user_agent || parsed.userAgent || parsed.device || ""),
+          String(parsed.app_version || parsed.appVersion || ""),
+          status,
+          createdAtIso,
+          updatedAtIso
+        )
+        .run()
+        .catch(() => {});
+      migratedFraudCount++;
+    }
+    if (migratedFraudCount > 0) {
+      logs.push(`[D1 Migration] Backfilled ${migratedFraudCount} legacy fraud report record(s) into fraud_reports table.`);
+    }
+  } catch (err: any) {
+    logs.push(`[D1 Migration Warning] Fraud report backfill note: ${err?.message || err}`);
+  }
 
   // 6. If apps table is empty and R2 catalog exists, backfill existing records safely via INSERT OR IGNORE
   let restoredFromR2Catalog = 0;
