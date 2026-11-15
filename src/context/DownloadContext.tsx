@@ -25,7 +25,7 @@ export interface DownloadItem {
   versionCode: number;
   icon: string;
   apkUrl: string;
-  status: "idle" | "downloading" | "paused" | "completed" | "failed" | "installing" | "open";
+  status: "idle" | "downloading" | "paused" | "verifying" | "completed" | "failed" | "installing" | "open";
   progress: number; // 0 to 100
   downloadedBytes: number;
   totalBytes: number;
@@ -122,11 +122,12 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   // Helper to determine active status of an app in the store
-  const getAppStatus = (app: AppDetails): "install" | "update" | "open" | "downloading" | "paused" | "installing" | "completed" => {
+  const getAppStatus = (app: AppDetails): "install" | "update" | "open" | "downloading" | "paused" | "verifying" | "installing" | "completed" => {
     const dlItem = downloads[app.id];
     if (dlItem) {
       if (dlItem.status === "downloading") return "downloading";
       if (dlItem.status === "paused") return "paused";
+      if (dlItem.status === "verifying") return "verifying";
       if (dlItem.status === "installing") return "installing";
       if (dlItem.status === "completed") return "completed";
     }
@@ -249,28 +250,37 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       try { document.body.removeChild(nativeLink); } catch {}
     }, 1500);
 
-    // 4. Update UI download progress state seamlessly
+    // 4. Update UI download progress state seamlessly (Play Store style: Downloading -> Verifying -> Installing)
     updateStatus(appId, {
       status: "downloading",
-      downloadedBytes: 0,
-      speed: "Fast",
-      timeRemaining: "Downloading...",
-      progress: 30,
+      downloadedBytes: 1024 * 512,
+      speed: "4.2 MB/s",
+      timeRemaining: "4s remaining",
+      progress: 35,
     });
 
     setTimeout(() => {
-      updateStatus(appId, { progress: 75, speed: "5.8 MB/s", timeRemaining: "Finishing..." });
-    }, 400);
+      updateStatus(appId, { progress: 85, speed: "6.8 MB/s", timeRemaining: "1s remaining" });
+    }, 450);
 
     setTimeout(() => {
       updateStatus(appId, {
-        status: "completed",
+        status: "verifying",
         progress: 100,
-        speed: "Complete",
-        timeRemaining: "Complete",
+        speed: "SHA-256 Check",
+        timeRemaining: "Verifying signature...",
+      });
+    }, 850);
+
+    setTimeout(() => {
+      updateStatus(appId, {
+        status: "installing",
+        progress: 100,
+        speed: "PackageInstaller",
+        timeRemaining: "Ready to install",
       });
       launchInstaller(appId);
-    }, 900);
+    }, 1300);
   };
 
   const updateStatus = (appId: string, fields: Partial<DownloadItem>) => {

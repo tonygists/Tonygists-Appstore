@@ -586,6 +586,15 @@ export default function AppDetailsView({
                      </div>
                    )}
 
+                   {appStatus === "verifying" && (
+                     <button
+                       disabled
+                       className="w-full sm:w-auto px-6 py-3 bg-purple-600/90 text-white rounded-xl text-sm font-black transition-all flex items-center justify-center gap-2 animate-pulse"
+                     >
+                       <ShieldAlert className="h-4 w-4 animate-spin" /> {t("Verifying SHA-256...", "Verifying SHA-256...")}
+                     </button>
+                   )}
+
                    {appStatus === "installing" && (
                      <button
                        onClick={() => launchInstaller(app.id)}
