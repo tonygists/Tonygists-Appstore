@@ -122,6 +122,7 @@ import {
   executeStorageCleanup,
   getStorageCleanupAuditLogs,
   DEFAULT_STORAGE_RETENTION_SETTINGS,
+  getClientAuthHeaders,
   auth
 } from "../firebase";
 import { motion } from "motion/react";
@@ -135,6 +136,9 @@ import {
   getDefaultPermissionsForRole,
   syncPermissionsToLegacy,
   hydrateUserPermissions,
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  hasUserPermission,
   PermissionDefinition
 } from "../lib/permissions";
 
@@ -190,36 +194,43 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     }
   });
 
-  const currentUserProfile = loggedInUserProfile || users.find(u => u.email?.toLowerCase().trim() === emailLower);
-  const isSuperAdmin = currentUserProfile?.role === "super_admin" || emailLower === "tonygiststv@gmail.com" || emailLower === "tonygists@gmail.com";
-  const isSecondaryAdmin = !isSuperAdmin && currentUserProfile?.role === "admin";
+  const matchedUserInList = users.find(u =>
+    (loggedInUserProfile?.uid && u.uid === loggedInUserProfile.uid) ||
+    (emailLower && u.email?.toLowerCase().trim() === emailLower)
+  );
+  const currentUserProfile = (() => {
+    if (!loggedInUserProfile) return matchedUserInList || null;
+    if (!matchedUserInList) return loggedInUserProfile;
+    const tLogged = Date.parse(loggedInUserProfile.updatedAt || "") || 0;
+    const tList = Date.parse(matchedUserInList.updatedAt || "") || 0;
+    return tList > tLogged
+      ? { ...loggedInUserProfile, ...matchedUserInList }
+      : { ...matchedUserInList, ...loggedInUserProfile };
+  })();
+  const effectiveEmail = (currentUserProfile?.email || userEmail || "").toLowerCase().trim();
+  const effectiveRole = isProtectedOwnerEmail(effectiveEmail)
+    ? "super_admin"
+    : normalizeUserRole(currentUserProfile?.role, effectiveEmail);
+  const isSuperAdmin = effectiveRole === "super_admin";
+  const isSecondaryAdmin = !isSuperAdmin && effectiveRole === "admin";
   const isAdmin = isSuperAdmin || isSecondaryAdmin;
-
-  const defaultSecondaryPrivileges: AdminPrivileges = {
-    canPublishApps: true,
-    canEditOtherApps: false, // Default: secondary admins CANNOT edit other people's apps
-    canDeleteApps: false,
-    canManageUsers: false,
-    canManageCoupons: true,
-    canBroadcastNotifications: true,
-    canManagePaymentApis: false,
-    canManageAboutSection: false,
-    canManagePlayStore: false
-  };
-
-  const profilePermissions: any = currentUserProfile?.permissions || {};
-  const profileAdminPrivs: any = currentUserProfile?.adminPrivileges || {};
+  const isDeveloper = effectiveRole === "developer";
+  const can = (permId: string): boolean => isSuperAdmin || hasUserPermission(currentUserProfile, permId);
 
   const userPrivileges: AdminPrivileges = {
-    canPublishApps: profilePermissions.publishApps !== undefined ? profilePermissions.publishApps : (profileAdminPrivs.canPublishApps ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canPublishApps)),
-    canEditOtherApps: profilePermissions.editOtherDevelopersApps !== undefined ? profilePermissions.editOtherDevelopersApps : (profileAdminPrivs.canEditOtherApps ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canEditOtherApps)),
-    canDeleteApps: profilePermissions.deleteApps !== undefined ? profilePermissions.deleteApps : (profileAdminPrivs.canDeleteApps ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canDeleteApps)),
-    canManageUsers: profilePermissions.manageUsersRoles !== undefined ? profilePermissions.manageUsersRoles : (profileAdminPrivs.canManageUsers ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canManageUsers)),
-    canManageCoupons: profilePermissions.generateCoupons !== undefined ? profilePermissions.generateCoupons : (profileAdminPrivs.canManageCoupons ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canManageCoupons)),
-    canBroadcastNotifications: profilePermissions.broadcastPushNotifications !== undefined ? profilePermissions.broadcastPushNotifications : (profileAdminPrivs.canBroadcastNotifications ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canBroadcastNotifications)),
-    canManagePaymentApis: profilePermissions.managePlayStoreSeo !== undefined ? profilePermissions.managePlayStoreSeo : (profileAdminPrivs.canManagePaymentApis ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canManagePaymentApis)),
-    canManageAboutSection: profilePermissions.editAbout !== undefined ? profilePermissions.editAbout : (profileAdminPrivs.canManageAboutSection ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canManageAboutSection)),
-    canManagePlayStore: profilePermissions.managePlayStoreSeo !== undefined ? profilePermissions.managePlayStoreSeo : (profileAdminPrivs.canManagePlayStore ?? (isSuperAdmin ? true : defaultSecondaryPrivileges.canManagePlayStore))
+    canPublishApps: can("apps.create") || can("apps.upload_apk") || can("apps.publish"),
+    canEditOtherApps: can("apps.edit_all"),
+    canDeleteApps: can("apps.delete"),
+    canManageUsers:
+      can("users.view") ||
+      can("users.edit") ||
+      can("users.manage_roles") ||
+      can("users.manage_permissions"),
+    canManageCoupons: can("coupons.manage"),
+    canBroadcastNotifications: can("push_notifications.manage") || can("announcements.manage"),
+    canManagePaymentApis: can("settings.manage"),
+    canManageAboutSection: can("about.manage") || can("settings.manage"),
+    canManagePlayStore: can("settings.seo_manage")
   };
 
   // Apps Search & Filter State
@@ -261,7 +272,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const fetchPublishingDiagnostics = async () => {
     setIsLoadingPublishingDiagnostics(true);
     try {
-      const res = await fetch("/api/admin/publishing/diagnostics");
+      const headers = await getClientAuthHeaders();
+      const res = await fetch("/api/admin/publishing/diagnostics", { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.diagnostics) {
@@ -277,7 +289,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const fetchPublishingAuditLogs = async () => {
     setIsLoadingAuditLogs(true);
     try {
-      const res = await fetch("/api/admin/publishing/audit-logs?limit=25");
+      const headers = await getClientAuthHeaders();
+      const res = await fetch("/api/admin/publishing/audit-logs?limit=25", { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.logs)) {
@@ -295,8 +308,28 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setAdminAppsPage(1);
   }, [appSearchQuery, appCategoryFilter, appStatusFilter, appOwnershipFilter]);
 
-  // Navigation tab (driven by props-based URL routing)
-  const activeTab = (propActiveTab === "dashboard" && !isAdmin) ? "apps-manager" : propActiveTab;
+  const tabVisibility: Record<AdminPanelProps["activeTab"], boolean> = {
+    "dashboard": isAdmin || can("analytics.view_all") || can("analytics.view_own") || can("apps.create") || can("apps.edit_all"),
+    "analytics": can("analytics.view_all") || can("analytics.view_own"),
+    "apps-manager": can("apps.create") || can("apps.edit_all") || can("apps.edit_own") || can("apps.publish") || can("apps.delete") || can("apps.upload_apk") || isAdmin,
+    "add-app": isEditing ? (can("apps.edit_all") || can("apps.edit_own") || can("apps.upload_apk")) : can("apps.create"),
+    "apk-versions": can("apps.upload_apk") || can("apps.manage_versions") || can("apps.manage_releases") || isAdmin,
+    "fraud-reports": isAdmin || can("reviews.moderate") || can("audit_logs.view"),
+    "users": can("users.view") || can("users.edit") || can("users.manage_roles") || can("users.manage_permissions"),
+    "notifications": can("push_notifications.manage") || can("announcements.manage"),
+    "reviews": can("reviews.moderate") || can("reviews.reply"),
+    "about-settings": can("about.manage") || can("settings.manage"),
+    "play-store": can("settings.seo_manage"),
+    "r2-settings": can("storage.cleanup") || can("audit_logs.view") || can("settings.manage") || can("users.manage_roles") || isAdmin,
+    "html-code": can("ads.view") || can("ads.manage") || can("ads.diagnostics")
+  };
+
+  const firstAllowedTab = (
+    Object.keys(tabVisibility).find((k) => tabVisibility[k as AdminPanelProps["activeTab"]]) || "apps-manager"
+  ) as AdminPanelProps["activeTab"];
+
+  // Navigation tab (driven by props-based URL routing, always guarded by canonical permissions)
+  const activeTab = tabVisibility[propActiveTab] ? propActiveTab : firstAllowedTab;
   const setActiveTab = onTabChange;
 
   // Premium Requests & Premium Users State
@@ -558,11 +591,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [confirmDeleteFraudId, setConfirmDeleteFraudId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!tabVisibility["fraud-reports"]) {
+      setFraudReports([]);
+      return;
+    }
     const unsub = subscribeToFraudReports((reports) => {
       setFraudReports(reports);
     });
     return () => unsub();
-  }, []);
+  }, [tabVisibility["fraud-reports"], userEmail, effectiveRole]);
 
   // Play Store & SEO state
   const [playSettings, setPlaySettings] = useState({
@@ -599,7 +636,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const loadHtmlDiagnostics = async () => {
     setIsLoadingDiagnostics(true);
     try {
-      const res = await fetch("/api/html-blocks/diagnostics");
+      const headers = await getClientAuthHeaders();
+      const res = await fetch("/api/html-blocks/diagnostics", { headers });
       if (res.ok) {
         const data = await res.json();
         setHtmlDiagnostics(data);
@@ -733,24 +771,22 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     if (appOwnerId) {
       const ownerProfile = users.find(u => u.uid === appOwnerId);
       const ownerEmail = (ownerProfile?.email || "").toLowerCase().trim();
-      if (ownerProfile?.role === "super_admin" || ownerEmail === "tonygiststv@gmail.com" || ownerEmail === "tonygists@gmail.com") {
+      if (ownerProfile?.role === "super_admin" || isProtectedOwnerEmail(ownerEmail)) {
         isOwnerApp = true;
       }
     }
     if (appCreatedBy && !isOwnerApp) {
       const creatorProfile = users.find(u => u.uid === appCreatedBy);
       const creatorEmail = (creatorProfile?.email || "").toLowerCase().trim();
-      if (creatorProfile?.role === "super_admin" || creatorEmail === "tonygiststv@gmail.com" || creatorEmail === "tonygists@gmail.com") {
+      if (creatorProfile?.role === "super_admin" || isProtectedOwnerEmail(creatorEmail)) {
         isOwnerApp = true;
       }
     }
 
-    // Fallback detection for existing data (like "Honest Creatives" which doesn't have these IDs yet)
+    // Fallback detection for existing store-owned apps
     if (!isOwnerApp) {
       if (
-        appDevEmail === "tonygiststv@gmail.com" ||
-        appDevEmail === "tonygists@gmail.com" ||
-        appDevEmail.includes("tonygists") ||
+        isProtectedOwnerEmail(appDevEmail) ||
         appDevName === "tonygists" ||
         appDevName === "tonygists tv" ||
         appDevName.includes("tonygists") ||
@@ -760,7 +796,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       } else if (appUploadedBy) {
         const u = users.find(x => x.uid === appUploadedBy);
         const uEmail = (u?.email || "").toLowerCase().trim();
-        if (u?.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com") {
+        if (u?.role === "super_admin" || isProtectedOwnerEmail(uEmail)) {
           isOwnerApp = true;
         }
       }
@@ -787,20 +823,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     return { isMine, isOtherAdmin, isOwnerApp };
   }
 
-  function checkAppEditPermission(app: AppDetails): { canEdit: boolean; canDelete: boolean; isOwner: boolean } {
+  function checkAppEditPermission(app: AppDetails): { canEdit: boolean; canDelete: boolean; canPublish: boolean; isOwner: boolean } {
     if (isSuperAdmin) {
-      return { canEdit: true, canDelete: true, isOwner: true };
+      return { canEdit: true, canDelete: true, canPublish: true, isOwner: true };
     }
 
-    const { isMine, isOwnerApp } = checkAppOwnership(app);
+    const { isMine } = checkAppOwnership(app);
+    const canEdit = can("apps.edit_all") || (isMine && can("apps.edit_own"));
+    const canDelete = can("apps.delete") && (isMine || can("apps.edit_all") || isAdmin);
+    const canPublish = can("apps.publish") && (isMine || can("apps.edit_all") || isAdmin);
 
-    if (isSecondaryAdmin) {
-      const canEdit = isMine || isOwnerApp || userPrivileges.canEditOtherApps;
-      const canDelete = userPrivileges.canDeleteApps;
-      return { canEdit, canDelete, isOwner: isMine };
-    }
-
-    return { canEdit: false, canDelete: false, isOwner: false };
+    return { canEdit, canDelete, canPublish, isOwner: isMine };
   }
 
   // Admin Review Writing States
@@ -813,8 +846,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const loadR2ReviewDiagnostics = async () => {
     setIsLoadingR2Diagnostics(true);
     try {
+      const headers = await getClientAuthHeaders();
       const res = await fetch("/api/admin/diagnostics/r2-and-reviews", {
-        headers: { "x-user-email": userEmail }
+        headers
       });
       if (res.ok) {
         const data = await res.json();
@@ -831,9 +865,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     if (!confirm("Run verified Cloudflare R2 migration check across all apps?")) return;
     setIsBatchMigratingApks(true);
     try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
       const res = await fetch("/api/admin/r2/migrate-all-apks", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-user-email": userEmail }
+        headers
       });
       const data = await res.json();
       if (data.success) {
@@ -979,9 +1014,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     try {
       const hash = await computeSha256(file);
       if (!hash) return null;
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
       const res = await fetch("/api/admin/assets/check-duplicate", {
         method: "POST",
         headers,
@@ -1061,9 +1094,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setIsVerifyingDriveApk(true);
     setDriveVerificationResult(null);
     try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
       const res = await fetch("/api/drive/verify-apk", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ fileId: cleanId, driveUrl: rawInput })
       });
       const data = await res.json();
@@ -1118,9 +1152,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       setApkSize("Detecting APK size...");
 
       try {
+        const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
         const res = await fetch("/api/drive/verify-apk", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ fileId: cleanId, driveUrl: rawInput })
         });
         const data = await res.json();
@@ -1481,7 +1516,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
   useEffect(() => {
     try {
-      localStorage.setItem("admin_logged_in", "true");
+      if (isAdmin) {
+        localStorage.setItem("admin_logged_in", "true");
+      } else {
+        localStorage.removeItem("admin_logged_in");
+      }
     } catch {}
     loadData();
     
@@ -1490,7 +1529,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       loadData(true);
     }, 30000);
     return () => clearInterval(interval);
-  }, [userEmail, isAdmin]);
+  }, [userEmail, effectiveRole, isAdmin, currentUserProfile?.updatedAt]);
 
   async function loadData(silent: boolean = false) {
     let isFresh = false;
@@ -1518,16 +1557,23 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       setLoading(false);
     }, 10000);
 
+    const canFetchUsers = isAdmin || tabVisibility["users"];
+    const canFetchSales = isAdmin || tabVisibility["analytics"] || tabVisibility["dashboard"] || tabVisibility["users"];
+    const canFetchSettings = isAdmin || can("settings.manage");
+    const canFetchAbout = isAdmin || tabVisibility["about-settings"];
+    const canFetchHtml = isAdmin || tabVisibility["html-code"];
+    const canFetchReviews = isAdmin || tabVisibility["reviews"];
+
     try {
-      // 1. Parallel loading via Promise.all()
+      // 1. Parallel loading via Promise.all() gated by user permissions
       const [allApps, allUsers, salesAndDownloads, pSettings, aInfo, pReqs, allHtmlBlocks] = await Promise.all([
         getApps(true, true),
-        isAdmin ? getAllUsers() : Promise.resolve([]),
-        isAdmin ? getSalesAndDownloads() : Promise.resolve({ sales: [], downloads: [] }),
-        isAdmin ? getPaymentSettings().catch(() => ({} as PaymentGatewaySettings)) : Promise.resolve({} as PaymentGatewaySettings),
-        isAdmin ? getAboutInfo().catch(() => DEFAULT_ABOUT_INFO) : Promise.resolve(DEFAULT_ABOUT_INFO),
-        isAdmin ? getPremiumRequests().catch(() => []) : Promise.resolve([]),
-        isAdmin ? getHtmlBlocks().catch(() => []) : Promise.resolve([])
+        canFetchUsers ? getAllUsers(true) : Promise.resolve([]),
+        canFetchSales ? getSalesAndDownloads() : Promise.resolve({ sales: [], downloads: [] }),
+        canFetchSettings ? getPaymentSettings().catch(() => ({} as PaymentGatewaySettings)) : Promise.resolve({} as PaymentGatewaySettings),
+        canFetchAbout ? getAboutInfo().catch(() => DEFAULT_ABOUT_INFO) : Promise.resolve(DEFAULT_ABOUT_INFO),
+        canFetchSettings ? getPremiumRequests().catch(() => []) : Promise.resolve([]),
+        canFetchHtml ? getHtmlBlocks().catch(() => []) : Promise.resolve([])
       ]);
 
       if (syncTimeoutTriggered) {
@@ -1536,8 +1582,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
       // Update states
       setApps(allApps);
-      if (isAdmin) {
-        // Sync premium status between requests and user list
+      if (canFetchUsers) {
         const syncedUsers = allUsers.map(u => {
           const approvedReq = pReqs.find(r => r.userId === u.uid && r.status === "approved");
           const revokedReq = pReqs.find(r => r.userId === u.uid && r.status === "revoked");
@@ -1546,17 +1591,25 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           return u;
         });
         setUsers(syncedUsers);
+        localStorage.setItem("admin_users_cache", JSON.stringify(syncedUsers));
+      }
+      if (canFetchSales) {
         setSales(salesAndDownloads.sales);
         setDownloads(salesAndDownloads.downloads);
+        localStorage.setItem("admin_sales_cache", JSON.stringify(salesAndDownloads.sales));
+        localStorage.setItem("admin_downloads_cache", JSON.stringify(salesAndDownloads.downloads));
+      }
+      if (canFetchSettings) {
         setPaymentSettings(pSettings);
         setPremiumRequests(pReqs);
-        if (aInfo) setAboutInfo(aInfo);
-        if (allHtmlBlocks) {
-          setHtmlBlocks(allHtmlBlocks);
-          localStorage.setItem("html_blocks_cache", JSON.stringify(allHtmlBlocks));
-        }
+      }
+      if (canFetchAbout && aInfo) setAboutInfo(aInfo);
+      if (canFetchHtml && allHtmlBlocks) {
+        setHtmlBlocks(allHtmlBlocks);
+        localStorage.setItem("html_blocks_cache", JSON.stringify(allHtmlBlocks));
+      }
 
-        // Fetch reviews in parallel to optimize
+      if (canFetchReviews) {
         const rMap: Record<string, Review[]> = {};
         await Promise.all(
           allApps.map(async (appItem) => {
@@ -1574,11 +1627,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
       // Cache elements
       localStorage.setItem("admin_apps_cache", JSON.stringify(allApps));
-      if (isAdmin) {
-        localStorage.setItem("admin_users_cache", JSON.stringify(allUsers));
-        localStorage.setItem("admin_sales_cache", JSON.stringify(salesAndDownloads.sales));
-        localStorage.setItem("admin_downloads_cache", JSON.stringify(salesAndDownloads.downloads));
-      }
       localStorage.setItem("admin_dashboard_cache_time", Date.now().toString());
 
       setSyncStatus(null);
@@ -1627,11 +1675,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     }
     setIsRestoringVersion(true);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json"
-      };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/apk-versions/restore", {
         method: "POST",
@@ -1656,9 +1700,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const fetchDeletedApps = async () => {
     setIsFetchingDeletedApps(true);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch("/api/admin/apps/deleted", { headers });
       const data = await res.json();
@@ -1676,9 +1718,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/admin/apps/restore", {
         method: "POST",
@@ -1707,9 +1747,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/admin/apps/delete-permanent", {
         method: "POST",
@@ -1734,9 +1772,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const fetchRecoveryList = async () => {
     setIsFetchingRecovery(true);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch("/api/admin/r2/asset-recovery/list", { headers });
       const data = await res.json();
@@ -1755,9 +1791,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/admin/r2/asset-recovery/recover-metadata", {
         method: "POST",
@@ -1789,9 +1823,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/admin/apps/migrate-all", {
         method: "POST",
@@ -1818,9 +1850,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setIsFetchingBackups(true);
     setAppBackups([]);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch(`/api/apps/${appId}/backups`, { headers });
       const data = await res.json();
@@ -1841,9 +1871,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch(`/api/apps/${appId}/backups/${backupId}/restore`, {
         method: "POST",
@@ -1867,9 +1895,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   // --- CLOUDFLARE R2 HELPERS ---
   const fetchR2Status = async () => {
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch("/api/admin/r2/status", { headers });
       const text = await res.text();
@@ -1887,7 +1913,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const fetchR2Analytics = async () => {
     setIsFetchingAnalytics(true);
     try {
-      const res = await fetch("/api/analytics/stats");
+      const headers = await getClientAuthHeaders();
+      const res = await fetch("/api/analytics/stats", { headers });
       if (res.ok) {
         const data = await res.json();
         setR2Analytics(data);
@@ -1904,9 +1931,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch("/api/admin/users/migrate-to-r2", {
         method: "POST",
@@ -1919,6 +1944,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         // Refresh users list
         const updatedUsers = await getAllUsers(true);
         setUsers(updatedUsers);
+        localStorage.setItem("admin_users_cache", JSON.stringify(updatedUsers));
       } else {
         setErrorMsg(data.message || "Failed to migrate users to R2.");
       }
@@ -1934,9 +1960,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch("/api/admin/r2/test", {
         method: "POST",
@@ -1967,9 +1991,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = {};
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders();
 
       const res = await fetch(`/api/admin/apps/${appId}/migrate`, {
         method: "POST",
@@ -2027,9 +2049,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setSuccessMsg(null);
 
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch(`/api/admin/apps/${appId}/delete-r2-asset`, {
         method: "POST",
@@ -2437,7 +2457,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   };
 
   const handleTogglePermission = (permId: string) => {
-    const isOwner = (editEmail || "").toLowerCase().trim() === "tonygiststv@gmail.com";
+    const isOwner = isProtectedOwnerEmail(editEmail);
     if (isOwner && editRole === "super_admin") {
       return; // Store owner root permissions are preserved
     }
@@ -2460,9 +2480,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   };
 
   const handleClearAllPermissions = () => {
-    const isOwner = (editEmail || "").toLowerCase().trim() === "tonygiststv@gmail.com";
+    const isOwner = isProtectedOwnerEmail(editEmail);
     if (isOwner) {
-      alert("Designated Store Owner (tonygiststv@gmail.com) permissions cannot be cleared.");
+      setErrorMsg("Designated Store Owner (tonygiststv@gmail.com) permissions cannot be cleared.");
       return;
     }
     const allFalse: Record<string, boolean> = {};
@@ -2490,34 +2510,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setSuccessMsg(null);
     setErrorMsg(null);
     try {
-      // 1. Get current user's ID Token and credentials to authenticate the request
-      let idToken = "";
       const currentUser = auth.currentUser;
+      // Force refresh token before submitting role/permission mutation
       if (currentUser) {
         try {
-          idToken = await currentUser.getIdToken(true);
+          await currentUser.getIdToken(true);
         } catch {}
       }
 
-      const activeEmail = (currentUser?.email || userEmail || loggedInUserProfile?.email || "").toLowerCase().trim();
-      const activeUid = (currentUser?.uid || loggedInUserProfile?.uid || "").trim();
-
       // Synchronize both canonical dot-notation permissions map and legacy flags
       const synced = syncPermissionsToLegacy(editPermissions);
-
-      // 2. Call the secure backend endpoint
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json"
-      };
-      if (idToken) {
-        headers["Authorization"] = `Bearer ${idToken}`;
-      }
-      if (activeEmail) {
-        headers["x-user-email"] = activeEmail;
-      }
-      if (activeUid) {
-        headers["x-user-uid"] = activeUid;
-      }
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
       const response = await fetch("/api/auth/update-role", {
         method: "POST",
@@ -2537,7 +2540,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         throw new Error(resJson.message || "Failed to save user role on server.");
       }
 
-      // 3. Update optional additional fields in Firestore profile
+      // Persist/sync authoritative profile response
       const updated = resJson.profile || await updateUserProfile(editingUser.uid, {
         displayName: editDisplayName,
         email: editEmail,
@@ -2547,14 +2550,35 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       });
 
       if (updated) {
-        // 4. Force refresh session cache for current user if modifying own account
+        // Cache authoritative profile locally and notify all dashboards
+        try {
+          localStorage.setItem(`profile_${editingUser.uid}`, JSON.stringify(updated));
+        } catch {}
+
         if (currentUser && currentUser.uid === editingUser.uid) {
-          console.log("Saving changes to own account. Force refreshing auth token...");
-          await currentUser.getIdToken(true);
+          try {
+            await currentUser.getIdToken(true);
+          } catch {}
         }
 
-        setUsers(prev => prev.map(u => u.uid === editingUser.uid ? { ...u, ...updated } : u));
-        setSuccessMsg(`User profile updated successfully with role: ${editRole}. Privileges are persisted to Cloudflare R2.`);
+        const freshUsers = await getAllUsers(true).catch(() => null);
+        if (Array.isArray(freshUsers) && freshUsers.length > 0) {
+          const mergedUsers = freshUsers.map(u => u.uid === editingUser.uid ? { ...u, ...updated } : u);
+          setUsers(mergedUsers);
+          localStorage.setItem("admin_users_cache", JSON.stringify(mergedUsers));
+        } else {
+          setUsers(prev => {
+            const next = prev.map(u => u.uid === editingUser.uid ? { ...u, ...updated } : u);
+            localStorage.setItem("admin_users_cache", JSON.stringify(next));
+            return next;
+          });
+        }
+
+        window.dispatchEvent(new CustomEvent("tonygists_profile_updated", {
+          detail: { uid: editingUser.uid, profile: updated }
+        }));
+
+        setSuccessMsg(`User profile updated successfully with role: ${updated.role || editRole}. Authoritative permissions persisted.`);
         setEditingUser(null);
       } else {
         setErrorMsg("Failed to update user profile details.");
@@ -2670,9 +2694,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   async function handleUpdateStatus(id: string, status: "published" | "unpublished" | "suspended") {
     const targetApp = apps.find(a => a.id === id);
     if (targetApp) {
-      const { canEdit } = checkAppEditPermission(targetApp);
-      if (!canEdit) {
-        setErrorMsg(`Permission Denied: You do not have permission to modify status for "${targetApp.name}".`);
+      const { canPublish } = checkAppEditPermission(targetApp);
+      if (!canPublish) {
+        setErrorMsg(`Permission Denied: You do not have permission to change publish status for "${targetApp.name}".`);
         return;
       }
     }
@@ -2872,8 +2896,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         try {
           const formData = new FormData();
           formData.append("apk", file);
+          const extractHeaders = await getClientAuthHeaders();
           const response = await fetch("/api/apk/extract", {
             method: "POST",
+            headers: extractHeaders,
             body: formData
           });
           const ct = (response.headers.get("content-type") || "").toLowerCase();
@@ -3564,9 +3590,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       // 6. Delete old replaced R2 objects if successful
       if (isEditing && existingApp) {
         try {
-          const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-          const headers: Record<string, string> = { "Content-Type": "application/json" };
-          if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+          const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
           const callDeleteR2 = async (type: string, key: string) => {
             if (!key) return;
@@ -3745,7 +3769,13 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       <div className="bg-gradient-to-r from-slate-900 to-indigo-950 rounded-3xl p-6 text-white flex flex-col md:flex-row items-center justify-between gap-4 shadow-lg" id="admin-banner">
         <div className="space-y-1 text-center md:text-left">
           <span className="text-xs font-bold text-indigo-400 uppercase tracking-widest">
-            {isAdmin ? t("Verified Store Administrator", "Verified Store Administrator") : t("Developer Console", "Developer Console")}
+            {isSuperAdmin
+              ? t("Super Admin Console", "Super Admin Console")
+              : isAdmin
+              ? t("Verified Store Administrator", "Verified Store Administrator")
+              : isDeveloper
+              ? t("Developer Console", "Developer Console")
+              : t("Staff Console", "Staff Console")}
           </span>
           <h1 className="text-2xl font-black tracking-tight flex items-center gap-2 justify-center md:justify-start">
             {isAdmin ? t("Tonygists Market Manager", "Tonygists Market Manager") : t("Tonygists Publisher Hub", "Tonygists Publisher Hub")}
@@ -3760,19 +3790,19 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         {/* Navigation Tabs inside banner */}
         <div className="flex flex-wrap gap-2 justify-center" id="admin-tabs">
           {[
-            { id: "dashboard", label: t("Dashboard", "Dashboard"), icon: TrendingUp, show: isAdmin },
-            { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: isAdmin, count: r2Analytics?.realtimeActiveVisitors || 0 },
-            { id: "apps-manager", label: t("Manage Apps", "Manage Apps"), icon: Grid, show: true },
-            { id: "add-app", label: isEditing ? t("Edit App", "Edit App") : t("Publish App", "Publish App"), icon: FolderPlus, show: userPrivileges.canPublishApps },
-            { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: true },
-            { id: "fraud-reports", label: t("Fraud Reports", "Fraud Reports"), icon: ShieldAlert, show: isAdmin, count: fraudReports.filter(r => r.status === "Pending").length },
-            { id: "users", label: t("Store Users", "Store Users"), icon: User, show: userPrivileges.canManageUsers },
-            { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: userPrivileges.canBroadcastNotifications },
-            { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: isAdmin },
-            { id: "about-settings", label: t("About Section", "About Section"), icon: Info, show: userPrivileges.canManageAboutSection },
-            { id: "play-store", label: t("Google Play & SEO", "Google Play & SEO"), icon: Smartphone, show: userPrivileges.canManagePlayStore },
-            { id: "r2-settings", label: t("Cloudflare R2", "Cloudflare R2"), icon: HardDrive, show: isAdmin },
-            { id: "html-code", label: t("HTML CODE", "HTML CODE"), icon: Code, show: isAdmin }
+            { id: "dashboard", label: t("Dashboard", "Dashboard"), icon: TrendingUp, show: tabVisibility["dashboard"] },
+            { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: tabVisibility["analytics"], count: r2Analytics?.realtimeActiveVisitors || 0 },
+            { id: "apps-manager", label: t("Manage Apps", "Manage Apps"), icon: Grid, show: tabVisibility["apps-manager"] },
+            { id: "add-app", label: isEditing ? t("Edit App", "Edit App") : t("Publish App", "Publish App"), icon: FolderPlus, show: tabVisibility["add-app"] },
+            { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: tabVisibility["apk-versions"] },
+            { id: "fraud-reports", label: t("Fraud Reports", "Fraud Reports"), icon: ShieldAlert, show: tabVisibility["fraud-reports"], count: fraudReports.filter(r => r.status === "Pending").length },
+            { id: "users", label: t("Store Users", "Store Users"), icon: User, show: tabVisibility["users"] },
+            { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: tabVisibility["notifications"] },
+            { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: tabVisibility["reviews"] },
+            { id: "about-settings", label: t("About Section", "About Section"), icon: Info, show: tabVisibility["about-settings"] },
+            { id: "play-store", label: t("Google Play & SEO", "Google Play & SEO"), icon: Smartphone, show: tabVisibility["play-store"] },
+            { id: "r2-settings", label: t("Cloudflare R2", "Cloudflare R2"), icon: HardDrive, show: tabVisibility["r2-settings"] },
+            { id: "html-code", label: t("HTML CODE", "HTML CODE"), icon: Code, show: tabVisibility["html-code"] }
           ].filter(tItem => tItem.show).map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -3816,17 +3846,18 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                 )}
                 {/* Options overlay on hover */}
                 <span className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-1 bg-indigo-950/95 dark:bg-slate-900/95 p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-25 shadow-sm border border-slate-700/35">
-                  <span
+                  <a
+                    href={tabRoute}
+                    target="_blank"
+                    rel="noreferrer"
                     title="Open in New Tab"
                     onClick={(e) => {
                       e.stopPropagation();
-                      e.preventDefault();
-                      window.open(tabRoute, "_blank");
                     }}
                     className="p-1 hover:bg-indigo-850/40 text-slate-300 hover:text-white rounded transition-colors cursor-pointer"
                   >
                     <ExternalLink className="h-3 w-3" />
-                  </span>
+                  </a>
                   <span
                     title="Copy Link"
                     onClick={(e) => {
@@ -3855,7 +3886,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
       {/* Breadcrumbs Navigation */}
       <nav className="flex items-center gap-2 px-4 py-2 bg-slate-50 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400" aria-label="Breadcrumb" id="admin-breadcrumbs">
-        <span className="hover:text-indigo-650 dark:hover:text-indigo-400 transition-colors cursor-pointer" onClick={() => setActiveTab("dashboard")}>
+        <span className="hover:text-indigo-650 dark:hover:text-indigo-400 transition-colors cursor-pointer" onClick={() => setActiveTab(firstAllowedTab)}>
           Admin Console
         </span>
         <span className="text-slate-300 dark:text-slate-700">/</span>
@@ -4022,7 +4053,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         <div className="grid grid-cols-1 gap-6" id="admin-main-grid">
           
           {/* DASHBOARD TAB */}
-          {activeTab === "dashboard" && (
+          {activeTab === "dashboard" && tabVisibility["dashboard"] && (
             <div className="space-y-6" id="admin-dashboard-view">
               {/* Bento Stats */}
               <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4" id="stats-bento">
@@ -4206,7 +4237,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
               </div>
 
               {/* ADMIN RECOVERY DIAGNOSTIC VIEW */}
-              {isAdmin && (
+              {(isAdmin || can("audit_logs.view") || can("settings.manage")) && (
                 <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-6" id="admin-recovery-diagnostics">
                   <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4">
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
@@ -4350,7 +4381,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
               )}
 
               {/* PERMANENT PUBLISHING DIAGNOSTICS & AUDIT LOG VIEW */}
-              {isAdmin && (
+              {(isAdmin || can("audit_logs.view") || can("settings.manage")) && (
                 <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-6" id="publishing-diagnostics-card">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
                     <div>
@@ -4514,7 +4545,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* FRAUD REPORTS TAB */}
-          {activeTab === "fraud-reports" && (() => {
+          {activeTab === "fraud-reports" && tabVisibility["fraud-reports"] && (() => {
             const filteredFraudReports = fraudReports.filter((report) => {
               if (fraudStatusFilter !== "ALL" && report.status !== fraudStatusFilter) return false;
               if (fraudSearchQuery.trim()) {
@@ -4665,7 +4696,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                       View
                                     </button>
                                     
-                                    {report.status !== "Resolved" && (
+                                    {(isAdmin || can("reviews.moderate")) && report.status !== "Resolved" && (
                                       <button
                                         type="button"
                                         onClick={async () => {
@@ -4690,41 +4721,43 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                       </button>
                                     )}
 
-                                    {confirmDeleteFraudId === report.id ? (
-                                      <div className="flex items-center gap-1">
+                                    {(isAdmin || can("reviews.moderate")) && (
+                                      confirmDeleteFraudId === report.id ? (
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              try {
+                                                await deleteFraudReport(report.id);
+                                                setFraudReports((prev) => prev.filter((item) => item.id !== report.id));
+                                                setConfirmDeleteFraudId(null);
+                                                setSuccessMsg(`Report #${report.id} removed.`);
+                                              } catch (err: any) {
+                                                setErrorMsg(err?.message || "Failed to delete report.");
+                                              }
+                                            }}
+                                            className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                                          >
+                                            Confirm
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteFraudId(null)}
+                                            className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-bold cursor-pointer"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      ) : (
                                         <button
                                           type="button"
-                                          onClick={async () => {
-                                            try {
-                                              await deleteFraudReport(report.id);
-                                              setFraudReports((prev) => prev.filter((item) => item.id !== report.id));
-                                              setConfirmDeleteFraudId(null);
-                                              setSuccessMsg(`Report #${report.id} removed.`);
-                                            } catch (err: any) {
-                                              setErrorMsg(err?.message || "Failed to delete report.");
-                                            }
-                                          }}
-                                          className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                                          onClick={() => setConfirmDeleteFraudId(report.id)}
+                                          className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-400 text-[11px] font-bold transition-all cursor-pointer"
+                                          title="Delete Report"
                                         >
-                                          Confirm
+                                          <Trash2 className="h-3.5 w-3.5" />
                                         </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => setConfirmDeleteFraudId(null)}
-                                          className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-bold cursor-pointer"
-                                        >
-                                          Cancel
-                                        </button>
-                                      </div>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDeleteFraudId(report.id)}
-                                        className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-400 text-[11px] font-bold transition-all cursor-pointer"
-                                        title="Delete Report"
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                      </button>
+                                      )
                                     )}
                                   </div>
                                 </td>
@@ -4741,7 +4774,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           })()}
 
           {/* STORE ANALYTICS TAB */}
-          {activeTab === "analytics" && isAdmin && (
+          {activeTab === "analytics" && tabVisibility["analytics"] && (
             <div className="animate-fade-in" id="admin-analytics-view">
               <AnalyticsDashboard userEmail={userEmail} apps={apps} />
             </div>
@@ -4808,7 +4841,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <p className="text-xs text-slate-500">Edit, update, search, and manage your published applications and APK binaries below.</p>
                   </div>
                   <div className="flex flex-wrap gap-2 self-start">
-                    {userPrivileges.canPublishApps && (
+                    {can("apps.create") && (
                       <button
                         onClick={startAddApp}
                         className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all flex items-center gap-1.5"
@@ -4817,7 +4850,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         Publish New APK
                       </button>
                     )}
-                    {isAdmin && (
+                    {(can("settings.manage") || can("apps.edit_all")) && (
                       <>
                         <button
                           onClick={handleExportMetadata}
@@ -4968,7 +5001,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   <div className="space-y-4" id="apps-manager-list-container">
                     <div className="grid grid-cols-1 gap-4" id="apps-manager-list">
                       {paginatedAdminApps.map((app) => {
-                        const { canEdit, canDelete, isOwner } = checkAppEditPermission(app);
+                        const { canEdit, canDelete, canPublish, isOwner } = checkAppEditPermission(app);
 
                       return (
                         <div
@@ -5058,7 +5091,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             )}
 
                             {/* MIGRATE TO R2 BUTTON */}
-                            {canEdit && !app.apkObjectKey && app.storageType !== "r2" && (app.apkUrl || app.googleDriveFileId) && (
+                            {canEdit && can("apps.upload_apk") && !app.apkObjectKey && app.storageType !== "r2" && (app.apkUrl || app.googleDriveFileId) && (
                               <button
                                 onClick={() => handleMigrateToR2(app.id)}
                                 disabled={isMigratingToR2}
@@ -5099,15 +5132,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             {(app.status === "unpublished" || app.status === "suspended" || app.status === "draft" || !app.published) && (
                               <button
                                 onClick={() => {
-                                  if (!canEdit) {
+                                  if (!canPublish) {
                                     setErrorMsg(`Permission Denied: You do not have permission to publish "${app.name}".`);
                                     return;
                                   }
                                   handleUpdateStatus(app.id, "published");
                                 }}
-                                disabled={isPublishing || !canEdit}
+                                disabled={isPublishing || !canPublish}
                                 className={`px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 ${
-                                  canEdit
+                                  canPublish
                                     ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-600 dark:bg-emerald-950/20 dark:hover:bg-emerald-900/30"
                                     : "bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed opacity-60"
                                 }`}
@@ -5120,15 +5153,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             {((app.status === "published" || app.published) && app.status !== "unpublished" && app.status !== "suspended") && (
                               <button
                                 onClick={() => {
-                                  if (!canEdit) {
+                                  if (!canPublish) {
                                     setErrorMsg(`Permission Denied: You do not have permission to unpublish "${app.name}".`);
                                     return;
                                   }
                                   handleUpdateStatus(app.id, "unpublished");
                                 }}
-                                disabled={isPublishing || !canEdit}
+                                disabled={isPublishing || !canPublish}
                                 className={`px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 ${
-                                  canEdit
+                                  canPublish
                                     ? "bg-amber-50 hover:bg-amber-100 text-amber-600 dark:bg-amber-950/20 dark:hover:bg-amber-900/30"
                                     : "bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed opacity-60"
                                 }`}
@@ -5141,15 +5174,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             {app.status !== "suspended" && (
                               <button
                                 onClick={() => {
-                                  if (!canEdit) {
+                                  if (!canPublish) {
                                     setErrorMsg(`Permission Denied: You do not have permission to suspend "${app.name}".`);
                                     return;
                                   }
                                   handleUpdateStatus(app.id, "suspended");
                                 }}
-                                disabled={isPublishing || !canEdit}
+                                disabled={isPublishing || !canPublish}
                                 className={`px-3 py-2 rounded-xl text-xs font-bold transition-all active:scale-95 ${
-                                  canEdit
+                                  canPublish
                                     ? "bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/10 dark:hover:bg-rose-900/20"
                                     : "bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed opacity-60"
                                 }`}
@@ -5253,7 +5286,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           })()}
 
           {/* STORE USERS TAB */}
-          {activeTab === "users" && (
+          {activeTab === "users" && tabVisibility["users"] && (
             <div className="space-y-6 animate-fade-in" id="store-users-view">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
@@ -5265,14 +5298,16 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <HardDrive className="h-3.5 w-3.5" />
                     Cloudflare R2 Primary User DB Active
                   </span>
-                  <button
-                    onClick={handleMigrateUsersToR2}
-                    disabled={isMigratingUsers}
-                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    {isMigratingUsers ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                    Verify R2 Sync
-                  </button>
+                  {(can("users.manage_roles") || can("settings.manage") || isAdmin) && (
+                    <button
+                      onClick={handleMigrateUsersToR2}
+                      disabled={isMigratingUsers}
+                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      {isMigratingUsers ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                      Verify R2 Sync
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -5322,7 +5357,12 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                   Super Admin
                                 </span>
                               )}
-                              {(u.role !== "admin" && u.role !== "super_admin") && (
+                              {u.role === "developer" && (
+                                <span className="px-1.5 py-0.5 rounded text-[8px] font-black bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">
+                                  Developer
+                                </span>
+                              )}
+                              {(u.role !== "admin" && u.role !== "super_admin" && u.role !== "developer") && (
                                 <span className="px-1.5 py-0.5 rounded text-[8px] font-black bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                                   User
                                 </span>
@@ -5411,20 +5451,24 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           >
                             {isExpanded ? "Hide Details" : "View Details"}
                           </button>
-                          <button
-                            onClick={() => handleEditUserClick(u)}
-                            className="flex-1 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 dark:bg-indigo-950/20 dark:hover:bg-indigo-900/30 text-[10px] font-bold transition-all active:scale-95"
-                            id={`user-edit-${u.uid}`}
-                          >
-                            Edit Profile
-                          </button>
-                          <button
-                            onClick={() => handleDeleteUserClick(u.uid)}
-                            className="flex-1 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/20 dark:hover:bg-rose-900/30 text-[10px] font-bold transition-all active:scale-95"
-                            id={`user-delete-${u.uid}`}
-                          >
-                            Delete
-                          </button>
+                          {(can("users.edit") || can("users.manage_roles") || can("users.manage_permissions")) && (
+                            <button
+                              onClick={() => handleEditUserClick(u)}
+                              className="flex-1 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 dark:bg-indigo-950/20 dark:hover:bg-indigo-900/30 text-[10px] font-bold transition-all active:scale-95"
+                              id={`user-edit-${u.uid}`}
+                            >
+                              Edit Profile
+                            </button>
+                          )}
+                          {(can("users.manage_roles") || isSuperAdmin) && !isProtectedOwnerEmail(u.email) && (
+                            <button
+                              onClick={() => handleDeleteUserClick(u.uid)}
+                              className="flex-1 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/20 dark:hover:bg-rose-900/30 text-[10px] font-bold transition-all active:scale-95"
+                              id={`user-delete-${u.uid}`}
+                            >
+                              Delete
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -5434,7 +5478,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
               {/* EDIT USER MODAL */}
               {editingUser && (() => {
-                const isOwnerAccount = (editEmail || "").toLowerCase().trim() === "tonygiststv@gmail.com";
+                const isOwnerAccount = isProtectedOwnerEmail(editEmail);
                 const filteredPermissions = ALL_PERMISSIONS.filter((perm) => {
                   const matchesCategory = permissionCategoryFilter === "all" || perm.category === permissionCategoryFilter;
                   const matchesSearch = !permissionSearchQuery.trim() || 
@@ -5513,14 +5557,16 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             <select
                               value={editRole}
                               onChange={(e) => handleRoleChange(e.target.value as "admin" | "user" | "super_admin" | "developer")}
-                              disabled={isOwnerAccount}
-                              className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-hidden focus:border-indigo-500 font-bold"
+                              disabled={isOwnerAccount || !can("users.manage_roles")}
+                              className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-hidden focus:border-indigo-500 font-bold disabled:opacity-60"
                               id="edit-user-role"
                             >
                               <option value="user">User (Standard Marketplace)</option>
                               <option value="developer">Developer (App Submissions & APKs)</option>
                               <option value="admin">Admin (Store Operations & Moderation)</option>
-                              <option value="super_admin">Super Admin (Root Privileges)</option>
+                              {(isSuperAdmin || editRole === "super_admin") && (
+                                <option value="super_admin">Super Admin (Root Privileges)</option>
+                              )}
                             </select>
                           </div>
                         </div>
@@ -5548,14 +5594,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               <button
                                 type="button"
                                 onClick={handleSelectAllPermissions}
-                                className="px-2.5 py-1 text-[10px] font-bold rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900 text-indigo-600 dark:text-indigo-300 transition-colors"
+                                disabled={!can("users.manage_permissions") || (isOwnerAccount && editRole === "super_admin")}
+                                className="px-2.5 py-1 text-[10px] font-bold rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900 text-indigo-600 dark:text-indigo-300 transition-colors disabled:opacity-50"
                               >
                                 Select All
                               </button>
                               <button
                                 type="button"
                                 onClick={handleClearAllPermissions}
-                                disabled={isOwnerAccount}
+                                disabled={isOwnerAccount || !can("users.manage_permissions")}
                                 className="px-2.5 py-1 text-[10px] font-bold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors disabled:opacity-50"
                               >
                                 Clear All
@@ -5563,7 +5610,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               <button
                                 type="button"
                                 onClick={handleRestoreDefaultPermissions}
-                                className="px-2.5 py-1 text-[10px] font-bold rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 transition-colors"
+                                disabled={!can("users.manage_permissions") || (isOwnerAccount && editRole === "super_admin")}
+                                className="px-2.5 py-1 text-[10px] font-bold rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 transition-colors disabled:opacity-50"
                               >
                                 Restore Defaults
                               </button>
@@ -5634,8 +5682,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     type="checkbox"
                                     checked={isChecked}
                                     onChange={() => handleTogglePermission(perm.id)}
-                                    disabled={isOwnerAccount && editRole === "super_admin"}
-                                    className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                                    disabled={!can("users.manage_permissions") || (isOwnerAccount && editRole === "super_admin")}
+                                    className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0 disabled:opacity-50"
                                   />
                                   <div className="flex-1 min-w-0">
                                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -5672,7 +5720,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           </button>
                           <button
                             type="submit"
-                            disabled={isSavingUser}
+                            disabled={isSavingUser || !(can("users.edit") || can("users.manage_roles") || can("users.manage_permissions"))}
                             className="flex-1 py-2 text-xs rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold transition-all disabled:opacity-50 shadow-md flex items-center justify-center gap-2"
                             id="save-user-btn"
                           >
@@ -5744,7 +5792,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* ADD APP TAB */}
-          {activeTab === "add-app" && (
+          {activeTab === "add-app" && tabVisibility["add-app"] && (
             <div className="space-y-6" id="add-app-tab-container">
               {/* Unique Published App URL Card */}
               {publishedAppLink && (
@@ -7323,7 +7371,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     type="button"
                     onClick={() => {
                       startAddApp(); // resets form fields
-                      setActiveTab(isAdmin ? "dashboard" : "apps-manager"); // returns to manager/dashboard
+                      setActiveTab(tabVisibility["dashboard"] ? "dashboard" : firstAllowedTab); // returns to manager/dashboard
                     }}
                     disabled={isPublishing}
                     className="px-6 py-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-bold text-sm transition-all hover:bg-slate-50 dark:hover:bg-slate-800 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
@@ -7355,7 +7403,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* NOTIFICATIONS TAB */}
-          {activeTab === "notifications" && (
+          {activeTab === "notifications" && tabVisibility["notifications"] && (
             <div className="space-y-6" id="notifications-panel">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <form onSubmit={handleBroadcastNotification} className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="broadcast-alert-form">
@@ -7513,7 +7561,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* REVIEWS TAB */}
-          {activeTab === "reviews" && (
+          {activeTab === "reviews" && tabVisibility["reviews"] && (
             <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-6" id="reviews-manager">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5 pb-2 border-b border-slate-100 dark:border-slate-800">
                 <MessageSquare className="h-4 w-4 text-indigo-500" />
@@ -7521,7 +7569,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
               </h3>
 
               {/* WRITE AN APP REVIEW FORM */}
-              <div className="bg-slate-50/50 dark:bg-slate-800/10 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="write-review-section">
+              {(can("reviews.reply") || can("reviews.moderate")) && (
+                <div className="bg-slate-50/50 dark:bg-slate-800/10 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4" id="write-review-section">
                 <div className="space-y-1">
                   <h4 className="text-xs font-black uppercase text-slate-500 tracking-wider">Publish Review on Behalf of Admin / Critic</h4>
                   <p className="text-[10px] text-slate-400">Write custom expert reviews or customer review simulations to populate the market listings.</p>
@@ -7611,7 +7660,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     </button>
                   </div>
                 </form>
-              </div>
+                </div>
+              )}
 
               <div className="space-y-4" id="moderator-reviews-list">
                 {Object.keys(reviewsMap).every(appId => reviewsMap[appId].length === 0) ? (
@@ -7638,13 +7688,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                 <span className="text-xs text-amber-500">{"★".repeat(rev.rating)}{"☆".repeat(5-rev.rating)}</span>
                                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed italic">"{rev.comment}"</p>
                               </div>
-                              <button
-                                onClick={() => handleHideReview(rev.id, appId)}
-                                className="p-1 text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-lg self-start"
-                                title="Delete review"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
+                              {can("reviews.moderate") && (
+                                <button
+                                  onClick={() => handleHideReview(rev.id, appId)}
+                                  className="p-1 text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-lg self-start"
+                                  title="Delete review"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -7657,7 +7709,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* ABOUT SECTION MANAGER TAB */}
-          {activeTab === "about-settings" && isAdmin && (
+          {activeTab === "about-settings" && tabVisibility["about-settings"] && (
             <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8" id="about-settings-container">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
                 <div>
@@ -7973,9 +8025,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       <h4 className="text-sm font-black text-slate-900 dark:text-white">
                         Super Admin SEO Links & Custom Directory Page
                       </h4>
-                      {isSuperAdmin ? (
+                      {(isSuperAdmin || can("settings.seo_manage")) ? (
                         <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 rounded-md">
-                          Super Admin Privilege
+                          SEO Control Enabled
                         </span>
                       ) : (
                         <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 rounded-md">
@@ -7984,7 +8036,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       )}
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Configure whether "HTML Sitemap", "XML Sitemap", and "RSS Feed" footer links are shown to the public or restricted ONLY to admins (<span className="font-bold text-indigo-600 dark:text-indigo-400">tonygiststv@gmail.com</span> and <span className="font-bold text-indigo-600 dark:text-indigo-400">tonygists@gmail.com</span>).
+                      Configure whether "HTML Sitemap", "XML Sitemap", and "RSS Feed" footer links are shown to the public or restricted ONLY to store owner & authorized SEO admins (<span className="font-bold text-indigo-600 dark:text-indigo-400">tonygiststv@gmail.com</span>).
                     </p>
                   </div>
                 </div>
@@ -7998,11 +8050,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       </span>
                       <button
                         type="button"
-                        disabled={!isSuperAdmin}
+                        disabled={!(isSuperAdmin || can("settings.seo_manage"))}
                         onClick={() => setAboutInfo(prev => ({ ...prev, showPublicSeoLinks: !prev.showPublicSeoLinks }))}
                         className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
                           aboutInfo.showPublicSeoLinks ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
-                        } ${!isSuperAdmin ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        } ${!(isSuperAdmin || can("settings.seo_manage")) ? 'opacity-50 cursor-not-allowed' : ''}`}
                         id="toggle-public-seo-links-btn"
                       >
                         <span
@@ -8034,7 +8086,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <label className="text-[10px] font-bold text-slate-500 uppercase">Custom Page Path URL</label>
                         <input
                           type="text"
-                          disabled={!isSuperAdmin}
+                          disabled={!(isSuperAdmin || can("settings.seo_manage"))}
                           value={aboutInfo.customSeoPageUrl || "/site-directory"}
                           onChange={(e) => setAboutInfo(prev => ({ ...prev, customSeoPageUrl: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-indigo-600 dark:text-indigo-400"
@@ -8045,7 +8097,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <label className="text-[10px] font-bold text-slate-500 uppercase">Custom Page Title</label>
                         <input
                           type="text"
-                          disabled={!isSuperAdmin}
+                          disabled={!(isSuperAdmin || can("settings.seo_manage"))}
                           value={aboutInfo.customSeoPageTitle || "TonyGists App Store Site Directory & Index"}
                           onChange={(e) => setAboutInfo(prev => ({ ...prev, customSeoPageTitle: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
@@ -8324,7 +8376,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* GOOGLE PLAY STORE & SEARCH ENGINE INDEXING TAB */}
-          {activeTab === "play-store" && isAdmin && (
+          {activeTab === "play-store" && tabVisibility["play-store"] && (
             <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8" id="play-store-container">
               {/* Header */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
@@ -8347,9 +8399,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       setSuccessMsg(null);
                       setErrorMsg(null);
                       try {
+                        const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
                         const res = await fetch("/api/play-store/auto-publish-all", {
                           method: "POST",
-                          headers: { "Content-Type": "application/json" },
+                          headers,
                           body: JSON.stringify({ track: playSettings.defaultTrack || "production" })
                         });
                         const data = await res.json();
@@ -8497,9 +8550,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     setSuccessMsg(null);
                                     setErrorMsg(null);
                                     try {
+                                      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
                                       const res = await fetch("/api/play-store/publish", {
                                         method: "POST",
-                                        headers: { "Content-Type": "application/json" },
+                                        headers,
                                         body: JSON.stringify({ appId: app.id, track: "production" })
                                       });
                                       const data = await res.json();
@@ -8534,7 +8588,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* CLOUDFLARE R2 SETTINGS TAB */}
-          {activeTab === "r2-settings" && isAdmin && (
+          {activeTab === "r2-settings" && tabVisibility["r2-settings"] && (
             <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8 animate-fade-in" id="r2-settings-container">
               {/* Header */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
@@ -8715,14 +8769,16 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                 </button>
 
                                 {/* Delete APK */}
-                                <button
-                                  onClick={() => handleDeleteR2Apk(app.id)}
-                                  disabled={isDeletingR2Apk}
-                                  className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                                  title="Delete APK from R2"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
+                                {(can("storage.cleanup") || can("apps.delete")) && (
+                                  <button
+                                    onClick={() => handleDeleteR2Apk(app.id)}
+                                    disabled={isDeletingR2Apk}
+                                    className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                    title="Delete APK from R2"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -9064,6 +9120,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                   <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
                                     u.role === "super_admin" ? "bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400" :
                                     u.role === "admin" ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400" :
+                                    u.role === "developer" ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400" :
                                     "bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400"
                                   }`}>
                                     {u.role || "user"}
@@ -9159,18 +9216,22 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               </td>
                               <td className="py-3 px-4 text-right">
                                 <div className="flex items-center justify-end gap-2">
-                                  <button
-                                    onClick={() => handleRestoreApp(app.id)}
-                                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
-                                  >
-                                    <RotateCcw className="h-3 w-3" /> Restore App
-                                  </button>
-                                  <button
-                                    onClick={() => handlePermanentDeleteApp(app.id, app.name)}
-                                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
-                                  >
-                                    <Trash2 className="h-3 w-3" /> Permanent Delete
-                                  </button>
+                                  {(can("storage.cleanup") || can("apps.create") || isAdmin) && (
+                                    <button
+                                      onClick={() => handleRestoreApp(app.id)}
+                                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
+                                    >
+                                      <RotateCcw className="h-3 w-3" /> Restore App
+                                    </button>
+                                  )}
+                                  {(can("storage.cleanup") || can("apps.delete")) && (
+                                    <button
+                                      onClick={() => handlePermanentDeleteApp(app.id, app.name)}
+                                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
+                                    >
+                                      <Trash2 className="h-3 w-3" /> Permanent Delete
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -9204,21 +9265,23 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <button
-                        onClick={handleMigrateAllApps}
-                        disabled={isMigratingAll}
-                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm active:scale-95 cursor-pointer disabled:opacity-50"
-                      >
-                        {isMigratingAll ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Migrating Apps...
-                          </>
-                        ) : (
-                          <>
-                            <Database className="h-3.5 w-3.5" /> Backup & Migrate All
-                          </>
-                        )}
-                      </button>
+                      {(can("storage.cleanup") || can("apps.manage_versions")) && (
+                        <button
+                          onClick={handleMigrateAllApps}
+                          disabled={isMigratingAll}
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm active:scale-95 cursor-pointer disabled:opacity-50"
+                        >
+                          {isMigratingAll ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Migrating Apps...
+                            </>
+                          ) : (
+                            <>
+                              <Database className="h-3.5 w-3.5" /> Backup & Migrate All
+                            </>
+                          )}
+                        </button>
+                      )}
                       <button
                         onClick={fetchRecoveryList}
                         disabled={isFetchingRecovery}
@@ -9380,24 +9443,26 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <RefreshCw className={`h-4 w-4 ${isLoadingR2Diagnostics ? "animate-spin text-indigo-400" : ""}`} />
                         <span>Refresh</span>
                       </button>
-                      <button
-                        onClick={handleRunBatchMigration}
-                        disabled={isBatchMigratingApks}
-                        className="px-4 py-2 bg-indigo-500 hover:bg-indigo-600 text-white rounded-xl text-xs font-black transition-all flex items-center gap-2 shadow-sm active:scale-95 cursor-pointer disabled:opacity-50"
-                        id="run-safe-r2-batch-migration-btn"
-                      >
-                        {isBatchMigratingApks ? (
-                          <>
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                            <span>Verifying R2 Storage...</span>
-                          </>
-                        ) : (
-                          <>
-                            <ShieldCheck className="h-4 w-4 text-emerald-300" />
-                            <span>Run Safe R2 Migration & Verification</span>
-                          </>
-                        )}
-                      </button>
+                      {(can("storage.cleanup") || can("apps.manage_versions")) && (
+                        <button
+                          onClick={handleRunBatchMigration}
+                          disabled={isBatchMigratingApks}
+                          className="px-4 py-2 bg-indigo-500 hover:bg-indigo-600 text-white rounded-xl text-xs font-black transition-all flex items-center gap-2 shadow-sm active:scale-95 cursor-pointer disabled:opacity-50"
+                          id="run-safe-r2-batch-migration-btn"
+                        >
+                          {isBatchMigratingApks ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Verifying R2 Storage...</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldCheck className="h-4 w-4 text-emerald-300" />
+                              <span>Run Safe R2 Migration & Verification</span>
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -9618,7 +9683,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* HTML CODE MANAGER TAB */}
-          {activeTab === "html-code" && isAdmin && (
+          {activeTab === "html-code" && tabVisibility["html-code"] && (
             <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8 animate-fade-in" id="html-code-container">
               {/* Header */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
@@ -9632,7 +9697,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   </p>
                 </div>
 
-                {!editingHtmlBlock && (
+                {!editingHtmlBlock && can("ads.manage") && (
                   <button
                     onClick={() => {
                       setEditingHtmlBlock({
@@ -9831,7 +9896,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <button
                       onClick={async () => {
                         if (!htmlFormName.trim()) {
-                          alert("Please specify a descriptive name for this block.");
+                          setErrorMsg("Please specify a descriptive name for this block.");
                           return;
                         }
                         setIsLoadingHtml(true);
@@ -9920,15 +9985,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={loadHtmlDiagnostics}
-                        disabled={isLoadingDiagnostics}
-                        className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${isLoadingDiagnostics ? "animate-spin" : ""}`} />
-                        <span>{isLoadingDiagnostics ? "Diagnosing..." : "Run Diagnostic Check"}</span>
-                      </button>
+                      {(can("ads.diagnostics") || can("ads.manage")) && (
+                        <button
+                          type="button"
+                          onClick={loadHtmlDiagnostics}
+                          disabled={isLoadingDiagnostics}
+                          className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${isLoadingDiagnostics ? "animate-spin" : ""}`} />
+                          <span>{isLoadingDiagnostics ? "Diagnosing..." : "Run Diagnostic Check"}</span>
+                        </button>
+                      )}
                     </div>
 
                     {/* Summary Badges */}
@@ -10013,31 +10080,33 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           Add custom advertisements, marketing banners, static alerts, or footer links to your store dynamically without editing the frontend.
                         </p>
                       </div>
-                      <button
-                        onClick={() => {
-                          setEditingHtmlBlock({
-                            id: `html_${Date.now()}`,
-                            title: "",
-                            placement: "homepage",
-                            html_code: "",
-                            status: "active",
-                            published: false,
-                            created_by: userEmail,
-                            created_at: new Date().toISOString(),
-                            updated_at: new Date().toISOString(),
-                            audit_logs: []
-                          });
-                          setHtmlFormName("");
-                          setHtmlFormPlacement("homepage");
-                          setHtmlFormCode("");
-                          setHtmlFormStatus("active");
-                          setHtmlFormPublished(false);
-                          setHtmlPreviewActive(false);
-                        }}
-                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-800 dark:text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 shadow-sm cursor-pointer"
-                      >
-                        <Plus className="h-4 w-4" /> Add Your First Block
-                      </button>
+                      {can("ads.manage") && (
+                        <button
+                          onClick={() => {
+                            setEditingHtmlBlock({
+                              id: `html_${Date.now()}`,
+                              title: "",
+                              placement: "homepage",
+                              html_code: "",
+                              status: "active",
+                              published: false,
+                              created_by: userEmail,
+                              created_at: new Date().toISOString(),
+                              updated_at: new Date().toISOString(),
+                              audit_logs: []
+                            });
+                            setHtmlFormName("");
+                            setHtmlFormPlacement("homepage");
+                            setHtmlFormCode("");
+                            setHtmlFormStatus("active");
+                            setHtmlFormPublished(false);
+                            setHtmlPreviewActive(false);
+                          }}
+                          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-800 dark:text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 shadow-sm cursor-pointer"
+                        >
+                          <Plus className="h-4 w-4" /> Add Your First Block
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="overflow-x-auto rounded-2xl border border-slate-100 dark:border-slate-800/80">
@@ -10080,7 +10149,12 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               </td>
                               <td className="py-3.5 px-4">
                                 <button
+                                  disabled={!can("ads.manage")}
                                   onClick={async () => {
+                                    if (!can("ads.manage")) {
+                                      setErrorMsg("Permission Denied: ads.manage privilege required.");
+                                      return;
+                                    }
                                     try {
                                       const nextStatus = block.status === "active" ? "inactive" : "active";
                                       const codeVal = block.html_code || (block as any).htmlContent || "";
@@ -10117,18 +10191,23 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                       setErrorMsg("Failed to toggle status: " + err?.message);
                                     }
                                   }}
-                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all cursor-pointer ${
+                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                                     block.status === "active" 
                                       ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100" 
                                       : "bg-slate-100 dark:bg-slate-800 text-slate-500 hover:bg-slate-200"
-                                  }`}
+                                  } ${can("ads.manage") ? "cursor-pointer" : ""}`}
                                 >
                                   {block.status === "active" ? "● Active" : "◯ Inactive"}
                                 </button>
                               </td>
                               <td className="py-3.5 px-4">
                                 <button
+                                  disabled={!can("ads.manage")}
                                   onClick={async () => {
+                                    if (!can("ads.manage")) {
+                                      setErrorMsg("Permission Denied: ads.manage privilege required.");
+                                      return;
+                                    }
                                     try {
                                       const nextPublished = !block.published;
                                       const codeVal = block.html_code || (block as any).htmlContent || "";
@@ -10165,11 +10244,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                       setErrorMsg("Failed to toggle visibility: " + err?.message);
                                     }
                                   }}
-                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all cursor-pointer ${
+                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
                                     block.published 
                                       ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100" 
                                       : "bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 hover:bg-amber-100"
-                                  }`}
+                                  } ${can("ads.manage") ? "cursor-pointer" : ""}`}
                                 >
                                   {block.published ? "● Published" : "◯ Draft"}
                                 </button>
@@ -10179,24 +10258,26 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               </td>
                               <td className="py-3.5 px-4 text-right">
                                 <div className="flex items-center justify-end gap-2">
-                                  <button
-                                    onClick={() => {
-                                      const blockCode = block.html_code || (block as any).htmlContent || "";
-                                      const blockTitle = block.title || (block as any).name || "";
-                                      const blockPlacement = block.placement || (block as any).placementLocation || "homepage";
-                                      setEditingHtmlBlock(block);
-                                      setHtmlFormName(blockTitle);
-                                      setHtmlFormPlacement(blockPlacement);
-                                      setHtmlFormCode(blockCode);
-                                      setHtmlFormStatus(block.status === "active" ? "active" : "inactive");
-                                      setHtmlFormPublished(block.published ?? ((block as any).visibility === "published" || false));
-                                      setHtmlPreviewActive(false);
-                                    }}
-                                    className="p-1 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                                    title="Edit HTML"
-                                  >
-                                    <Edit2 className="h-4 w-4" />
-                                  </button>
+                                  {can("ads.manage") && (
+                                    <button
+                                      onClick={() => {
+                                        const blockCode = block.html_code || (block as any).htmlContent || "";
+                                        const blockTitle = block.title || (block as any).name || "";
+                                        const blockPlacement = block.placement || (block as any).placementLocation || "homepage";
+                                        setEditingHtmlBlock(block);
+                                        setHtmlFormName(blockTitle);
+                                        setHtmlFormPlacement(blockPlacement);
+                                        setHtmlFormCode(blockCode);
+                                        setHtmlFormStatus(block.status === "active" ? "active" : "inactive");
+                                        setHtmlFormPublished(block.published ?? ((block as any).visibility === "published" || false));
+                                        setHtmlPreviewActive(false);
+                                      }}
+                                      className="p-1 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
+                                      title="Edit HTML"
+                                    >
+                                      <Edit2 className="h-4 w-4" />
+                                    </button>
+                                  )}
                                   <button
                                     onClick={() => {
                                       setPreviewModalBlock(block);
@@ -10206,27 +10287,29 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                   >
                                     <Eye className="h-4 w-4" />
                                   </button>
-                                  <button
-                                    onClick={async () => {
-                                      const blockTitle = block.title || (block as any).name || "Unnamed Block";
-                                      if (confirm(`Are you sure you want to permanently delete the HTML Block "${blockTitle}"?`)) {
-                                        setIsLoadingHtml(true);
-                                        try {
-                                          await deleteHtmlBlock(block.id);
-                                          setHtmlBlocks(prev => prev.filter(b => b.id !== block.id));
-                                          setSuccessMsg(`Successfully deleted HTML block "${blockTitle}".`);
-                                        } catch (err: any) {
-                                          setErrorMsg("Delete failed: " + err?.message);
-                                        } finally {
-                                          setIsLoadingHtml(false);
+                                  {can("ads.manage") && (
+                                    <button
+                                      onClick={async () => {
+                                        const blockTitle = block.title || (block as any).name || "Unnamed Block";
+                                        if (confirm(`Are you sure you want to permanently delete the HTML Block "${blockTitle}"?`)) {
+                                          setIsLoadingHtml(true);
+                                          try {
+                                            await deleteHtmlBlock(block.id);
+                                            setHtmlBlocks(prev => prev.filter(b => b.id !== block.id));
+                                            setSuccessMsg(`Successfully deleted HTML block "${blockTitle}".`);
+                                          } catch (err: any) {
+                                            setErrorMsg("Delete failed: " + err?.message);
+                                          } finally {
+                                            setIsLoadingHtml(false);
+                                          }
                                         }
-                                      }
-                                    }}
-                                    className="p-1 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
-                                    title="Delete Block"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
+                                      }}
+                                      className="p-1 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
+                                      title="Delete Block"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -10322,7 +10405,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           )}
 
           {/* APK VERSIONS TAB */}
-          {activeTab === "apk-versions" && (
+          {activeTab === "apk-versions" && tabVisibility["apk-versions"] && (
             <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-6 animate-fade-in" id="apk-versions-container">
               {/* Header & Controls */}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-5">
@@ -10510,7 +10593,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                       <Download className="h-4 w-4" />
                                     </a>
                                   )}
-                                  {!isLiveCurrent && (
+                                  {!isLiveCurrent && (can("apps.manage_versions") || can("apps.manage_releases")) && (
                                     <button
                                       onClick={() => handleRestoreApkVersion(ver)}
                                       disabled={isRestoringVersion}
@@ -10524,7 +10607,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     <span className="p-1.5 text-slate-300 dark:text-slate-600 cursor-not-allowed" title="Current production APK is protected from deletion">
                                       <Lock className="h-4 w-4" />
                                     </span>
-                                  ) : (
+                                  ) : (can("apps.manage_versions") || can("apps.delete")) ? (
                                     <button
                                       onClick={() => setApkToDelete(ver)}
                                       className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
@@ -10532,7 +10615,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                     >
                                       <Trash2 className="h-4 w-4" />
                                     </button>
-                                  )}
+                                  ) : null}
                                 </div>
                               </td>
                             </tr>

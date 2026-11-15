@@ -48,6 +48,7 @@ import {
   AppDetails
 } from "../types";
 import { useTranslation } from "react-i18next";
+import { getClientAuthHeaders } from "../firebase";
 
 interface AnalyticsDashboardProps {
   userEmail?: string;
@@ -67,7 +68,7 @@ export type AnalyticsSubTab =
   | "countries"
   | "networks";
 
-export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com", apps = [], initialSubTab }: AnalyticsDashboardProps) {
+export default function AnalyticsDashboard({ userEmail = "", apps = [], initialSubTab }: AnalyticsDashboardProps) {
   const { t } = useTranslation();
   // Navigation
   const [currentSubTab, setCurrentSubTab] = useState<AnalyticsSubTab>(
@@ -151,6 +152,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
     return h;
   }, [userEmail]);
 
+  const getAuthenticatedHeaders = async (extra: Record<string, string> = {}) => {
+    return getClientAuthHeaders({ ...authHeaders, ...extra });
+  };
+
   // Fetch Overview Data
   const fetchOverview = async (showSpin: boolean = false) => {
     const requestId = ++latestOverviewRequestId.current;
@@ -163,8 +168,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
         if (customEndDate) params.set("endDate", customEndDate);
       }
       if (userEmail) params.set("userEmail", userEmail);
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch(`/api/analytics/overview?${params.toString()}`, {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -182,8 +189,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
   // Fetch Live Visitors
   const fetchLiveVisitors = async () => {
     try {
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch("/api/analytics/live", {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -218,8 +227,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
         }
       }
 
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch(`/api/analytics/events?${params.toString()}`, {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -244,8 +255,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
       if (downloadCountryFilter !== "all") params.set("country", downloadCountryFilter);
       if (userEmail) params.set("userEmail", userEmail);
 
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch(`/api/analytics/downloads?${params.toString()}`, {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -268,8 +281,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
       if (visitorsSearch.trim()) params.set("search", visitorsSearch.trim());
       if (userEmail) params.set("userEmail", userEmail);
 
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch(`/api/analytics/visitors?${params.toString()}`, {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -288,8 +303,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
     setSelectedVisitorId(visitorId);
     setLoadingVisitorDetails(true);
     try {
+      const headers = await getAuthenticatedHeaders();
       const res = await fetch(`/api/analytics/visitor/${encodeURIComponent(visitorId)}${userEmail ? `?userEmail=${encodeURIComponent(userEmail)}` : ""}`, {
-        headers: authHeaders
+        headers,
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
@@ -305,7 +322,7 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
     }
   };
 
-  // Export Analytics Trigger
+  // Export Analytics Trigger (authenticated blob download)
   const handleExport = async () => {
     setIsExporting(true);
     try {
@@ -314,13 +331,23 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
       if (exportTypeFilter !== "all") params.set("type", exportTypeFilter);
       if (userEmail) params.set("userEmail", userEmail);
 
-      const url = `/api/analytics/export?${params.toString()}`;
+      const headers = await getAuthenticatedHeaders();
+      const res = await fetch(`/api/analytics/export?${params.toString()}`, {
+        headers
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || `Failed to export analytics (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.href = url;
+      link.href = blobUrl;
       link.setAttribute("download", `tonygists_analytics_${Date.now()}.${exportFormat === "excel" ? "xml" : "csv"}`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
       setShowExportModal(false);
     } catch (err) {
       console.error("Export error:", err);
@@ -334,9 +361,10 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
     setPrivacyLoading(true);
     setPrivacyMessage(null);
     try {
+      const headers = await getAuthenticatedHeaders({ "Content-Type": "application/json" });
       const res = await fetch("/api/analytics/retention", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ action, days })
       });
       const data = await res.json();
@@ -358,7 +386,11 @@ export default function AnalyticsDashboard({ userEmail = "tonygiststv@gmail.com"
   // Fetch Platform-wide Download Tracking & Velocity Summary
   const fetchDownloadSummary = async () => {
     try {
-      const res = await fetch("/api/analytics/downloads/summary");
+      const headers = await getAuthenticatedHeaders();
+      const res = await fetch("/api/analytics/downloads/summary", {
+        headers,
+        cache: "no-store"
+      });
       if (res.ok) {
         const data = await res.json();
         setDownloadSummary(data);

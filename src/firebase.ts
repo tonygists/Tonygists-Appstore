@@ -15,6 +15,12 @@ import {
 import firebaseConfig from "../firebase-applet-config.json";
 import { AppDetails, UserProfile, AboutInfoSettings, SystemNotification, HtmlBlock, Review, FraudReport, FraudReportEmailLog } from "./types";
 import { DEFAULT_APPS } from "./data/initialApps";
+import {
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  hydrateUserPermissions,
+  syncPermissionsToLegacy
+} from "./lib/permissions";
 
 // Initialize Firebase Auth
 const app = initializeApp(firebaseConfig);
@@ -117,7 +123,11 @@ async function fetchWithRetry(url: string, init?: RequestInit, maxRetries = 3): 
 
 export async function getDoc(docRef: MockDocRef) {
   try {
-    const res = await fetchWithRetry(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`);
+    const headers = await getClientAuthHeaders();
+    const res = await fetchWithRetry(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`, {
+      headers,
+      cache: "no-store"
+    });
     if (!res.ok) return { exists: () => false, data: () => undefined, id: docRef.docId };
     const json = await res.json();
     return { exists: () => !!json.data, data: () => json.data, id: docRef.docId };
@@ -128,8 +138,12 @@ export async function getDocFromServer(docRef: MockDocRef) { return await getDoc
 
 export async function getDocs(q: any) {
   let colPath = typeof q === "string" ? q : (q && typeof q === "object" ? q.colPath : "apps");
-  const res = await fetchWithRetry(`/api/db/${encodeURIComponent(colPath)}`);
-  const json = await res.json();
+  const headers = await getClientAuthHeaders();
+  const res = await fetchWithRetry(`/api/db/${encodeURIComponent(colPath)}`, {
+    headers,
+    cache: "no-store"
+  });
+  const json = await res.json().catch(() => ({}));
   const list = Array.isArray(json.data) ? json.data : [];
   return {
     docs: list.map((item: any) => ({ data: () => item, id: item.id || Math.random().toString(36).substring(2, 9) })),
@@ -139,17 +153,30 @@ export async function getDocs(q: any) {
 }
 
 export async function setDoc(docRef: MockDocRef, data: any, options?: { merge?: boolean }) {
-  await fetch(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`, {
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+  const res = await fetch(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(data)
   });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || `Failed to save ${docRef.colPath} record (HTTP ${res.status})`);
+  }
 }
 
 export async function updateDoc(docRef: MockDocRef, data: any) { await setDoc(docRef, data, { merge: true }); }
 
 export async function deleteDoc(docRef: MockDocRef) {
-  await fetch(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`, { method: "DELETE" });
+  const headers = await getClientAuthHeaders();
+  const res = await fetch(`/api/db/${encodeURIComponent(docRef.colPath)}/${encodeURIComponent(docRef.docId)}`, {
+    method: "DELETE",
+    headers
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || `Failed to delete ${docRef.colPath} record (HTTP ${res.status})`);
+  }
 }
 
 export function onSnapshot(q: any, onNext: (snapshot: any) => void) {
@@ -169,7 +196,7 @@ export async function recordDownload(userIdOrAppId?: any, maybeAppId?: any, mayb
   if (!targetId) return null;
   return fetch(`/api/apps/${targetId}/download`, { method: "POST" }).catch(() => {});
 }
-async function getClientAuthToken(): Promise<string> {
+export async function getClientAuthToken(): Promise<string> {
   try {
     if (auth.currentUser) {
       const idToken = await auth.currentUser.getIdToken().catch(() => "");
@@ -183,7 +210,7 @@ async function getClientAuthToken(): Promise<string> {
   return "";
 }
 
-async function getClientAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+export async function getClientAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...extra };
   const token = await getClientAuthToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -242,7 +269,7 @@ export async function addReview(appIdOrReview: string | any, maybeReview?: any) 
   }
   if (!appId) throw new Error("Missing app ID for review");
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   if (review.userId) headers["x-user-id"] = review.userId;
   if (review.userEmail) headers["x-user-email"] = review.userEmail;
 
@@ -261,7 +288,7 @@ export async function addReview(appIdOrReview: string | any, maybeReview?: any) 
 
 export async function updateReview(appId: string, reviewId: string, data: Partial<Review>) {
   if (!appId || !reviewId) throw new Error("Missing app ID or review ID");
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   if (data.userId) headers["x-user-id"] = data.userId;
   if (data.userEmail) headers["x-user-email"] = data.userEmail;
 
@@ -280,7 +307,7 @@ export async function updateReview(appId: string, reviewId: string, data: Partia
 
 export async function voteHelpfulReview(appId: string, reviewId: string, userId?: string) {
   if (!appId || !reviewId) return { success: false };
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   if (userId) headers["x-user-id"] = userId;
 
   const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/reviews/${encodeURIComponent(reviewId)}/helpful`, {
@@ -312,7 +339,7 @@ export async function deleteReview(appIdOrReviewId: string, reviewIdOrAppId: str
     reviewId = reviewId || appIdOrReviewId;
   }
 
-  const headers: Record<string, string> = {};
+  const headers = await getClientAuthHeaders();
   if (currentUser?.uid) headers["x-user-id"] = currentUser.uid;
   if (currentUser?.email) headers["x-user-email"] = currentUser.email;
 
@@ -349,8 +376,10 @@ export async function uploadFileToLocalServer(
 
       if (onProgress) onProgress(30);
 
+      const uploadHeaders = await getClientAuthHeaders();
       const res = await fetch("/api/upload", {
         method: "POST",
+        headers: uploadHeaders,
         body: formData
       });
 
@@ -392,8 +421,10 @@ export async function uploadFileToLocalServer(
 
     while (retries > 0 && !success) {
       try {
+        const chunkHeaders = await getClientAuthHeaders();
         const res = await fetch("/api/upload-chunk", {
           method: "POST",
+          headers: chunkHeaders,
           body: formData
         });
 
@@ -455,9 +486,7 @@ export async function uploadFileToStorage(
     }
     const base64 = btoa(binary);
 
-    const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
 
     if (onProgress) onProgress(50);
 
@@ -488,7 +517,8 @@ export async function uploadFileToStorage(
 }
 export async function toggleWishlist(userIdOrAppId: any, maybeAppId?: any, isWishlisted?: any): Promise<any> {
   const appId = maybeAppId || userIdOrAppId;
-  const res = await fetch(`/api/user/wishlist/${appId}`, { method: "POST" }).catch(() => null);
+  const headers = await getClientAuthHeaders();
+  const res = await fetch(`/api/user/wishlist/${appId}`, { method: "POST", headers }).catch(() => null);
   if (res && res.ok) {
     try { return await res.json(); } catch { return null; }
   }
@@ -647,51 +677,95 @@ export function getLastUpdatedDate(app: any): string {
 }
 export { DEFAULT_APPS };
 
+function normalizeClientUserProfile(raw: any): UserProfile {
+  const normEmail = String(raw?.email || "").toLowerCase().trim();
+  const uid = String(raw?.uid || raw?.id || "");
+  const isOwner = isProtectedOwnerEmail(normEmail);
+  const role = isOwner ? "super_admin" : normalizeUserRole(raw?.role);
+  const rawPerms = raw?.permissions ?? raw?.privileges ?? {};
+  const hydratedPerms = hydrateUserPermissions(role, rawPerms, raw?.adminPrivileges);
+  const { permissions, adminPrivileges } = syncPermissionsToLegacy(hydratedPerms);
+
+  return {
+    ...raw,
+    uid,
+    id: uid,
+    email: raw?.email || normEmail,
+    displayName: raw?.displayName || raw?.name || (normEmail ? normEmail.split("@")[0] : "User"),
+    photoURL: raw?.photoURL || "",
+    role,
+    permissions,
+    privileges: adminPrivileges,
+    adminPrivileges,
+    customPermissionsConfigured: Boolean(raw?.customPermissionsConfigured || (typeof rawPerms === "object" && rawPerms && (rawPerms as any)._customConfigured))
+  } as UserProfile;
+}
+
 export async function createUserProfile(uid: string, email: string, name: string, photo: string | undefined, verified: boolean): Promise<UserProfile> {
-  const normEmail = email.toLowerCase().trim();
-  const isSuper = normEmail === "tonygiststv@gmail.com" || normEmail === "tonygists@gmail.com" || normEmail === "tonygists2@gmail.com";
+  const normEmail = (email || "").toLowerCase().trim();
+  const isSuper = isProtectedOwnerEmail(normEmail);
+  const defaultRole = isSuper ? "super_admin" : "user";
+  const defaultPerms = hydrateUserPermissions(defaultRole);
+  const { permissions, adminPrivileges } = syncPermissionsToLegacy(defaultPerms);
+
   const newProfile: UserProfile = {
     uid,
     id: uid,
-    email,
-    displayName: name || email.split("@")[0] || "User",
+    email: normEmail || email,
+    displayName: name || (normEmail ? normEmail.split("@")[0] : "User"),
     photoURL: photo || "",
-    role: isSuper ? "super_admin" : "user",
+    role: defaultRole,
+    permissions,
+    privileges: adminPrivileges,
+    adminPrivileges,
     createdAt: new Date().toISOString(),
     emailVerified: verified
   } as any;
 
+  let authoritative = newProfile;
   try {
-    await fetch("/api/users", {
+    const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+    const res = await fetch("/api/users", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(newProfile)
     });
+    if (res.ok) {
+      const json = await res.json().catch(() => null);
+      const saved = json?.user || json?.profile || (json && (json.uid || json.id) ? json : null);
+      if (saved) {
+        authoritative = normalizeClientUserProfile(saved);
+      }
+    }
   } catch (e) {
     console.warn("createUserProfile error:", e);
   }
   try {
-    localStorage.setItem(`profile_${uid}`, JSON.stringify(newProfile));
+    localStorage.setItem(`profile_${uid}`, JSON.stringify(authoritative));
   } catch (_) {}
-  return newProfile;
+  return authoritative;
 }
 
 export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
   if (!uid) return null;
   try {
-    const res = await fetch(`/api/users/${encodeURIComponent(uid)}`);
+    const headers = await getClientAuthHeaders({
+      "Cache-Control": "no-cache, no-store, must-revalidate",
+      "Pragma": "no-cache"
+    });
+    const res = await fetch(`/api/users/${encodeURIComponent(uid)}?t=${Date.now()}`, {
+      cache: "no-store",
+      headers
+    });
     if (res.ok) {
-      const data = await res.json();
+      const json = await res.json();
+      const data = json?.user || json?.profile || json;
       if (data && (data.uid || data.id)) {
-        const normEmail = (data.email || "").toLowerCase().trim();
-        const isSuper = normEmail === "tonygiststv@gmail.com" || normEmail === "tonygists@gmail.com" || normEmail === "tonygists2@gmail.com";
-        return {
-          ...data,
-          uid: data.uid || data.id,
-          email: data.email || "",
-          displayName: data.displayName || data.name || (normEmail ? normEmail.split("@")[0] : "User"),
-          role: data.role || (isSuper ? "super_admin" : "user")
-        };
+        const normalized = normalizeClientUserProfile(data);
+        try {
+          localStorage.setItem(`profile_${normalized.uid}`, JSON.stringify(normalized));
+        } catch (_) {}
+        return normalized;
       }
     }
   } catch (e) {
@@ -699,7 +773,7 @@ export async function fetchUserProfile(uid: string): Promise<UserProfile | null>
   }
   try {
     const local = localStorage.getItem(`profile_${uid}`);
-    if (local) return JSON.parse(local);
+    if (local) return normalizeClientUserProfile(JSON.parse(local));
   } catch (_) {}
   return null;
 }
@@ -733,7 +807,8 @@ export const DEFAULT_PREMIUM_PLANS: any[] = [
 
 export async function getPaymentSettings(): Promise<any> {
   try {
-    const res = await fetch("/api/db/settings/payment");
+    const headers = await getClientAuthHeaders();
+    const res = await fetch("/api/db/settings/payment", { headers, cache: "no-store" });
     if (res.ok) {
       const data = await res.json();
       return data.data || {};
@@ -743,20 +818,19 @@ export async function getPaymentSettings(): Promise<any> {
 }
 
 export async function savePaymentSettings(settings: any) {
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   return fetch("/api/db/settings/payment", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(settings)
   });
 }
 
 export async function updateAppStatusTransaction(appId: string, status: string) {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-  const headers: Record<string, string> = { 
+  const headers = await getClientAuthHeaders({
     "Content-Type": "application/json",
     "x-admin-request": "true"
-  };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  });
   const res = await fetch(`/api/apps/status`, {
     method: "POST",
     headers,
@@ -898,20 +972,23 @@ export const DEFAULT_PRIVACY_SECTIONS: any[] = [
 ];
 
 export async function saveAboutInfo(info: any) {
-  try {
-    await fetch("/api/db/settings/about", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(info)
-    });
-  } catch (e) {
-    console.warn("saveAboutInfo error:", e);
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+  const res = await fetch("/api/db/settings/about", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(info)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || `Failed to save About & Privacy settings (HTTP ${res.status})`);
   }
+  return res.json().catch(() => ({ success: true }));
 }
 
 export async function getPremiumRequests(): Promise<any[]> {
   try {
-    const res = await fetch("/api/db/premium_requests");
+    const headers = await getClientAuthHeaders();
+    const res = await fetch("/api/db/premium_requests", { headers, cache: "no-store" });
     if (res.ok) {
       const data = await res.json();
       return Array.isArray(data.data) ? data.data : [];
@@ -921,9 +998,10 @@ export async function getPremiumRequests(): Promise<any[]> {
 }
 
 export async function updatePremiumRequestStatus(requestId: string, status: string) {
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   return fetch(`/api/db/premium_requests/${requestId}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ status, updatedAt: new Date().toISOString() })
   });
 }
@@ -946,17 +1024,14 @@ export async function getApps(forceRefresh = true, isAdmin?: boolean): Promise<A
     !!auth.currentUser
   ));
   const adminParam = isExplicitAdmin ? "&admin=true" : "";
-  const headers: Record<string, string> = {
+  const baseHeaders: Record<string, string> = {
     "Cache-Control": "no-cache, no-store, must-revalidate",
     "Pragma": "no-cache"
   };
   if (isExplicitAdmin) {
-    headers["x-admin-request"] = "true";
-    if (auth.currentUser) {
-      const token = await auth.currentUser.getIdToken().catch(() => "");
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-    }
+    baseHeaders["x-admin-request"] = "true";
   }
+  const headers = await getClientAuthHeaders(baseHeaders);
 
   try {
     const res = await fetch(`/api/apps?t=${Date.now()}${adminParam}`, {
@@ -1048,7 +1123,8 @@ export function subscribeToApps(
 
 export async function getSalesAndDownloads(): Promise<{ sales: any[]; downloads: any[] }> {
   try {
-    const res = await fetch("/api/db/sales");
+    const headers = await getClientAuthHeaders();
+    const res = await fetch("/api/db/sales", { headers, cache: "no-store" });
     const json = res.ok ? await res.json() : { data: [] };
     return { sales: json.data || [], downloads: [] };
   } catch (_) {
@@ -1158,12 +1234,10 @@ export async function getSystemNotifications(options?: { type?: "all" | "general
 
 export async function addSystemNotification(notification: any): Promise<{ success: boolean; id: string; notification?: SystemNotification; fcm?: any; message?: string }> {
   const id = notification.id || `notif_${Date.now()}`;
-  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-  const headers: Record<string, string> = {
+  const headers = await getClientAuthHeaders({
     "Content-Type": "application/json",
     "x-admin-request": "true"
-  };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  });
 
   const messageText = String(notification.message || notification.body || "").trim();
   const targetApp = String(notification.appId || notification.target_app || "").trim();
@@ -1224,11 +1298,9 @@ export async function markNotificationAsRead(notificationId?: string): Promise<b
 }
 
 export async function deleteSystemNotification(notificationId: string): Promise<void> {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-  const headers: Record<string, string> = {
+  const headers = await getClientAuthHeaders({
     "x-admin-request": "true"
-  };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  });
 
   const res = await fetch(`/api/notifications/${encodeURIComponent(notificationId)}`, {
     method: "DELETE",
@@ -1372,9 +1444,7 @@ export async function registerForPushNotifications(): Promise<{
 }
 
 export async function addOrUpdateApp(app: any) {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   const res = await fetch("/api/apps", {
     method: "POST",
     headers,
@@ -1394,12 +1464,10 @@ export async function addOrUpdateApp(app: any) {
 }
 
 export async function deleteApp(appId: string, permanent: boolean = true) {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
-  const headers: Record<string, string> = { 
+  const headers = await getClientAuthHeaders({
     "Content-Type": "application/json",
     "x-admin-request": "true"
-  };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  });
   const res = await fetch("/api/apps/delete", {
     method: "POST",
     headers,
@@ -1424,13 +1492,27 @@ export async function deleteApp(appId: string, permanent: boolean = true) {
   return res.json().catch(() => ({ success: true }));
 }
 
-export async function getAllUsers(): Promise<UserProfile[]> {
+export async function getAllUsers(forceRefresh = false): Promise<UserProfile[]> {
   try {
-    const res = await fetch("/api/users");
+    const headers = await getClientAuthHeaders({
+      "Cache-Control": "no-cache, no-store, must-revalidate",
+      "Pragma": "no-cache"
+    });
+    const suffix = forceRefresh ? `?force=true&t=${Date.now()}` : `?t=${Date.now()}`;
+    const res = await fetch(`/api/users${suffix}`, {
+      cache: "no-store",
+      headers
+    });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data)) return data;
-      if (data && Array.isArray(data.users)) return data.users;
+      const rawUsers = Array.isArray(data)
+        ? data
+        : (data && Array.isArray(data.users) ? data.users : []);
+      const normalizedUsers = rawUsers.map(normalizeClientUserProfile);
+      try {
+        localStorage.setItem("admin_users_cache", JSON.stringify(normalizedUsers));
+      } catch (_) {}
+      return normalizedUsers;
     }
   } catch (e) {
     console.warn("getAllUsers error:", e);
@@ -1440,31 +1522,46 @@ export async function getAllUsers(): Promise<UserProfile[]> {
 
 export async function updateUserProfile(uid: string, data: any) {
   try {
+    const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
     const res = await fetch("/api/users", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ uid, ...data })
     });
-    return res.json().catch(() => ({ success: true }));
+    const json = await res.json().catch(() => ({ success: res.ok }));
+    if (res.ok && (json?.user || json?.profile)) {
+      const normalized = normalizeClientUserProfile(json.user || json.profile);
+      try {
+        localStorage.setItem(`profile_${uid}`, JSON.stringify(normalized));
+      } catch (_) {}
+      return { ...json, user: normalized, profile: normalized };
+    }
+    return json;
   } catch (e) {
     console.warn("updateUserProfile error:", e);
   }
 }
 
 export async function deleteUserProfile(uid: string) {
-  try {
-    await fetch(`/api/users/${encodeURIComponent(uid)}`, { method: "DELETE" });
-  } catch (e) {
-    console.warn("deleteUserProfile error:", e);
+  const headers = await getClientAuthHeaders({ "x-admin-request": "true" });
+  const res = await fetch(`/api/users/${encodeURIComponent(uid)}`, {
+    method: "DELETE",
+    headers
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.error || `Failed to delete user (HTTP ${res.status})`);
   }
+  return res.json().catch(() => ({ success: true }));
 }
 
 export async function getHtmlBlocks(forceRefresh = false): Promise<HtmlBlock[]> {
   try {
     const url = `/api/html-blocks${forceRefresh ? "?t=" + Date.now() : ""}`;
+    const headers = await getClientAuthHeaders({ "Cache-Control": "no-cache" });
     const res = await fetch(url, {
       cache: "no-store",
-      headers: { "Cache-Control": "no-cache" }
+      headers
     });
     if (res.ok) {
       const data = await res.json();
@@ -1513,9 +1610,10 @@ export async function saveHtmlBlock(block: any): Promise<HtmlBlock> {
     published: Boolean(block.published || block.visibility === "published")
   };
 
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   const res = await fetch(`/api/html-blocks`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(payload)
   });
 
@@ -1537,8 +1635,10 @@ export async function saveHtmlBlock(block: any): Promise<HtmlBlock> {
 }
 
 export async function deleteHtmlBlock(blockId: string): Promise<boolean> {
+  const headers = await getClientAuthHeaders();
   const res = await fetch(`/api/html-blocks/${encodeURIComponent(blockId)}`, {
-    method: "DELETE"
+    method: "DELETE",
+    headers
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
@@ -1556,28 +1656,32 @@ export async function deleteHtmlBlock(blockId: string): Promise<boolean> {
 
 export async function getApkVersions(): Promise<any[]> {
   try {
-    const res = await fetch("/api/apk-versions");
+    const headers = await getClientAuthHeaders();
+    const res = await fetch("/api/apk-versions", { headers, cache: "no-store" });
     if (res.ok) return await res.json();
   } catch (_) {}
   return [];
 }
 
 export async function deleteApkVersion(versionId: string) {
-  return fetch(`/api/apk-versions/${encodeURIComponent(versionId)}`, { method: "DELETE" });
+  const headers = await getClientAuthHeaders();
+  return fetch(`/api/apk-versions/${encodeURIComponent(versionId)}`, { method: "DELETE", headers });
 }
 
 export async function getStorageRetentionSettings(): Promise<any> {
   try {
-    const res = await fetch("/api/storage/retention-settings");
+    const headers = await getClientAuthHeaders();
+    const res = await fetch("/api/storage/retention-settings", { headers, cache: "no-store" });
     if (res.ok) return await res.json();
   } catch (_) {}
   return {};
 }
 
 export async function saveStorageRetentionSettings(settings: any) {
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
   return fetch("/api/storage/retention-settings", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(settings)
   });
 }

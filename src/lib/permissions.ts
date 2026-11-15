@@ -304,11 +304,55 @@ export const ALL_PERMISSIONS: PermissionDefinition[] = [
   },
 ];
 
+export type CanonicalRole = "user" | "developer" | "admin" | "super_admin";
+
+export const VALID_ROLES: CanonicalRole[] = ["user", "developer", "admin", "super_admin"];
+export const PRIMARY_OWNER_EMAIL = "tonygiststv@gmail.com";
+export const CANONICAL_PERMISSION_IDS: string[] = ALL_PERMISSIONS.map((p) => p.id);
+
+export function isProtectedOwnerEmail(email?: string | null): boolean {
+  return String(email || "").trim().toLowerCase() === PRIMARY_OWNER_EMAIL;
+}
+
+export function normalizeUserRole(rawRole?: unknown, email?: string | null): CanonicalRole {
+  if (isProtectedOwnerEmail(email)) {
+    return "super_admin";
+  }
+  const normalized = String(rawRole || "").trim().toLowerCase();
+  if (
+    normalized === "user" ||
+    normalized === "developer" ||
+    normalized === "admin" ||
+    normalized === "super_admin"
+  ) {
+    return normalized;
+  }
+  return "user";
+}
+
+export function validateAndSanitizePermissions(rawPermissions?: unknown): Record<string, boolean> {
+  const cleaned: Record<string, boolean> = {};
+  if (!rawPermissions || typeof rawPermissions !== "object" || Array.isArray(rawPermissions)) {
+    return cleaned;
+  }
+  const input = rawPermissions as Record<string, unknown>;
+  for (const perm of ALL_PERMISSIONS) {
+    if (typeof input[perm.id] === "boolean") {
+      cleaned[perm.id] = input[perm.id] as boolean;
+    } else if (perm.legacyKey && typeof input[perm.legacyKey] === "boolean") {
+      cleaned[perm.id] = input[perm.legacyKey] as boolean;
+    } else if (perm.legacyPrivilegeKey && typeof input[perm.legacyPrivilegeKey] === "boolean") {
+      cleaned[perm.id] = input[perm.legacyPrivilegeKey] as boolean;
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Get default permissions dictionary for a given role
  */
 export function getDefaultPermissionsForRole(
-  role: "user" | "developer" | "admin" | "super_admin"
+  role: CanonicalRole
 ): Record<string, boolean> {
   const result: Record<string, boolean> = {};
 
@@ -353,19 +397,20 @@ export function syncPermissionsToLegacy(
     canManageStorageCleanup: boolean;
   };
 } {
-  const publish = !!(permissions["apps.publish"] ?? permissions["publishApps"]);
-  const editAll = !!(permissions["apps.edit_all"] ?? permissions["editOtherDevelopersApps"]);
-  const del = !!(permissions["apps.delete"] ?? permissions["deleteApps"]);
-  const manageUsers = !!(permissions["users.manage_roles"] ?? permissions["users.manage_permissions"] ?? permissions["manageUsersRoles"]);
-  const coupons = !!(permissions["coupons.manage"] ?? permissions["generateCoupons"]);
-  const broadcast = !!(permissions["push_notifications.manage"] ?? permissions["broadcastPushNotifications"]);
-  const about = !!(permissions["about.manage"] ?? permissions["editAbout"]);
-  const seo = !!(permissions["settings.seo_manage"] ?? permissions["managePlayStoreSeo"]);
-  const payments = !!(permissions["settings.manage"] ?? permissions["canManagePaymentApis"]);
-  const storage = !!(permissions["storage.cleanup"] ?? permissions["canManageStorageCleanup"]);
+  const canonical = validateAndSanitizePermissions(permissions);
+  const publish = !!(canonical["apps.publish"] ?? permissions["publishApps"]);
+  const editAll = !!(canonical["apps.edit_all"] ?? permissions["editOtherDevelopersApps"]);
+  const del = !!(canonical["apps.delete"] ?? permissions["deleteApps"]);
+  const manageUsers = !!(canonical["users.manage_roles"] ?? canonical["users.manage_permissions"] ?? permissions["manageUsersRoles"]);
+  const coupons = !!(canonical["coupons.manage"] ?? permissions["generateCoupons"]);
+  const broadcast = !!(canonical["push_notifications.manage"] ?? permissions["broadcastPushNotifications"]);
+  const about = !!(canonical["about.manage"] ?? permissions["editAbout"]);
+  const seo = !!(canonical["settings.seo_manage"] ?? permissions["managePlayStoreSeo"]);
+  const payments = !!(canonical["settings.manage"] ?? permissions["canManagePaymentApis"]);
+  const storage = !!(canonical["storage.cleanup"] ?? permissions["canManageStorageCleanup"]);
 
   const legacyPermissions = {
-    ...permissions,
+    ...canonical,
     publishApps: publish,
     editOtherDevelopersApps: editAll,
     deleteApps: del,
@@ -397,87 +442,35 @@ export function syncPermissionsToLegacy(
  * are properly mapped to canonical dot-notation keys without losing custom settings.
  */
 export function hydrateUserPermissions(
-  role: "user" | "developer" | "admin" | "super_admin",
-  existingPermissions?: Record<string, any>,
-  existingPrivileges?: Record<string, any>
+  role: CanonicalRole,
+  existingPermissions?: Record<string, any> | null,
+  existingPrivileges?: Record<string, any> | null
 ): Record<string, boolean> {
-  const defaults = getDefaultPermissionsForRole(role);
-  const result: Record<string, boolean> = { ...defaults };
+  const effectiveRole = normalizeUserRole(role);
+  const result: Record<string, boolean> = getDefaultPermissionsForRole(effectiveRole);
 
-  if (existingPermissions && typeof existingPermissions === "object") {
-    for (const [key, val] of Object.entries(existingPermissions)) {
-      if (typeof val === "boolean") {
-        result[key] = val;
-      }
-    }
+  if (effectiveRole === "super_admin") {
+    return result;
   }
 
-  // Map legacy permission fields if explicit dot-notation is not set
-  if (existingPermissions) {
-    if (existingPermissions.publishApps !== undefined && existingPermissions["apps.publish"] === undefined) {
-      result["apps.publish"] = !!existingPermissions.publishApps;
-    }
-    if (existingPermissions.editOtherDevelopersApps !== undefined && existingPermissions["apps.edit_all"] === undefined) {
-      result["apps.edit_all"] = !!existingPermissions.editOtherDevelopersApps;
-    }
-    if (existingPermissions.deleteApps !== undefined && existingPermissions["apps.delete"] === undefined) {
-      result["apps.delete"] = !!existingPermissions.deleteApps;
-    }
-    if (existingPermissions.manageUsersRoles !== undefined && existingPermissions["users.manage_roles"] === undefined) {
-      result["users.manage_roles"] = !!existingPermissions.manageUsersRoles;
-    }
-    if (existingPermissions.generateCoupons !== undefined && existingPermissions["coupons.manage"] === undefined) {
-      result["coupons.manage"] = !!existingPermissions.generateCoupons;
-    }
-    if (existingPermissions.broadcastPushNotifications !== undefined && existingPermissions["push_notifications.manage"] === undefined) {
-      result["push_notifications.manage"] = !!existingPermissions.broadcastPushNotifications;
-    }
-    if (existingPermissions.editAbout !== undefined && existingPermissions["about.manage"] === undefined) {
-      result["about.manage"] = !!existingPermissions.editAbout;
-    }
-    if (existingPermissions.managePlayStoreSeo !== undefined && existingPermissions["settings.seo_manage"] === undefined) {
-      result["settings.seo_manage"] = !!existingPermissions.managePlayStoreSeo;
-    }
-  }
+  const perms =
+    existingPermissions && typeof existingPermissions === "object" && !Array.isArray(existingPermissions)
+      ? existingPermissions
+      : null;
+  const privs =
+    existingPrivileges && typeof existingPrivileges === "object" && !Array.isArray(existingPrivileges)
+      ? existingPrivileges
+      : null;
 
-  // Map legacy adminPrivileges if present
-  if (existingPrivileges && typeof existingPrivileges === "object") {
-    if (existingPrivileges.canPublishApps !== undefined && result["apps.publish"] === undefined) {
-      result["apps.publish"] = !!existingPrivileges.canPublishApps;
-    }
-    if (existingPrivileges.canEditOtherApps !== undefined && result["apps.edit_all"] === undefined) {
-      result["apps.edit_all"] = !!existingPrivileges.canEditOtherApps;
-    }
-    if (existingPrivileges.canDeleteApps !== undefined && result["apps.delete"] === undefined) {
-      result["apps.delete"] = !!existingPrivileges.canDeleteApps;
-    }
-    if (existingPrivileges.canManageUsers !== undefined && result["users.manage_roles"] === undefined) {
-      result["users.manage_roles"] = !!existingPrivileges.canManageUsers;
-    }
-    if (existingPrivileges.canManageCoupons !== undefined && result["coupons.manage"] === undefined) {
-      result["coupons.manage"] = !!existingPrivileges.canManageCoupons;
-    }
-    if (existingPrivileges.canBroadcastNotifications !== undefined && result["push_notifications.manage"] === undefined) {
-      result["push_notifications.manage"] = !!existingPrivileges.canBroadcastNotifications;
-    }
-    if (existingPrivileges.canManageAboutSection !== undefined && result["about.manage"] === undefined) {
-      result["about.manage"] = !!existingPrivileges.canManageAboutSection;
-    }
-    if (existingPrivileges.canManagePlayStore !== undefined && result["settings.seo_manage"] === undefined) {
-      result["settings.seo_manage"] = !!existingPrivileges.canManagePlayStore;
-    }
-    if (existingPrivileges.canManagePaymentApis !== undefined && result["settings.manage"] === undefined) {
-      result["settings.manage"] = !!existingPrivileges.canManagePaymentApis;
-    }
-    if (existingPrivileges.canManageStorageCleanup !== undefined && result["storage.cleanup"] === undefined) {
-      result["storage.cleanup"] = !!existingPrivileges.canManageStorageCleanup;
-    }
-  }
-
-  // Super Admin always has full access
-  if (role === "super_admin") {
-    for (const perm of ALL_PERMISSIONS) {
-      result[perm.id] = true;
+  for (const perm of ALL_PERMISSIONS) {
+    if (perms && typeof perms[perm.id] === "boolean") {
+      result[perm.id] = perms[perm.id];
+    } else if (perms && perm.legacyKey && typeof perms[perm.legacyKey] === "boolean") {
+      result[perm.id] = perms[perm.legacyKey];
+    } else if (privs && perm.legacyPrivilegeKey && typeof privs[perm.legacyPrivilegeKey] === "boolean") {
+      result[perm.id] = privs[perm.legacyPrivilegeKey];
+    } else if (perms && perm.legacyPrivilegeKey && typeof perms[perm.legacyPrivilegeKey] === "boolean") {
+      result[perm.id] = perms[perm.legacyPrivilegeKey];
     }
   }
 
@@ -485,7 +478,8 @@ export function hydrateUserPermissions(
 }
 
 /**
- * Check if a user possesses a specific permission
+ * Check if a user possesses a specific permission.
+ * Strictly evaluates all 27 canonical permissions and their legacy aliases.
  */
 export function hasUserPermission(
   user: {
@@ -498,57 +492,25 @@ export function hasUserPermission(
 ): boolean {
   if (!user) return false;
 
-  // Designated store owner / super admin override
-  const normalizedEmail = (user.email || "").toLowerCase().trim();
-  if (
-    normalizedEmail === "tonygiststv@gmail.com" ||
-    normalizedEmail === "tonygists2@gmail.com" ||
-    normalizedEmail === "tonygists@gmail.com" ||
-    normalizedEmail === "admin@tonygists.com" ||
-    user.role === "super_admin"
-  ) {
+  const effectiveRole = normalizeUserRole(user.role, user.email);
+  if (effectiveRole === "super_admin") {
     return true;
   }
 
-  const perms = user.permissions || {};
-  if (perms[permissionId] === true) return true;
+  const hydrated = hydrateUserPermissions(effectiveRole, user.permissions, user.adminPrivileges);
 
-  // Check legacy aliases and bidirectional permission keys
   const def = ALL_PERMISSIONS.find(
     (p) =>
       p.id === permissionId ||
       p.legacyKey === permissionId ||
       p.legacyPrivilegeKey === permissionId
   );
+
   if (def) {
-    if (perms[def.id] === true) return true;
-    if (def.legacyKey && perms[def.legacyKey] === true) return true;
-    if (
-      def.legacyPrivilegeKey &&
-      (perms[def.legacyPrivilegeKey] === true || user.adminPrivileges?.[def.legacyPrivilegeKey] === true)
-    ) {
-      return true;
-    }
+    return hydrated[def.id] === true;
   }
 
-  // Admin role default check for user role management
-  if (user.role === "admin") {
-    if (
-      permissionId === "manageUsersRoles" ||
-      permissionId === "users.manage_roles" ||
-      permissionId === "users.manage_all" ||
-      permissionId === "canManageUsers"
-    ) {
-      if (
-        perms.manageUsersRoles !== false &&
-        perms["users.manage_roles"] !== false &&
-        user.adminPrivileges?.canManageUsers !== false
-      ) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+  return hydrated[permissionId] === true;
 }
+
 

@@ -212,7 +212,7 @@ export function getApkFileName(app?: Partial<AppDetails> | null): string {
 export function triggerDirectApkDownload(url: string, fileName?: string): boolean {
   const formattedUrl = getFormattedExternalApkUrl(url);
   if (!formattedUrl) {
-    alert("APK download link is not available or invalid. Please check the external APK URL in the admin panel or Google Drive sharing permissions.");
+    console.warn("APK download link is not available or invalid. Please check the external APK URL in the admin panel or Google Drive sharing permissions.");
     return false;
   }
 

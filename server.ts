@@ -65,11 +65,25 @@ import {
 } from "./src/lib/dateFormat";
 import {
   ALL_PERMISSIONS,
+  VALID_ROLES,
+  PRIMARY_OWNER_EMAIL,
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  validateAndSanitizePermissions,
   getDefaultPermissionsForRole,
   syncPermissionsToLegacy,
   hydrateUserPermissions,
-  hasUserPermission
+  hasUserPermission,
+  type CanonicalRole
 } from "./src/lib/permissions";
+
+const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
+  ALL_PERMISSIONS.flatMap((p) => [
+    p.id,
+    ...(p.legacyKey ? [p.legacyKey] : []),
+    ...(p.legacyPrivilegeKey ? [p.legacyPrivilegeKey] : []),
+  ])
+);
 
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
   if (!filename || typeof filename !== "string") return {};
@@ -1442,65 +1456,30 @@ async function migrateAllUsersToR2(): Promise<{
     }
   }
 
-  // Ensure super admin tonygiststv@gmail.com and admin tonygists2@gmail.com are present with full credentials
-  const superAdminEmail = "tonygiststv@gmail.com";
+  // Ensure designated primary store owner (tonygiststv@gmail.com) retains super_admin and canonical defaults are hydrated
+  const superAdminEmail = PRIMARY_OWNER_EMAIL;
   let superAdminFound = false;
   for (const [uid, u] of userMap.entries()) {
     const userEmail = (u.email || "").toLowerCase().trim();
-    if (userEmail === superAdminEmail) {
+    const isOwner = isProtectedOwnerEmail(userEmail);
+    const normalizedRole = isOwner ? "super_admin" : normalizeUserRole(u.role);
+    const hydratedPerms = hydrateUserPermissions(normalizedRole, u.permissions, u.adminPrivileges);
+    const synced = syncPermissionsToLegacy(hydratedPerms);
+    u.role = normalizedRole;
+    u.permissions = synced.permissions;
+    u.adminPrivileges = synced.adminPrivileges;
+    if (isOwner) {
       superAdminFound = true;
-      u.role = "super_admin";
       u.isPremium = true;
       u.emailVerified = true;
-      u.adminPrivileges = {
-        canPublishApps: true,
-        canEditOtherApps: true,
-        canDeleteApps: true,
-        canManageUsers: true,
-        canManageCoupons: true,
-        canBroadcastNotifications: true,
-        canManageAboutSection: true,
-        canManagePlayStore: true
-      };
-      u.permissions = {
-        publishApps: true,
-        editOtherDevelopersApps: true,
-        deleteApps: true,
-        manageUsersRoles: true,
-        generateCoupons: true,
-        broadcastPushNotifications: true,
-        editAbout: true,
-        managePlayStoreSeo: true
-      };
-    } else if (userEmail === "tonygists2@gmail.com") {
-      u.role = "admin";
-      u.isPremium = true;
-      u.emailVerified = true;
-      u.adminPrivileges = {
-        canPublishApps: true,
-        canEditOtherApps: true,
-        canDeleteApps: true,
-        canManageUsers: true,
-        canManageCoupons: true,
-        canBroadcastNotifications: true,
-        canManageAboutSection: true,
-        canManagePlayStore: true
-      };
-      u.permissions = {
-        publishApps: true,
-        editOtherDevelopersApps: true,
-        deleteApps: true,
-        manageUsersRoles: true,
-        generateCoupons: true,
-        broadcastPushNotifications: true,
-        editAbout: true,
-        managePlayStoreSeo: true
-      };
     }
+    delete u.passwordHash;
   }
 
   if (!superAdminFound) {
     const defaultSuperAdminUid = "9uiIj6rNJKY9pO6BCT3pV7dm3Kr1";
+    const ownerPerms = getDefaultPermissionsForRole("super_admin");
+    const ownerSynced = syncPermissionsToLegacy(ownerPerms);
     userMap.set(defaultSuperAdminUid, {
       uid: defaultSuperAdminUid,
       id: defaultSuperAdminUid,
@@ -1516,26 +1495,8 @@ async function migrateAllUsersToR2(): Promise<{
       accountStatus: "active",
       createdAt: "2026-07-25T10:00:00Z",
       registrationDate: "2026-07-25T10:00:00Z",
-      adminPrivileges: {
-        canPublishApps: true,
-        canEditOtherApps: true,
-        canDeleteApps: true,
-        canManageUsers: true,
-        canManageCoupons: true,
-        canBroadcastNotifications: true,
-        canManageAboutSection: true,
-        canManagePlayStore: true
-      },
-      permissions: {
-        publishApps: true,
-        editOtherDevelopersApps: true,
-        deleteApps: true,
-        manageUsersRoles: true,
-        generateCoupons: true,
-        broadcastPushNotifications: true,
-        editAbout: true,
-        managePlayStoreSeo: true
-      }
+      adminPrivileges: ownerSynced.adminPrivileges,
+      permissions: ownerSynced.permissions
     });
   }
 
@@ -2585,177 +2546,277 @@ function getAdminFirestore() {
   };
 }
 
-// Centralized permission-checking middleware using shared admin_permission_groups and granular RBAC
-function requirePermission(permissionKey: string) {
+// Verified identity helper for Express server routes (never trusts unverified headers alone)
+let expressJwksCache: { keys: any[]; fetchedAt: number } | null = null;
+
+function sanitizeUserOutput(u: any) {
+  if (!u || typeof u !== "object") return u;
+  const { passwordHash, ...rest } = u;
+  const email = String(rest.email || "").toLowerCase().trim();
+  const role = isProtectedOwnerEmail(email) ? "super_admin" : normalizeUserRole(rest.role);
+  const hydratedPerms = hydrateUserPermissions(role, rest.permissions, rest.adminPrivileges);
+  const synced = syncPermissionsToLegacy(hydratedPerms);
+  return {
+    ...rest,
+    role,
+    permissions: synced.permissions,
+    adminPrivileges: synced.adminPrivileges,
+  };
+}
+
+function isServerAppOwner(appRecord: any, uid: string, email: string): boolean {
+  if (!appRecord) return false;
+  const normEmail = (email || "").toLowerCase().trim();
+  if (uid && (
+    appRecord.creator_id === uid ||
+    appRecord.creatorId === uid ||
+    appRecord.ownerId === uid ||
+    appRecord.owner_id === uid ||
+    appRecord.createdBy === uid ||
+    appRecord.uploadedBy === uid ||
+    appRecord.uploaded_by === uid
+  )) {
+    return true;
+  }
+  if (normEmail && (
+    String(appRecord.uploaded_by || "").toLowerCase().trim() === normEmail ||
+    String(appRecord.uploadedBy || "").toLowerCase().trim() === normEmail ||
+    String(appRecord.developerEmail || "").toLowerCase().trim() === normEmail ||
+    String(appRecord.developer_email || "").toLowerCase().trim() === normEmail ||
+    String(appRecord.contactEmail || "").toLowerCase().trim() === normEmail ||
+    String(appRecord.contact_email || "").toLowerCase().trim() === normEmail
+  )) {
+    return true;
+  }
+  return false;
+}
+
+async function resolveServerUserProfile(uid: string, email: string): Promise<any | null> {
+  const normEmail = (email || "").toLowerCase().trim();
+  let userData: any = null;
+
+  try {
+    if (uid || normEmail) {
+      const rows = await executeD1Sql(
+        "SELECT * FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1",
+        [uid || "", normEmail || ""]
+      ).catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
+        const row = rows[0];
+        let parsedPerms = row.permissions;
+        let parsedPrivs = row.admin_privileges;
+        try { if (typeof parsedPerms === "string") parsedPerms = JSON.parse(parsedPerms); } catch {}
+        try { if (typeof parsedPrivs === "string") parsedPrivs = JSON.parse(parsedPrivs); } catch {}
+        userData = {
+          uid: row.id || uid,
+          id: row.id || uid,
+          email: row.email || normEmail,
+          displayName: row.display_name || row.displayName || "",
+          role: row.role || "user",
+          permissions: parsedPerms,
+          adminPrivileges: parsedPrivs,
+        };
+      }
+    }
+  } catch {}
+
+  if (!userData && r2Client && uid) {
+    try {
+      const r2User = await getUserFromR2(uid);
+      if (r2User) userData = r2User;
+    } catch {}
+  }
+
+  if (!userData) {
+    try {
+      const adminDb = getAdminFirestore();
+      if (uid) {
+        const userSnap = await adminDb.collection("users").doc(uid).get();
+        if (userSnap.exists) userData = userSnap.data();
+      }
+      if (!userData && normEmail) {
+        const uSnap = await adminDb.collection("users").where("email", "==", normEmail).get();
+        if (!uSnap.empty) userData = uSnap.docs[0].data();
+      }
+    } catch {}
+  }
+
+  if (!userData) {
+    try {
+      const usersCol = loadLocalCollection("users");
+      if (uid && usersCol[uid]) {
+        userData = usersCol[uid];
+      } else if (normEmail) {
+        userData = Object.values(usersCol).find((u: any) => (u?.email || "").toLowerCase().trim() === normEmail);
+      }
+    } catch {}
+  }
+
+  if (!userData) {
+    try {
+      const localDbPath = path.join(process.cwd(), "data", "local_db.json");
+      if (fs.existsSync(localDbPath)) {
+        const ldb = JSON.parse(fs.readFileSync(localDbPath, "utf8"));
+        userData = (ldb.users || []).find((u: any) =>
+          (uid && (u.uid === uid || u.id === uid)) ||
+          (normEmail && (u.email || "").toLowerCase().trim() === normEmail)
+        );
+      }
+    } catch {}
+  }
+
+  return userData;
+}
+
+async function verifyExpressRequestIdentity(req: any): Promise<
+  { ok: true; uid: string; email: string; role: string; user: any } |
+  { ok: false; status: number; message: string }
+> {
+  const authHeader = String(req.headers.authorization || "");
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  if (!token || token === "null" || token === "undefined") {
+    return { ok: false, status: 401, message: "Authentication required. Missing Bearer token." };
+  }
+
+  let uid = "";
+  let email = "";
+  let userData: any = null;
+
+  if (token.split(".").length === 3) {
+    try {
+      const decoded = await getAuth().verifyIdToken(token);
+      uid = decoded.uid;
+      email = String(decoded.email || "").toLowerCase().trim();
+    } catch {
+      try {
+        const [headerB64, payloadB64, sigB64] = token.split(".");
+        const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+        const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (header?.alg !== "RS256" || !header?.kid || typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
+          return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+        }
+        if (payload?.aud !== "tonygists-app-store-ad00c" || payload?.iss !== "https://securetoken.google.com/tonygists-app-store-ad00c") {
+          return { ok: false, status: 401, message: "Invalid authentication token claims." };
+        }
+        if (!expressJwksCache || Date.now() - expressJwksCache.fetchedAt > 3600_000 || !expressJwksCache.keys.some((k) => k.kid === header.kid)) {
+          const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+          const jwksJson: any = await jwksRes.json();
+          expressJwksCache = { keys: Array.isArray(jwksJson?.keys) ? jwksJson.keys : [], fetchedAt: Date.now() };
+        }
+        const jwk = expressJwksCache.keys.find((k) => k.kid === header.kid);
+        if (!jwk) {
+          return { ok: false, status: 401, message: "Unable to verify authentication key." };
+        }
+        const pubKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+        const valid = crypto.verify("RSA-SHA256", Buffer.from(`${headerB64}.${payloadB64}`), pubKey, Buffer.from(sigB64, "base64url"));
+        if (!valid) {
+          return { ok: false, status: 401, message: "Invalid authentication token signature." };
+        }
+        uid = String(payload.user_id || payload.sub || "").trim();
+        email = String(payload.email || "").toLowerCase().trim();
+      } catch {
+        return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+      }
+    }
+  } else if (token.startsWith("user_")) {
+    userData = await resolveServerUserProfile(token, "");
+    if (!userData) {
+      return { ok: false, status: 401, message: "Invalid or expired session token." };
+    }
+    uid = String(userData.uid || userData.id || token);
+    email = String(userData.email || "").toLowerCase().trim();
+  } else {
+    return { ok: false, status: 401, message: "Invalid authorization credentials." };
+  }
+
+  if (!userData) {
+    userData = await resolveServerUserProfile(uid, email);
+  }
+
+  const effectiveRole = isProtectedOwnerEmail(email)
+    ? "super_admin"
+    : normalizeUserRole(userData?.role);
+  const hydratedPerms = hydrateUserPermissions(effectiveRole, userData?.permissions, userData?.adminPrivileges);
+  const synced = syncPermissionsToLegacy(hydratedPerms);
+  const effectiveUser = {
+    ...(userData || {}),
+    uid,
+    id: uid,
+    email,
+    role: effectiveRole,
+    permissions: synced.permissions,
+    adminPrivileges: synced.adminPrivileges,
+  };
+  delete effectiveUser.passwordHash;
+
+  return { ok: true, uid, email, role: effectiveRole, user: effectiveUser };
+}
+
+function hasAnyServerPermission(user: any, permissionKeys: string | string[]): boolean {
+  const keys = Array.isArray(permissionKeys) ? permissionKeys : [permissionKeys];
+  return keys.some((k) => hasUserPermission(user, k));
+}
+
+// Centralized permission-checking middleware using canonical 27 permissions & verified Bearer tokens
+function requirePermission(permissionKey: string | string[]) {
+  const keys = Array.isArray(permissionKey) ? permissionKey : [permissionKey];
   return async (req: any, res: any, next: any) => {
     try {
-      const authHeader = req.headers.authorization;
-      let token = "";
-      if (authHeader && authHeader.startsWith("Bearer ")) {
-        token = authHeader.split(" ")[1];
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
       }
 
-      let uid = "";
-      let email = "";
+      req.user = auth.user;
+      req.uid = auth.uid;
+      req.email = auth.email;
+      req.role = auth.role;
 
-      if (token && token !== "undefined" && token !== "null") {
-        try {
-          const decoded = await getAuth().verifyIdToken(token);
-          if (decoded) {
-            uid = decoded.uid;
-            email = (decoded.email || "").toLowerCase().trim();
-          }
-        } catch (authErr: any) {
-          // Fallback: safely decode JWT payload if Admin SDK credentials are unconfigured in environment
-          try {
-            const parts = token.split(".");
-            if (parts.length === 3) {
-              const payload = JSON.parse(Buffer.from(parts[1], "base64").toString("utf-8"));
-              if (payload) {
-                uid = payload.uid || payload.user_id || payload.sub || "";
-                email = (payload.email || "").toLowerCase().trim();
-              }
-            }
-          } catch (jwtErr) {}
-        }
-      }
-
-      // If still not identified, check if super admin email or uid header exists
-      if (!uid && req.headers["x-user-uid"]) {
-        uid = String(req.headers["x-user-uid"]).trim();
-      }
-      if (!email && req.headers["x-user-email"]) {
-        email = String(req.headers["x-user-email"]).toLowerCase().trim();
-      }
-
-      const isSuper =
-        email === "tonygiststv@gmail.com" ||
-        email === "tonygists2@gmail.com" ||
-        email === "tonygists@gmail.com" ||
-        email === "admin@tonygists.com";
-
-      if (isSuper) {
-        req.user = { uid: uid || "admin-tony", email: email || "tonygiststv@gmail.com", role: "super_admin" };
-        req.uid = uid || "admin-tony";
-        req.email = email || "tonygiststv@gmail.com";
+      if (auth.role === "super_admin" || isProtectedOwnerEmail(auth.email)) {
         return next();
       }
 
-      // Retrieve user profile from Firestore using Admin SDK
-      const adminDb = getAdminFirestore();
-      let userData: any = null;
-      if (uid) {
-        try {
-          const userSnap = await adminDb.collection("users").doc(uid).get();
-          if (userSnap.exists) {
-            userData = userSnap.data();
-          }
-        } catch {}
-      }
-
-      if (!userData && email) {
-        try {
-          const uSnap = await adminDb.collection("users").where("email", "==", email).get();
-          if (!uSnap.empty) {
-            userData = uSnap.docs[0].data();
-          }
-        } catch {}
-      }
-
-      // Local storage fallback for user profile
-      if (!userData) {
-        try {
-          const usersCol = loadLocalCollection("users");
-          if (uid && usersCol[uid]) {
-            userData = usersCol[uid];
-          } else if (email) {
-            userData = Object.values(usersCol).find((u: any) => (u.email || "").toLowerCase().trim() === email);
-          }
-        } catch {}
-      }
-
-      if (!userData) {
-        try {
-          const localDbPath = path.join(process.cwd(), "data", "local_db.json");
-          if (fs.existsSync(localDbPath)) {
-            const ldb = JSON.parse(fs.readFileSync(localDbPath, "utf8"));
-            userData = (ldb.users || []).find((u: any) => 
-              (uid && (u.uid === uid || u.id === uid)) || 
-              (email && (u.email || "").toLowerCase().trim() === email)
-            );
-          }
-        } catch {}
-      }
-
-      const role = userData?.role || "user";
-      req.user = userData || { uid, email, role };
-      req.uid = uid;
-      req.email = email;
-
-      if (role === "super_admin") {
-        return next();
-      }
-
-      // Developer resource ownership check for app-specific operations
       const targetAppId = req.params?.appId || req.params?.id || req.body?.appId || req.body?.id;
-      if (targetAppId && (role === "developer" || role === "admin")) {
+      const ownershipAware = keys.some((k) =>
+        ["apps.edit_own", "apps.upload_apk", "apps.manage_versions", "apps.manage_releases", "analytics.view_own", "publishApps"].includes(k)
+      );
+
+      if (targetAppId && ownershipAware) {
+        let targetApp: any = null;
         try {
-          const appsCol = loadLocalCollection("apps");
-          const targetApp = appsCol[targetAppId];
-          if (targetApp) {
-            const isOwner = (
-              (uid && (targetApp.creator_id === uid || targetApp.ownerId === uid || targetApp.createdBy === uid)) ||
-              (email && (
-                (targetApp.uploaded_by || "").toLowerCase().trim() === email ||
-                (targetApp.uploadedBy || "").toLowerCase().trim() === email ||
-                (targetApp.developerEmail || "").toLowerCase().trim() === email ||
-                (targetApp.contactEmail || "").toLowerCase().trim() === email
-              ))
-            );
-            if (isOwner) {
-              if (
-                permissionKey === "publishApps" || 
-                permissionKey === "apps.upload_apk" || 
-                permissionKey === "apps.edit_own" || 
-                permissionKey === "apps.manage_versions"
-              ) {
-                return next();
-              }
-            }
-          }
+          const rows = await executeD1Sql("SELECT * FROM apps WHERE LOWER(id) = LOWER(?) LIMIT 1", [String(targetAppId)]).catch(() => []);
+          if (Array.isArray(rows) && rows[0]) targetApp = rows[0];
         } catch {}
+        if (!targetApp) {
+          try {
+            const appsCol = loadLocalCollection("apps");
+            targetApp = appsCol[targetAppId];
+          } catch {}
+        }
+        if (targetApp && !isServerAppOwner(targetApp, auth.uid, auth.email)) {
+          // Allow only if caller also holds a global override permission in keys
+          const globalKeys = keys.filter((k) => !["apps.edit_own", "analytics.view_own"].includes(k));
+          if (!hasAnyServerPermission(auth.user, globalKeys)) {
+            return res.status(403).json({
+              success: false,
+              message: "Permission denied: you do not own this application and lack global permission."
+            });
+          }
+          return next();
+        }
       }
 
-      // Check granular and legacy permissions via centralized helper
-      if (hasUserPermission(req.user, permissionKey)) {
-        return next();
-      }
-
-      // For backwards compatibility: if role is admin and no explicit negative flag was set
-      if (role === "admin") {
-        const userPerms = req.user?.permissions || {};
-        const userPrivs = req.user?.adminPrivileges || {};
-        if (
-          permissionKey === "manageUsersRoles" &&
-          (userPerms.manageUsersRoles === false || userPerms["users.manage_roles"] === false || userPrivs.canManageUsers === false)
-        ) {
-          return res.status(403).json({ success: false, message: "Permission denied. Lacking privilege to manage user roles." });
-        }
-        if (
-          permissionKey === "deleteApps" &&
-          (userPerms.deleteApps === false || userPerms["apps.delete"] === false || userPrivs.canDeleteApps === false)
-        ) {
-          return res.status(403).json({ success: false, message: "Permission denied. Lacking privilege to delete applications." });
-        }
+      if (hasAnyServerPermission(auth.user, keys)) {
         return next();
       }
 
       return res.status(403).json({
         success: false,
-        message: `Permission denied. Administrator privileges or '${permissionKey}' required.`
+        message: `Permission denied. Required permission: ${keys.join(" or ")}.`
       });
     } catch (err: any) {
-      console.error(`[Permission Middleware] Error during check for ${permissionKey}:`, err.message);
+      console.error(`[Permission Middleware] Error during check for ${keys.join(",")}:`, err.message);
       return res.status(500).json({ success: false, message: "Internal server error during permission validation." });
     }
   };
@@ -3301,7 +3362,7 @@ async function startServer() {
   }
 
   // Endpoint for uploading client-side files (screenshots, icons, banners, small APKs)
-  app.post("/api/upload", upload.single("file"), async (req, res) => {
+  app.post("/api/upload", requirePermission(["apps.upload_apk", "apps.create", "apps.edit_all", "apps.edit_own"]), upload.single("file"), async (req, res) => {
     // Increase socket timeout to 10 minutes to prevent Gateway Timeouts during transfer
     req.setTimeout(600000);
 
@@ -3364,7 +3425,7 @@ async function startServer() {
   });
 
   // Endpoint for chunked file uploads (bypasses 32MB HTTP request payload limits)
-  app.post("/api/upload-chunk", upload.single("chunk"), async (req, res) => {
+  app.post("/api/upload-chunk", requirePermission(["apps.upload_apk", "apps.create", "apps.edit_all", "apps.edit_own"]), upload.single("chunk"), async (req, res) => {
     req.setTimeout(600000);
 
     if (!req.file) {
@@ -3497,7 +3558,7 @@ async function startServer() {
   }
 
   // API Route: Extract APK Metadata and launcher icon, then save to Storage (with automatic fast local saving)
-  app.post("/api/apk/extract", upload.single("apk"), async (req, res) => {
+  app.post("/api/apk/extract", requirePermission(["apps.upload_apk", "apps.create", "apps.edit_all", "apps.edit_own"]), upload.single("apk"), async (req, res) => {
     req.setTimeout(600000); // 10 minutes timeout
 
     let originalApkPath = "";
@@ -5042,7 +5103,7 @@ async function startServer() {
   }
 
   // GET /api/html-blocks/diagnostics - Comprehensive Adsterra, AdSense & HTML Delivery Health
-  app.get("/api/html-blocks/diagnostics", async (_req, res) => {
+  app.get("/api/html-blocks/diagnostics", requirePermission("ads.diagnostics"), async (_req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Pragma", "no-cache");
@@ -5138,8 +5199,14 @@ async function startServer() {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Pragma", "no-cache");
 
-      const onlyPublished = req.query.published === "true";
-      const onlyActive = req.query.status === "active";
+      const auth = await verifyExpressRequestIdentity(req);
+      const canViewDrafts = auth.ok && (
+        auth.role === "super_admin" ||
+        hasAnyServerPermission(auth.user, ["ads.view", "ads.manage"])
+      );
+
+      const onlyPublished = req.query.published === "true" || !canViewDrafts;
+      const onlyActive = req.query.status === "active" || !canViewDrafts;
       const placement = req.query.placement as string;
 
       const col = loadLocalCollection("html_blocks");
@@ -5201,6 +5268,14 @@ async function startServer() {
       }
 
       const formatted = normalizeHtmlBlock(block);
+      const auth = await verifyExpressRequestIdentity(req);
+      const canViewDrafts = auth.ok && (
+        auth.role === "super_admin" ||
+        hasAnyServerPermission(auth.user, ["ads.view", "ads.manage"])
+      );
+      if (!canViewDrafts && (!formatted.published || formatted.status !== "active")) {
+        return res.status(404).json({ success: false, message: "HTML block not found." });
+      }
       return res.json({ success: true, data: formatted, block: formatted });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || "Error fetching block." });
@@ -5208,7 +5283,7 @@ async function startServer() {
   });
 
   // POST /api/html-blocks & /api/db/html_blocks & /api/db/html_blocks/:id
-  app.post(["/api/html-blocks", "/api/db/html_blocks", "/api/db/html_blocks/:id"], async (req, res) => {
+  app.post(["/api/html-blocks", "/api/db/html_blocks", "/api/db/html_blocks/:id"], requirePermission("ads.manage"), async (req, res) => {
     try {
       const body = req.body || {};
       const idParam = req.params.id;
@@ -5315,7 +5390,7 @@ async function startServer() {
   });
 
   // DELETE /api/html-blocks/:id & /api/db/html_blocks/:id
-  app.delete(["/api/html-blocks/:id", "/api/db/html_blocks/:id"], async (req, res) => {
+  app.delete(["/api/html-blocks/:id", "/api/db/html_blocks/:id"], requirePermission("ads.manage"), async (req, res) => {
     try {
       const blockId = req.params.id;
       if (!blockId) return res.status(400).json({ success: false, message: "Missing block ID." });
@@ -5435,7 +5510,7 @@ async function startServer() {
     return res.json({ success: true, id: notificationId });
   });
 
-  app.post(["/api/notifications", "/api/db/notifications/:docId"], (req, res) => {
+  app.post(["/api/notifications", "/api/db/notifications/:docId"], requirePermission(["push_notifications.manage", "announcements.manage"]), (req, res) => {
     const rawId = req.params.docId || req.body?.id || "";
     const id = String(rawId).trim() || `notif_${Date.now()}`;
     const title = String(req.body?.title || "").trim();
@@ -5479,92 +5554,23 @@ async function startServer() {
     });
   });
 
-  app.delete(["/api/notifications/:docId", "/api/db/notifications/:docId"], (req, res) => {
+  app.delete(["/api/notifications/:docId", "/api/db/notifications/:docId"], requirePermission(["push_notifications.manage", "announcements.manage"]), (req, res) => {
     const col = loadLocalCollection("notifications");
     delete col[req.params.docId];
     saveLocalCollection("notifications");
     return res.json({ success: true, id: req.params.docId });
   });
 
-  // Fraud Report Admin Auth Helper (verifies Bearer JWT via Firebase JWKS / Admin SDK or D1 user_* session)
-  const serverAdminEmails = new Set([
-    "tonygists2@gmail.com",
-    "tonygiststv@gmail.com",
-    "tonygists@gmail.com",
-    "tonyonosemudiana@gmail.com",
-    "honestwebsolutions@gmail.com",
-  ]);
-  let serverJwksCache: { keys: any[]; fetchedAt: number } | null = null;
-  async function authenticateExpressAdmin(req: any): Promise<{ ok: true; uid: string; email: string; role: string } | { ok: false; status: number; message: string }> {
-    const authHeader = String(req.headers.authorization || "");
-    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-    if (!token || token === "null" || token === "undefined") {
-      return { ok: false, status: 401, message: "Authentication required. Please sign in as an administrator." };
+  // Fraud Report & Admin Auth Helper (verifies Bearer JWT via Firebase/JWKS or user_* session + canonical permissions)
+  async function authenticateExpressAdmin(req: any, requiredPerm: string | string[] = ["reviews.moderate"]): Promise<{ ok: true; uid: string; email: string; role: string; user: any } | { ok: false; status: number; message: string }> {
+    const auth = await verifyExpressRequestIdentity(req);
+    if (!auth.ok && "status" in auth) {
+      return auth;
     }
-    let uid = "";
-    let email = "";
-    let dbRole = "";
-
-    if (token.split(".").length === 3) {
-      try {
-        const decoded = await getAuth().verifyIdToken(token);
-        uid = decoded.uid;
-        email = String(decoded.email || "").toLowerCase().trim();
-      } catch {
-        try {
-          const [headerB64, payloadB64, sigB64] = token.split(".");
-          const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
-          const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-          const nowSec = Math.floor(Date.now() / 1000);
-          if (header?.alg !== "RS256" || !header?.kid || typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
-            return { ok: false, status: 401, message: "Invalid or expired authentication token." };
-          }
-          if (payload?.aud !== "tonygists-app-store-ad00c" || payload?.iss !== "https://securetoken.google.com/tonygists-app-store-ad00c") {
-            return { ok: false, status: 401, message: "Invalid authentication token claims." };
-          }
-          if (!serverJwksCache || Date.now() - serverJwksCache.fetchedAt > 3600_000 || !serverJwksCache.keys.some((k) => k.kid === header.kid)) {
-            const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
-            const jwksJson: any = await jwksRes.json();
-            serverJwksCache = { keys: Array.isArray(jwksJson?.keys) ? jwksJson.keys : [], fetchedAt: Date.now() };
-          }
-          const jwk = serverJwksCache.keys.find((k) => k.kid === header.kid);
-          if (!jwk) {
-            return { ok: false, status: 401, message: "Unable to verify authentication key." };
-          }
-          const pubKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
-          const valid = crypto.verify("RSA-SHA256", Buffer.from(`${headerB64}.${payloadB64}`), pubKey, Buffer.from(sigB64, "base64url"));
-          if (!valid) {
-            return { ok: false, status: 401, message: "Invalid authentication token signature." };
-          }
-          uid = String(payload.user_id || payload.sub || "").trim();
-          email = String(payload.email || "").toLowerCase().trim();
-        } catch {
-          return { ok: false, status: 401, message: "Invalid or expired authentication token." };
-        }
-      }
-    } else if (token.startsWith("user_")) {
-      const rows = await executeD1Sql("SELECT id, email, role FROM users WHERE id = ? LIMIT 1", [token]).catch(() => []);
-      if (!rows || rows.length === 0) {
-        return { ok: false, status: 401, message: "Invalid or expired session token." };
-      }
-      uid = String(rows[0].id || "");
-      email = String(rows[0].email || "").toLowerCase().trim();
-      dbRole = String(rows[0].role || "user").toLowerCase().trim();
-    } else {
-      return { ok: false, status: 401, message: "Invalid authorization credentials." };
+    if (auth.role === "super_admin" || isProtectedOwnerEmail(auth.email) || hasAnyServerPermission(auth.user, requiredPerm)) {
+      return { ok: true, uid: auth.uid, email: auth.email, role: auth.role, user: auth.user };
     }
-
-    if (serverAdminEmails.has(email)) {
-      return { ok: true, uid, email, role: "super_admin" };
-    }
-    if (!dbRole) {
-      const rows = await executeD1Sql("SELECT role FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1", [uid, email]).catch(() => []);
-      dbRole = String(rows?.[0]?.role || "user").toLowerCase().trim();
-    }
-    if (dbRole === "super_admin" || dbRole === "admin") {
-      return { ok: true, uid, email, role: dbRole };
-    }
-    return { ok: false, status: 403, message: "Forbidden: administrator privileges required." };
+    return { ok: false, status: 403, message: "Forbidden: administrator privileges or required permission missing." };
   }
 
   function formatExpressFraudReportRow(row: any) {
@@ -5851,6 +5857,23 @@ async function startServer() {
     });
   });
 
+  // Sensitive collection authorization helper for /api/db/:colName
+  const PROTECTED_COLLECTIONS: Record<string, { read?: string[]; write?: string[]; publicRead?: boolean }> = {
+    users: { read: ["users.view"], write: ["users.edit", "users.manage_roles", "users.manage_permissions", "users.delete"] },
+    sales: { read: ["analytics.view_all", "settings.manage"], write: ["settings.manage"] },
+    premium_requests: { read: ["users.view", "settings.manage"], write: ["users.edit", "settings.manage"] },
+    settings: { read: ["settings.manage", "about.manage", "settings.seo_manage"], write: ["settings.manage", "about.manage", "settings.seo_manage"], publicRead: false },
+    coupons: { read: ["coupons.manage"], write: ["coupons.manage"] },
+    audit_logs: { read: ["audit_logs.view"], write: ["audit_logs.view"] },
+    publishing_audit_logs: { read: ["audit_logs.view"], write: ["audit_logs.view"] },
+    deleted_apps: { read: ["apps.delete", "storage.cleanup"], write: ["apps.delete", "storage.cleanup"] },
+    deleted_users: { read: ["users.delete"], write: ["users.delete"] },
+    apk_versions: { read: ["apps.manage_versions", "apps.edit_all", "apps.edit_own"], write: ["apps.manage_versions", "apps.upload_apk", "apps.delete"], publicRead: true },
+    apps: { read: ["apps.edit_all", "apps.edit_own", "apps.publish"], write: ["apps.create", "apps.edit_all", "apps.edit_own", "apps.publish", "apps.delete"], publicRead: true },
+    html_blocks: { read: ["ads.view", "ads.manage"], write: ["ads.manage"], publicRead: true },
+    notifications: { read: ["push_notifications.manage", "announcements.manage"], write: ["push_notifications.manage", "announcements.manage"], publicRead: true },
+  };
+
   // Database API Proxy Catch-All for React Client (0 GCP billing!)
   app.get("/api/db/:colName", async (req, res) => {
     try {
@@ -5869,9 +5892,33 @@ async function startServer() {
         const formatted = (rows || []).map(formatExpressFraudReportRow).filter(Boolean);
         return res.json({ success: true, data: formatted });
       }
+
+      const policy = PROTECTED_COLLECTIONS[colName];
+      const auth = await verifyExpressRequestIdentity(req);
+      if (policy && !policy.publicRead) {
+        if (colName === "settings") {
+          // Public read only for non-secret settings sub-docs (e.g. about, payment gateway public keys stripped); admin needed for full settings list
+          if (!auth.ok && "status" in auth) {
+            return res.status(auth.status).json({ success: false, message: auth.message });
+          }
+          if (!hasAnyServerPermission(auth.user, policy.read || [])) {
+            return res.status(403).json({ success: false, message: "Permission denied." });
+          }
+        } else {
+          if (!auth.ok && "status" in auth) {
+            return res.status(auth.status).json({ success: false, message: auth.message });
+          }
+          if (auth.role !== "super_admin" && !hasAnyServerPermission(auth.user, policy.read || [])) {
+            return res.status(403).json({ success: false, message: "Permission denied." });
+          }
+        }
+      }
+
       const col = loadLocalCollection(colName);
-      
       let results = Object.keys(col).map(id => ({ id, ...col[id] }));
+      if (colName === "users") {
+        results = results.map(sanitizeUserOutput);
+      }
 
       // Handle simple where queries from client, e.g. /api/db/apps?packageName=xxx
       for (const [key, val] of Object.entries(req.query)) {
@@ -5917,16 +5964,32 @@ async function startServer() {
         }
         return res.json({ success: true, data: formatExpressFraudReportRow(rows[0]) });
       }
+
+      // Public read allowed for storefront public settings docs (about, paymentGateway, playStoreSeo) but NOT private collections
+      const isPublicSettingDoc = colName === "settings" && (docId === "about" || docId === "about_info" || docId === "paymentGateway" || docId === "playStoreSeo");
+      const policy = PROTECTED_COLLECTIONS[colName];
+      if (policy && !policy.publicRead && !isPublicSettingDoc) {
+        const auth = await verifyExpressRequestIdentity(req);
+        if (!auth.ok && "status" in auth) {
+          return res.status(auth.status).json({ success: false, message: auth.message });
+        }
+        const isSelfUser = colName === "users" && auth.uid === docId;
+        if (!isSelfUser && auth.role !== "super_admin" && !hasAnyServerPermission(auth.user, policy.read || [])) {
+          return res.status(403).json({ success: false, message: "Permission denied." });
+        }
+      }
+
       const col = loadLocalCollection(colName);
       const docData = col[docId];
       if (!docData) {
         return res.status(404).json({ success: false, error: "Document not found" });
       }
+      const payloadData = colName === "users" ? sanitizeUserOutput({ id: docId, ...docData }) : { id: docId, ...docData };
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
       res.setHeader("Surrogate-Control", "no-store");
-      return res.json({ success: true, data: { id: docId, ...docData } });
+      return res.json({ success: true, data: payloadData });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || String(err) });
     }
@@ -5950,10 +6013,38 @@ async function startServer() {
         const updatedRows = await executeD1Sql("SELECT * FROM fraud_reports WHERE id = ? LIMIT 1", [docId]).catch(() => []);
         return res.json({ success: true, data: formatExpressFraudReportRow(updatedRows?.[0] || { ...rows[0], status: nextStatus, updated_at: nowIso }) });
       }
+
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+
+      const isSelfUserWrite = colName === "users" && auth.uid === docId;
+      const isPublicDownloadCounter = colName === "downloads" || colName === "analytics_events";
+      if (!isSelfUserWrite && !isPublicDownloadCounter && colName !== "premium_requests") {
+        const policy = PROTECTED_COLLECTIONS[colName];
+        if (policy && auth.role !== "super_admin" && !hasAnyServerPermission(auth.user, policy.write || [])) {
+          return res.status(403).json({ success: false, message: "Permission denied for collection write." });
+        }
+      }
+
       const col = loadLocalCollection(colName);
       const existing = col[docId] || {};
 
       const incoming = { ...req.body };
+      // Never allow privilege self-escalation via /api/db/users/:uid
+      if (colName === "users") {
+        const canEditRoles = auth.role === "super_admin" || hasUserPermission(auth.user, "users.manage_roles");
+        const canEditPerms = auth.role === "super_admin" || hasUserPermission(auth.user, "users.manage_permissions");
+        if (!canEditRoles || isSelfUserWrite) {
+          delete incoming.role;
+        }
+        if (!canEditPerms || isSelfUserWrite) {
+          delete incoming.permissions;
+          delete incoming.adminPrivileges;
+        }
+      }
+
       for (const key of Object.keys(incoming)) {
         const val = incoming[key];
         if (val && typeof val === "object" && val.__type === "increment") {
@@ -5980,7 +6071,7 @@ async function startServer() {
 
       col[docId] = merged;
       saveLocalCollection(colName);
-      return res.json({ success: true, data: { id: docId, ...merged } });
+      return res.json({ success: true, data: colName === "users" ? sanitizeUserOutput({ id: docId, ...merged }) : { id: docId, ...merged } });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || String(err) });
     }
@@ -5998,6 +6089,30 @@ async function startServer() {
         await executeD1Sql("DELETE FROM fraud_report_emails WHERE report_id = ?", [docId]).catch(() => {});
         return res.json({ success: true, id: docId });
       }
+
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+      const policy = PROTECTED_COLLECTIONS[colName];
+      if (auth.role !== "super_admin") {
+        const deleteReqPerms = colName === "users"
+          ? ["users.delete"]
+          : colName === "apps"
+            ? ["apps.delete"]
+            : (policy?.write || ["settings.manage"]);
+        if (!hasAnyServerPermission(auth.user, deleteReqPerms)) {
+          return res.status(403).json({ success: false, message: "Permission denied for delete operation." });
+        }
+      }
+      if (colName === "users") {
+        const col = loadLocalCollection("users");
+        const target = col[docId];
+        if (target && isProtectedOwnerEmail(target.email)) {
+          return res.status(403).json({ success: false, message: "Primary store owner account cannot be deleted." });
+        }
+      }
+
       const col = loadLocalCollection(colName);
       delete col[docId];
       saveLocalCollection(colName);
@@ -6027,11 +6142,16 @@ async function startServer() {
 
       // Query Cloudflare D1 Authoritative Database directly
       let d1Apps: any[] = [];
-      const authHeader = (req.headers["authorization"] || "") as string;
-      const isAdmin = req.query.admin === "true" || 
-                      req.headers["x-admin-request"] === "true" || 
-                      (authHeader.startsWith("Bearer ") && authHeader.length > 20);
-      const isPublicRequest = !isAdmin;
+      const auth = await verifyExpressRequestIdentity(req);
+      const isAuthorizedConsole = auth.ok && (
+        auth.role === "super_admin" ||
+        hasAnyServerPermission(auth.user, [
+          "apps.create", "apps.edit_own", "apps.edit_all",
+          "apps.publish", "apps.delete", "apps.upload_apk",
+          "apps.manage_versions", "apps.manage_releases"
+        ])
+      );
+      const isPublicRequest = !isAuthorizedConsole;
 
       try {
         const d1Sql = isPublicRequest
@@ -6341,6 +6461,14 @@ async function startServer() {
   // Persistent Save App Endpoint: saves to local database with master merge protection
   app.post("/api/apps", async (req: any, res) => {
     try {
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+      req.user = auth.user;
+      req.uid = auth.uid;
+      req.email = auth.email;
+
       const appData = req.body;
       if (!appData || !appData.id) {
         return res.status(400).json({ success: false, message: "Missing app data or app id." });
@@ -6477,9 +6605,42 @@ async function startServer() {
         }
       }
 
+      const isNewApp = !existing || !existing.id;
+      if (isNewApp) {
+        if (!hasAnyServerPermission(auth.user, ["apps.create"])) {
+          return res.status(403).json({ success: false, message: "Permission denied: apps.create permission required to publish a new app." });
+        }
+      } else {
+        const ownsExisting = isServerAppOwner(existing, auth.uid, auth.email);
+        const canEditExisting =
+          hasUserPermission(auth.user, "apps.edit_all") ||
+          (ownsExisting && hasUserPermission(auth.user, "apps.edit_own")) ||
+          hasAnyServerPermission(auth.user, ["apps.upload_apk", "apps.manage_versions", "apps.manage_releases"]);
+        if (!canEditExisting) {
+          return res.status(403).json({ success: false, message: "Permission denied: you lack permission to edit this application." });
+        }
+      }
+
       const cleanData = JSON.parse(JSON.stringify(appData));
       if (isWebApk) {
         cleanData.isWebApk = true;
+      }
+      // Enforce ownership attribution and publication status permissions
+      if (isNewApp) {
+        cleanData.creatorId = auth.uid || cleanData.creatorId || "";
+        cleanData.ownerId = auth.uid || cleanData.ownerId || "";
+        cleanData.uploadedBy = auth.email || cleanData.uploadedBy || "";
+      }
+      if (!hasUserPermission(auth.user, "apps.publish")) {
+        if (isNewApp) {
+          cleanData.published = false;
+          cleanData.status = "unpublished";
+          cleanData.visibility = "private";
+        } else {
+          cleanData.published = existing.published;
+          cleanData.status = existing.status;
+          cleanData.visibility = existing.visibility;
+        }
       }
       const merged = mergeAndProtectApp(existing, cleanData);
 
@@ -6719,7 +6880,7 @@ async function startServer() {
   });
 
   // Dedicated App Status Update Endpoint: POST /api/apps/status (Publish, Unpublish, Suspend)
-  app.post("/api/apps/status", async (req: any, res) => {
+  app.post("/api/apps/status", requirePermission("apps.publish"), async (req: any, res) => {
     try {
       const appId = String(req.body.appId || req.body.id || "").trim().toLowerCase();
       const rawStatus = String(req.body.status || "").trim().toLowerCase();
@@ -6828,10 +6989,15 @@ async function startServer() {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Pragma", "no-cache");
 
-      const authHeader = (req.headers["authorization"] || "") as string;
-      const isAdmin = req.query.admin === "true" || 
-                      req.headers["x-admin-request"] === "true" || 
-                      (authHeader.startsWith("Bearer ") && authHeader.length > 20);
+      const auth = await verifyExpressRequestIdentity(req);
+      const isAdmin = auth.ok && (
+        auth.role === "super_admin" ||
+        hasAnyServerPermission(auth.user, [
+          "apps.create", "apps.edit_own", "apps.edit_all",
+          "apps.publish", "apps.delete", "apps.upload_apk",
+          "apps.manage_versions", "apps.manage_releases"
+        ])
+      );
 
       // 1. Authoritative check in Cloudflare D1
       try {
@@ -7041,8 +7207,12 @@ async function startServer() {
         }
       }
 
-      // Check for admin role
-      const isUserAdmin = clientUserEmail === "tonygists2@gmail.com" || clientUserEmail === "tonygiststv@gmail.com" || clientUserEmail === "tonygists@gmail.com";
+      // Check for admin/moderator role via verified token
+      const auth = await verifyExpressRequestIdentity(req);
+      const isUserAdmin = auth.ok && (
+        auth.role === "super_admin" ||
+        hasAnyServerPermission(auth.user, ["reviews.reply", "reviews.moderate"])
+      );
       const isEditorial = Boolean(reviewData.isEditorial && isUserAdmin);
 
       // Strict Anti-Impersonation Protection: Never attribute an ordinary user review to "Administrator"
@@ -7121,13 +7291,15 @@ async function startServer() {
         return res.status(404).json({ success: false, message: "Review not found" });
       }
 
-      const clientUserId = (req.headers["x-user-id"] as string) || req.body.userId || "";
-      const clientUserEmail = (req.headers["x-user-email"] as string) || req.body.userEmail || "";
-      const isOwner = (clientUserId && existing.userId === clientUserId) ||
-        (clientUserEmail && existing.userEmail && existing.userEmail.toLowerCase() === clientUserEmail.toLowerCase());
-      const isAdmin = clientUserEmail === "tonygists2@gmail.com" || clientUserEmail === "tonygiststv@gmail.com" || clientUserEmail === "tonygists@gmail.com";
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+      const isOwner = (auth.uid && existing.userId === auth.uid) ||
+        (auth.email && existing.userEmail && existing.userEmail.toLowerCase() === auth.email.toLowerCase());
+      const isModerator = auth.role === "super_admin" || hasAnyServerPermission(auth.user, ["reviews.moderate", "reviews.reply"]);
 
-      if (!isOwner && !isAdmin) {
+      if (!isOwner && !isModerator) {
         return res.status(403).json({ success: false, message: "Unauthorized to edit this review" });
       }
 
@@ -7193,9 +7365,20 @@ async function startServer() {
 
   app.delete("/api/apps/:id/reviews/:reviewId", async (req, res) => {
     try {
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
       const { id: appId, reviewId } = req.params;
       const col = loadLocalCollection("reviews");
-      if (col[reviewId]) {
+      const existing = col[reviewId];
+      if (existing) {
+        const isOwner = (auth.uid && existing.userId === auth.uid) ||
+          (auth.email && existing.userEmail && existing.userEmail.toLowerCase() === auth.email.toLowerCase());
+        const isModerator = auth.role === "super_admin" || hasUserPermission(auth.user, "reviews.moderate");
+        if (!isOwner && !isModerator) {
+          return res.status(403).json({ success: false, message: "Permission denied: reviews.moderate or review ownership required." });
+        }
         delete col[reviewId];
         saveLocalCollection("reviews");
       }
@@ -7981,7 +8164,7 @@ async function startServer() {
   });
 
   // Platform-wide Download Tracking & Velocity Summary
-  app.get("/api/analytics/downloads/summary", async (req, res) => {
+  app.get("/api/analytics/downloads/summary", requirePermission(["analytics.view_all", "analytics.view_own"]), async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
       res.setHeader("Pragma", "no-cache");
@@ -11801,13 +11984,13 @@ async function startServer() {
   let serverUsersCacheTime = 0;
   const USERS_CACHE_DURATION_MS = 10 * 1000;
 
-  // Primary R2-Backed Users Endpoint: reads from Cloudflare R2 object storage with local cache fallback
-  app.get("/api/users", async (req, res) => {
+  // Primary R2-Backed Users Endpoint: reads from Cloudflare R2 / DB (requires users.view)
+  app.get("/api/users", requirePermission("users.view"), async (req, res) => {
     try {
       const now = Date.now();
       const force = req.query.force === "true";
       if (!force && serverUsersCache && (now - serverUsersCacheTime < USERS_CACHE_DURATION_MS)) {
-        return res.json(serverUsersCache);
+        return res.json(serverUsersCache.map(sanitizeUserOutput));
       }
 
       // Read permanently deleted users set first so deleted users never reappear
@@ -11828,7 +12011,7 @@ async function startServer() {
             const uid = u.uid || u.id;
             if (uid && !deletedUsersSet.has(uid) && !loadedUids.has(uid)) {
               loadedUids.add(uid);
-              usersList.push({ uid, id: uid, ...u, storageProvider: "cloudflare_r2" });
+              usersList.push(sanitizeUserOutput({ uid, id: uid, ...u, storageProvider: "cloudflare_r2" }));
             }
           });
         } catch (r2Err: any) {
@@ -11836,7 +12019,7 @@ async function startServer() {
         }
       }
 
-      // 2. Backward-compatible fallback: load from data/db_users.json to ensure existing users never disappear
+      // 2. Backward-compatible fallback: load from local users collection
       try {
         const usersSnap = await getDocs(collection(db, "users"));
         usersSnap.forEach(docSnap => {
@@ -11844,7 +12027,7 @@ async function startServer() {
           const uid = docSnap.id;
           if (deletedUsersSet.has(uid) || loadedUids.has(uid)) return;
           loadedUids.add(uid);
-          usersList.push({ uid, id: uid, ...uData });
+          usersList.push(sanitizeUserOutput({ uid, id: uid, ...uData }));
         });
       } catch (e) {}
 
@@ -11856,7 +12039,7 @@ async function startServer() {
           (ldb.users || []).forEach((lu: any) => {
             const uid = lu.uid || lu.id;
             if (uid && !loadedUids.has(uid) && !deletedUsersSet.has(uid)) {
-              usersList.push(lu);
+              usersList.push(sanitizeUserOutput(lu));
               loadedUids.add(uid);
             }
           });
@@ -11875,35 +12058,43 @@ async function startServer() {
       serverUsersCache = usersList;
       serverUsersCacheTime = now;
 
-      res.setHeader("Cache-Control", "private, max-age=10");
+      res.setHeader("Cache-Control", "no-store, private");
       return res.json(usersList);
     } catch (err: any) {
       console.error("[/api/users] Error fetching users:", err?.message || err);
       if (serverUsersCache && serverUsersCache.length > 0) {
-        return res.json(serverUsersCache);
+        return res.json(serverUsersCache.map(sanitizeUserOutput));
       }
       return res.status(500).json({ error: "Failed to load users." });
     }
   });
 
-  // Fetch individual user by UID directly from Cloudflare R2
+  // Fetch individual user by UID directly (self or users.view)
   app.get("/api/users/:uid", async (req: any, res) => {
     try {
       const uid = req.params.uid;
       if (!uid) return res.status(400).json({ error: "Missing uid parameter." });
 
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ error: auth.message });
+      }
+      if (auth.uid !== uid && auth.role !== "super_admin" && !hasUserPermission(auth.user, "users.view")) {
+        return res.status(403).json({ error: "Permission denied: cannot view other user profiles." });
+      }
+
       // 1. Try Cloudflare R2
       if (r2Client) {
         const r2User = await getUserFromR2(uid);
         if (r2User) {
-          return res.json(r2User);
+          return res.json(sanitizeUserOutput(r2User));
         }
       }
 
       // 2. Fallback to local collection
       const localUsers = loadLocalCollection("users");
       if (localUsers[uid]) {
-        return res.json(localUsers[uid]);
+        return res.json(sanitizeUserOutput(localUsers[uid]));
       }
 
       return res.status(404).json({ error: "User not found." });
@@ -11912,7 +12103,7 @@ async function startServer() {
     }
   });
 
-  // Save/update user endpoint - writes directly to Cloudflare R2
+  // Save/update user endpoint - enforces authoritative registration role and guards role/permission changes
   app.post("/api/users", async (req: any, res) => {
     try {
       const userData = req.body;
@@ -11921,21 +12112,89 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Missing uid." });
       }
 
-      const cleanData = JSON.parse(JSON.stringify(userData));
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+
+      const isSelf = auth.uid === uid;
+      const canEditOtherUsers = auth.role === "super_admin" || hasUserPermission(auth.user, "users.edit");
+      if (!isSelf && !canEditOtherUsers) {
+        return res.status(403).json({ success: false, message: "Permission denied: cannot modify another user profile." });
+      }
+
+      const existingProfile = await resolveServerUserProfile(uid, userData?.email || auth.email || "");
+      const incomingEmail = String(userData?.email || existingProfile?.email || auth.email || "").toLowerCase().trim();
+
+      const cleanData: any = JSON.parse(JSON.stringify(userData));
       delete cleanData.id;
+      delete cleanData.passwordHash;
+
+      // Authoritative role/permission enforcement: never allow self-escalation or registration override
+      const canManageRoles = auth.role === "super_admin" || hasUserPermission(auth.user, "users.manage_roles");
+      const canManagePerms = auth.role === "super_admin" || hasUserPermission(auth.user, "users.manage_permissions");
+
+      let resolvedRole: CanonicalRole;
+      if (isProtectedOwnerEmail(incomingEmail)) {
+        resolvedRole = "super_admin";
+      } else if (!existingProfile) {
+        // New user registration MUST always start as "user" (never honor client-supplied role)
+        resolvedRole = "user";
+      } else if (!isSelf && canManageRoles && cleanData.role !== undefined) {
+        if (!VALID_ROLES.includes(cleanData.role)) {
+          return res.status(400).json({ success: false, message: "Invalid role specified." });
+        }
+        if (cleanData.role === "super_admin" && auth.role !== "super_admin") {
+          return res.status(403).json({ success: false, message: "Only a Super Admin can assign the super_admin role." });
+        }
+        resolvedRole = normalizeUserRole(cleanData.role, incomingEmail);
+      } else {
+        resolvedRole = normalizeUserRole(existingProfile.role, incomingEmail);
+      }
+
+      let resolvedPerms = existingProfile?.permissions;
+      let resolvedPrivs = existingProfile?.adminPrivileges;
+      if (isProtectedOwnerEmail(incomingEmail)) {
+        resolvedPerms = getDefaultPermissionsForRole("super_admin");
+      } else if (!existingProfile) {
+        resolvedPerms = getDefaultPermissionsForRole("user");
+      } else if (!isSelf && canManagePerms && cleanData.permissions !== undefined) {
+        if (typeof cleanData.permissions !== "object" || cleanData.permissions === null || Array.isArray(cleanData.permissions)) {
+          return res.status(400).json({ success: false, message: "Invalid permissions format." });
+        }
+        const invalidKeys = Object.keys(cleanData.permissions).filter((k) => !KNOWN_PERMISSION_INPUT_KEYS.has(k));
+        if (invalidKeys.length > 0) {
+          return res.status(400).json({ success: false, message: `Invalid permission keys: ${invalidKeys.join(", ")}` });
+        }
+        resolvedPerms = validateAndSanitizePermissions(cleanData.permissions);
+      }
+      const hydratedPerms = hydrateUserPermissions(resolvedRole, resolvedPerms, resolvedPrivs);
+      const synced = syncPermissionsToLegacy(hydratedPerms);
+
+      const finalUserData = {
+        ...(existingProfile || {}),
+        ...cleanData,
+        uid,
+        email: incomingEmail || existingProfile?.email || "",
+        role: resolvedRole,
+        permissions: synced.permissions,
+        adminPrivileges: synced.adminPrivileges,
+        updatedAt: new Date().toISOString(),
+      };
+      delete finalUserData.passwordHash;
 
       // 1. Primary: Save to Cloudflare R2
       let r2SaveResult = null;
       if (r2Client) {
         try {
-          r2SaveResult = await saveUserToR2({ uid, ...cleanData });
+          r2SaveResult = await saveUserToR2({ uid, ...finalUserData });
         } catch (r2Err: any) {
           console.warn("[/api/users POST] R2 write warning:", r2Err.message);
         }
       }
 
       // 2. Mirror to local DB
-      await adminSetDoc("users", uid, cleanData, { merge: true });
+      await adminSetDoc("users", uid, finalUserData, { merge: true });
 
       // 3. Mirror to local_db.json
       try {
@@ -11945,9 +12204,9 @@ async function startServer() {
           if (!ldb.users) ldb.users = [];
           const idx = ldb.users.findIndex((u: any) => (u.uid || u.id) === uid);
           if (idx >= 0) {
-            ldb.users[idx] = { ...ldb.users[idx], ...cleanData, uid, id: uid };
+            ldb.users[idx] = { ...ldb.users[idx], ...finalUserData, uid, id: uid };
           } else {
-            ldb.users.push({ ...cleanData, uid, id: uid });
+            ldb.users.push({ ...finalUserData, uid, id: uid });
           }
           fs.writeFileSync(localDbPath, JSON.stringify(ldb, null, 2));
         }
@@ -11957,9 +12216,11 @@ async function startServer() {
       serverUsersCache = null;
       serverUsersCacheTime = 0;
 
+      const sanitized = sanitizeUserOutput({ uid, id: uid, ...finalUserData, storageProvider: "cloudflare_r2" });
       return res.json({ 
         success: true, 
-        user: { uid, id: uid, ...cleanData, storageProvider: "cloudflare_r2" },
+        user: sanitized,
+        profile: sanitized,
         r2Saved: !!r2SaveResult
       });
     } catch (err: any) {
@@ -11969,11 +12230,19 @@ async function startServer() {
   });
 
   // Permanently Delete Store User Endpoint from Cloudflare R2 and local stores
-  app.delete("/api/users/:uid", async (req: any, res) => {
+  app.delete("/api/users/:uid", requirePermission("users.delete"), async (req: any, res) => {
     try {
       const uid = req.params.uid;
       if (!uid) {
         return res.status(400).json({ success: false, message: "Missing user uid." });
+      }
+
+      const targetProfile = await resolveServerUserProfile(uid, "");
+      if (targetProfile && isProtectedOwnerEmail(targetProfile.email)) {
+        return res.status(403).json({ success: false, message: "Designated primary store owner account cannot be deleted." });
+      }
+      if (targetProfile && normalizeUserRole(targetProfile.role) === "super_admin" && req.role !== "super_admin") {
+        return res.status(403).json({ success: false, message: "Only a Super Admin can delete another Super Admin." });
       }
 
       console.log(`[Delete User API] Starting permanent deletion for user: ${uid}`);
@@ -12032,7 +12301,7 @@ async function startServer() {
   });
 
   // Admin endpoint: Trigger or re-verify User Migration to Cloudflare R2
-  app.post("/api/admin/users/migrate-to-r2", async (req, res) => {
+  app.post("/api/admin/users/migrate-to-r2", requirePermission(["users.manage_roles", "settings.manage"]), async (req, res) => {
     try {
       if (!r2Client) {
         return res.status(500).json({ success: false, message: "Cloudflare R2 is not configured on the server." });
@@ -12047,7 +12316,7 @@ async function startServer() {
   });
 
   // Admin endpoint: Get R2 Users status
-  app.get("/api/admin/users/r2-status", async (req, res) => {
+  app.get("/api/admin/users/r2-status", requirePermission(["users.view", "users.manage_roles", "settings.manage"]), async (req, res) => {
     try {
       if (!r2Client) {
         return res.json({ configured: false, totalInR2: 0, bucket: null });
@@ -12062,7 +12331,7 @@ async function startServer() {
           uid: u.uid || u.id,
           email: u.email,
           displayName: u.displayName,
-          role: u.role,
+          role: isProtectedOwnerEmail(u.email) ? "super_admin" : normalizeUserRole(u.role),
           migratedToR2At: u.migratedToR2At || u.createdAt
         }))
       });
@@ -12122,7 +12391,7 @@ async function startServer() {
   });
 
   // Retrieve comprehensive Store Analytics overview with cards and charts
-  app.get(["/api/analytics/stats", "/api/analytics/overview"], async (req, res) => {
+  app.get(["/api/analytics/stats", "/api/analytics/overview"], requirePermission(["analytics.view_all", "analytics.view_own"]), async (req, res) => {
     try {
       const storageMetrics = await computeR2StorageMetrics();
       const timeRange = (req.query.timeRange as string) || "all";
@@ -12138,47 +12407,11 @@ async function startServer() {
   });
 
   function checkIsSuperAdmin(req: any): boolean {
-    const rawEmail = (
-      req.user?.email ||
-      req.headers["x-user-email"] ||
-      req.query?.userEmail ||
-      ""
-    ).toString().toLowerCase().trim();
-
-    if (
-      rawEmail === "tonygiststv@gmail.com" ||
-      rawEmail === "tonygists2@gmail.com" ||
-      rawEmail === "tonygists@gmail.com" ||
-      rawEmail === "admin@tonygists.com" ||
-      req.user?.role === "super_admin"
-    ) {
-      return true;
-    }
-
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        const parts = authHeader.split(" ")[1].split(".");
-        if (parts.length === 3) {
-          const payload = JSON.parse(Buffer.from(parts[1], "base64").toString("utf-8"));
-          const tokenEmail = (payload.email || "").toLowerCase().trim();
-          if (
-            tokenEmail === "tonygiststv@gmail.com" ||
-            tokenEmail === "tonygists2@gmail.com" ||
-            tokenEmail === "tonygists@gmail.com" ||
-            tokenEmail === "admin@tonygists.com" ||
-            payload.super_admin === true
-          ) {
-            return true;
-          }
-        }
-      } catch {}
-    }
-    return false;
+    return req.role === "super_admin" || req.user?.role === "super_admin" || isProtectedOwnerEmail(req.email || req.user?.email);
   }
 
   // Retrieve real-time active visitor counts and live active paths
-  app.get(["/api/analytics/live", "/api/analytics/realtime"], (req, res) => {
+  app.get(["/api/analytics/live", "/api/analytics/realtime"], requirePermission(["analytics.view_all", "analytics.view_own"]), (req, res) => {
     try {
       const isSuper = checkIsSuperAdmin(req);
       const liveList = getLiveVisitors(isSuper);
@@ -12193,7 +12426,7 @@ async function startServer() {
   });
 
   // Retrieve filtered & paginated visitor history events
-  app.get("/api/analytics/events", (req, res) => {
+  app.get("/api/analytics/events", requirePermission(["analytics.view_all", "analytics.view_own"]), (req, res) => {
     try {
       const isSuper = checkIsSuperAdmin(req);
       const result = getVisitorEvents({
@@ -12215,7 +12448,7 @@ async function startServer() {
   });
 
   // Retrieve aggregated unique visitors list
-  app.get("/api/analytics/visitors", (req, res) => {
+  app.get("/api/analytics/visitors", requirePermission(["analytics.view_all", "analytics.view_own"]), (req, res) => {
     try {
       const isSuper = checkIsSuperAdmin(req);
       const result = getVisitorsSummaryList(
@@ -12231,7 +12464,7 @@ async function startServer() {
   });
 
   // Retrieve complete activity journey timeline for a specific visitor
-  app.get("/api/analytics/visitor/:id", (req, res) => {
+  app.get("/api/analytics/visitor/:id", requirePermission(["analytics.view_all", "analytics.view_own"]), (req, res) => {
     try {
       const visitorId = req.params.id;
       const isSuper = checkIsSuperAdmin(req);
@@ -12246,7 +12479,7 @@ async function startServer() {
   });
 
   // Retrieve dedicated download history
-  app.get("/api/analytics/downloads", (req, res) => {
+  app.get("/api/analytics/downloads", requirePermission(["analytics.view_all", "analytics.view_own"]), (req, res) => {
     try {
       const isSuper = checkIsSuperAdmin(req);
       const result = getDownloadHistory({
@@ -12265,7 +12498,7 @@ async function startServer() {
   });
 
   // Export analytics data to CSV or Excel with R2 backup
-  app.get("/api/analytics/export", async (req, res) => {
+  app.get("/api/analytics/export", requirePermission("analytics.export"), async (req, res) => {
     try {
       const isSuper = checkIsSuperAdmin(req);
       const format = (req.query.format as "csv" | "excel") || "csv";
@@ -12291,7 +12524,7 @@ async function startServer() {
   });
 
   // Anonymize IP addresses or prune old retention records for NDPA/GDPR compliance
-  app.post("/api/analytics/retention", (req, res) => {
+  app.post("/api/analytics/retention", requirePermission(["settings.manage", "storage.cleanup"]), (req, res) => {
     try {
       const { action, days } = req.body;
       if (action === "anonymize_ips") {
@@ -12308,7 +12541,7 @@ async function startServer() {
   });
 
   // Force immediate flush of analytics to Cloudflare R2
-  app.post("/api/admin/analytics/flush", async (req, res) => {
+  app.post("/api/admin/analytics/flush", requirePermission(["analytics.view_all", "settings.manage"]), async (req, res) => {
     try {
       analyticsDirty = true;
       await flushAnalyticsToR2();
@@ -12904,7 +13137,7 @@ async function startServer() {
   });
 
   // Scan Storage for APKs, sizes, and categorization
-  app.get("/api/storage/scan", async (req, res) => {
+  app.get("/api/storage/scan", requirePermission("storage.cleanup"), async (req, res) => {
     try {
       const adminDb = getAdminFirestore();
       const retentionSettings = await getStorageRetentionConfig();
@@ -13336,7 +13569,7 @@ async function startServer() {
   });
 
   // Automatic post-publication cleanup hook for an application - removes all old APKs, retaining only current
-  app.post("/api/storage/auto-cleanup-app", async (req, res) => {
+  app.post("/api/storage/auto-cleanup-app", requirePermission("storage.cleanup"), async (req, res) => {
     try {
       const { appId, prevApkUrl, newApkUrl, newVersion } = req.body;
       if (!appId) return res.status(400).json({ success: false, message: "appId is required." });
@@ -13363,7 +13596,7 @@ async function startServer() {
   });
 
   // Global trigger to automatically clean up all old APKs across all apps
-  app.post("/api/storage/auto-cleanup-all", async (req, res) => {
+  app.post("/api/storage/auto-cleanup-all", requirePermission("storage.cleanup"), async (req, res) => {
     try {
       const result = await autoCleanupAllOldApks();
       return res.json(result);
@@ -13374,7 +13607,7 @@ async function startServer() {
   });
 
   // Get Storage Cleanup Audit Logs
-  app.get("/api/storage/audit-logs", async (req, res) => {
+  app.get("/api/storage/audit-logs", requirePermission(["audit_logs.view", "storage.cleanup"]), async (req, res) => {
     try {
       const adminDb = getAdminFirestore();
       const snap = await adminDb.collection("storage_cleanup_logs").orderBy("deletionTimestamp", "desc").limit(100).get();
@@ -13924,7 +14157,7 @@ async function startServer() {
     }
   });
 
-  // API: Register Fallback - register a user and store credentials securely in Firestore when Firebase Auth is unreachable/disabled
+  // API: Register Fallback - register a user and force default "user" role (never accepts client role/permissions)
   app.post("/api/auth/register-fallback", express.json(), async (req, res) => {
     const { email, password, name } = req.body;
     if (!email || !password || !name) {
@@ -13948,29 +14181,39 @@ async function startServer() {
 
       const customUid = "user_" + Math.random().toString(36).substring(2, 11) + "_" + Date.now().toString(36);
       const hashedPassword = bcryptjs.hashSync(password, 10);
+      const assignedRole = isProtectedOwnerEmail(emailLower) ? "super_admin" : "user";
+      const defaultPerms = getDefaultPermissionsForRole(assignedRole);
+      const synced = syncPermissionsToLegacy(defaultPerms);
 
       const profile = {
         uid: customUid,
         email: emailLower,
         displayName: name.trim(),
         photoURL: "",
-        role: "user",
+        role: assignedRole,
+        permissions: synced.permissions,
+        adminPrivileges: synced.adminPrivileges,
         emailVerified: true,
         bio: "",
         website: "",
         developerName: "",
-        isPremium: false,
+        isPremium: assignedRole === "super_admin",
         createdAt: new Date().toISOString(),
         passwordHash: hashedPassword
       };
 
       await adminSetDoc("users", customUid, profile);
-      console.log(`[Register Fallback] Created custom fallback user profile for: ${emailLower} (${customUid})`);
+      if (r2Client) {
+        saveUserToR2(sanitizeUserOutput(profile)).catch(() => {});
+      }
+      serverUsersCache = null;
+      serverUsersCacheTime = 0;
+      console.log(`[Register Fallback] Created custom fallback user profile for: ${emailLower} (${customUid}) with role: ${assignedRole}`);
 
       return res.status(200).json({
         success: true,
         message: "Registered successfully via secure local fallback.",
-        profile
+        profile: sanitizeUserOutput(profile)
       });
     } catch (err: any) {
       console.error("[Register Fallback] Critical error:", err);
@@ -13979,60 +14222,42 @@ async function startServer() {
   });
 
   // API: Update User Role and Auth Claims (User <-> Developer <-> Admin <-> Super Admin)
-  app.post("/api/auth/update-role", requirePermission("manageUsersRoles"), async (req, res) => {
-    const { targetUid, role, adminPrivileges, permissions, displayName, email } = req.body;
+  app.post("/api/auth/update-role", requirePermission(["users.manage_roles", "users.manage_permissions", "users.edit"]), async (req: any, res) => {
+    const rawTargetUid = req.body?.targetUid || req.body?.uid || req.body?.userId;
+    const targetUid = String(rawTargetUid || "").trim();
+    const { role, adminPrivileges, permissions, displayName, email } = req.body || {};
 
-    if (!targetUid || !role) {
-      return res.status(400).json({ success: false, message: "targetUid and role are required." });
+    if (!targetUid) {
+      return res.status(400).json({ success: false, message: "targetUid is required." });
     }
-
-    if (role !== "admin" && role !== "user" && role !== "super_admin" && role !== "developer") {
-      return res.status(400).json({ success: false, message: "Invalid role value. Must be 'admin', 'user', 'developer', or 'super_admin'." });
+    if (role !== undefined && !VALID_ROLES.includes(role)) {
+      return res.status(400).json({ success: false, message: `Invalid role value. Must be one of: ${VALID_ROLES.join(", ")}.` });
+    }
+    if (permissions !== undefined) {
+      if (typeof permissions !== "object" || permissions === null || Array.isArray(permissions)) {
+        return res.status(400).json({ success: false, message: "Invalid permissions format." });
+      }
+      const invalidKeys = Object.keys(permissions).filter((k) => !KNOWN_PERMISSION_INPUT_KEYS.has(k));
+      if (invalidKeys.length > 0) {
+        return res.status(400).json({ success: false, message: `Invalid permission keys: ${invalidKeys.join(", ")}` });
+      }
     }
 
     try {
-      // 1. Locate user in Firestore, local files, or R2
+      const callerRole = req.role || normalizeUserRole(req.user?.role);
+      const callerIsSuperAdmin = callerRole === "super_admin" || isProtectedOwnerEmail(req.email);
+      const canManageRoles = callerIsSuperAdmin || hasUserPermission(req.user, "users.manage_roles");
+      const canManagePerms = callerIsSuperAdmin || hasUserPermission(req.user, "users.manage_permissions");
+
+      // Locate existing user record
       const adminDb = getAdminFirestore();
+      let existingData: any = await resolveServerUserProfile(targetUid, email || "");
       const userRef = adminDb.collection("users").doc(targetUid);
-      let userSnap = await userRef.get();
-      let existingData: any = userSnap.exists ? (userSnap.data() || {}) : null;
-
-      // Fallback lookups if not in Firestore directly
       if (!existingData) {
-        try {
-          const uSnap = await adminDb.collection("users").where("email", "==", (email || "").toLowerCase().trim()).get();
-          if (!uSnap.empty) {
-            existingData = uSnap.docs[0].data();
-          }
-        } catch {}
+        const userSnap = await userRef.get().catch(() => null);
+        if (userSnap && userSnap.exists) existingData = userSnap.data();
       }
-
       if (!existingData) {
-        try {
-          const usersCol = loadLocalCollection("users");
-          if (usersCol[targetUid]) {
-            existingData = usersCol[targetUid];
-          } else if (email) {
-            existingData = Object.values(usersCol).find((u: any) => (u.email || "").toLowerCase().trim() === (email || "").toLowerCase().trim());
-          }
-        } catch {}
-      }
-
-      if (!existingData) {
-        try {
-          const localDbPath = path.join(process.cwd(), "data", "local_db.json");
-          if (fs.existsSync(localDbPath)) {
-            const ldb = JSON.parse(fs.readFileSync(localDbPath, "utf8"));
-            existingData = (ldb.users || []).find((u: any) => 
-              (u.uid === targetUid || u.id === targetUid) || 
-              (email && (u.email || "").toLowerCase().trim() === (email || "").toLowerCase().trim())
-            );
-          }
-        } catch {}
-      }
-
-      if (!existingData) {
-        // Create baseline record if this is an existing auth user
         existingData = {
           uid: targetUid,
           id: targetUid,
@@ -14044,38 +14269,62 @@ async function startServer() {
       }
 
       const targetEmail = (email || existingData.email || "").toLowerCase().trim();
+      const existingRole = isProtectedOwnerEmail(targetEmail) ? "super_admin" : normalizeUserRole(existingData.role);
+      const requestedRole = role !== undefined ? String(role) : existingRole;
 
-      // 2. Strict Protection: Designated store owners cannot be demoted or stripped of super_admin
-      const isOwner =
-        targetEmail === "tonygiststv@gmail.com" ||
-        targetEmail === "tonygists2@gmail.com" ||
-        targetEmail === "tonygists@gmail.com" ||
-        targetEmail === "admin@tonygists.com";
-      if (isOwner && role !== "super_admin") {
+      // Security Guards
+      if (isProtectedOwnerEmail(targetEmail) && requestedRole !== "super_admin") {
         return res.status(403).json({
           success: false,
-          message: `The store administrator account (${targetEmail}) is permanently protected and cannot be demoted from Super Admin.`
+          message: `The primary store owner account (${targetEmail}) is permanently protected and cannot be demoted from Super Admin.`
         });
       }
+      if (!callerIsSuperAdmin) {
+        if (existingRole === "super_admin") {
+          return res.status(403).json({ success: false, message: "Only a Super Admin can modify another Super Admin account." });
+        }
+        if (requestedRole === "super_admin") {
+          return res.status(403).json({ success: false, message: "Only a Super Admin can assign the super_admin role." });
+        }
+        if (targetUid === req.uid && requestedRole !== existingRole) {
+          return res.status(403).json({ success: false, message: "Self role escalation is not permitted." });
+        }
+        if (targetUid === req.uid && permissions !== undefined) {
+          return res.status(403).json({ success: false, message: "Self permission escalation is not permitted." });
+        }
+      }
+      if (requestedRole !== existingRole && !canManageRoles) {
+        return res.status(403).json({ success: false, message: "Permission denied: users.manage_roles required to change user role." });
+      }
+      if ((permissions !== undefined || adminPrivileges !== undefined) && !canManagePerms) {
+        return res.status(403).json({ success: false, message: "Permission denied: users.manage_permissions required to change permissions." });
+      }
 
-      // 3. Update Custom Claims in Firebase Auth
+      const effectiveRole: CanonicalRole = isProtectedOwnerEmail(targetEmail)
+        ? "super_admin"
+        : normalizeUserRole(requestedRole, targetEmail);
+      const incomingPerms = (permissions !== undefined)
+        ? validateAndSanitizePermissions(permissions)
+        : (effectiveRole !== existingRole ? getDefaultPermissionsForRole(effectiveRole) : existingData.permissions);
+      const incomingPrivs = (adminPrivileges !== undefined) ? adminPrivileges : existingData.adminPrivileges;
+
+      const hydratedPerms = isProtectedOwnerEmail(targetEmail)
+        ? getDefaultPermissionsForRole("super_admin")
+        : hydrateUserPermissions(effectiveRole, incomingPerms, incomingPrivs);
+      const synced = syncPermissionsToLegacy(hydratedPerms);
+
+      // Update Custom Claims in Firebase Auth
       let claimsUpdated = false;
       try {
-        await getAuth().setCustomUserClaims(targetUid, { 
-          admin: role === "admin" || role === "super_admin",
-          developer: role === "developer",
-          super_admin: role === "super_admin"
+        await getAuth().setCustomUserClaims(targetUid, {
+          admin: effectiveRole === "admin" || effectiveRole === "super_admin",
+          developer: effectiveRole === "developer",
+          super_admin: effectiveRole === "super_admin"
         });
         claimsUpdated = true;
-        console.log(`[Update Role API] Successfully set custom claims for user ${targetUid} (role: ${role})`);
       } catch (claimsErr: any) {
         console.warn(`[Update Role API] Failed to set custom claims for ${targetUid}:`, claimsErr?.message || claimsErr);
       }
-
-      // 4. Synchronize granular and legacy permissions
-      const effectiveRole = isOwner ? "super_admin" : role;
-      const hydratedPerms = hydrateUserPermissions(effectiveRole, permissions, adminPrivileges);
-      const synced = syncPermissionsToLegacy(hydratedPerms);
 
       const updatedData: any = {
         ...existingData,
@@ -14086,15 +14335,11 @@ async function startServer() {
         adminPrivileges: synced.adminPrivileges,
         updatedAt: new Date().toISOString()
       };
+      if (displayName !== undefined) updatedData.displayName = displayName;
+      if (targetEmail) updatedData.email = targetEmail;
+      delete updatedData.passwordHash;
 
-      if (displayName !== undefined) {
-        updatedData.displayName = displayName;
-      }
-      if (targetEmail) {
-        updatedData.email = targetEmail;
-      }
-
-      // 5. Update Firestore user docs sharing this email
+      // Update Firestore user docs sharing this email
       let updateCount = 0;
       try {
         const allUsersSnap = await adminDb.collection("users").get();
@@ -14105,11 +14350,8 @@ async function startServer() {
           const dEmail = (dData.email || "").toLowerCase().trim();
           if (docSnap.id === targetUid || (targetEmail && dEmail === targetEmail)) {
             const docRef = adminDb.collection("users").doc(docSnap.id);
-            const mergedDocData = {
-              ...dData,
-              ...updatedData,
-              uid: docSnap.id
-            };
+            const mergedDocData = { ...dData, ...updatedData, uid: docSnap.id };
+            delete mergedDocData.passwordHash;
             batch.set(docRef, mergedDocData, { merge: true });
             updateCount++;
           }
@@ -14119,13 +14361,12 @@ async function startServer() {
           batch.set(userRef, updatedData, { merge: true });
           updateCount = 1;
         }
-
         await batch.commit();
       } catch (fErr: any) {
         console.warn("[Update Role API] Firestore write warning (continuing to local & R2):", fErr.message);
       }
 
-      // 6. Update local memory and JSON files
+      // Update local memory and JSON files
       try {
         const usersCol = loadLocalCollection("users");
         usersCol[targetUid] = updatedData;
@@ -14147,29 +14388,27 @@ async function startServer() {
         }
       } catch (_) {}
 
-      // 7. Persist to Cloudflare R2
+      // Persist to Cloudflare R2
       if (r2Client) {
         try {
           await saveUserToR2(updatedData);
-          console.log(`[Update Role API] User ${targetUid} profile persisted to Cloudflare R2.`);
         } catch (r2UserErr: any) {
           console.warn("[Update Role API] Cloudflare R2 user save warning:", r2UserErr.message);
         }
       }
 
-      // Invalidate server cache so /api/users reflects new role & privileges immediately
+      // Invalidate server cache
       serverUsersCache = null;
       serverUsersCacheTime = 0;
 
-      console.log(`[Update Role API] Successfully updated user ${targetEmail || targetUid} with role: ${effectiveRole}`);
-
+      const safeProfile = sanitizeUserOutput(updatedData);
       return res.status(200).json({
         success: true,
         message: `User role and privileges updated successfully to ${effectiveRole} across ${updateCount} records for ${targetEmail || targetUid}.`,
         claimsUpdated,
-        profile: updatedData
+        profile: safeProfile,
+        user: safeProfile
       });
-
     } catch (err: any) {
       console.error("[Update Role API] Critical error:", err);
       return res.status(500).json({ success: false, message: `Server error updating role: ${err?.message || err}` });

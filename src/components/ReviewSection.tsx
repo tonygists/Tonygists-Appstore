@@ -190,10 +190,11 @@ export default function ReviewSection({
     if (!editingReviewId || isUpdating) return;
     const cleanComment = editComment.trim();
     if (cleanComment.length < 3) {
-      alert(t("Comment must be at least 3 characters.", "Comment must be at least 3 characters."));
+      setError(t("Comment must be at least 3 characters.", "Comment must be at least 3 characters."));
       return;
     }
 
+    setError(null);
     setIsUpdating(true);
     try {
       await updateReview(app.id, editingReviewId, {
@@ -207,7 +208,7 @@ export default function ReviewSection({
       await loadReviews();
       if (onRatingChanged) onRatingChanged();
     } catch (err: any) {
-      alert(err?.message || t("Failed to update review.", "Failed to update review."));
+      setError(err?.message || t("Failed to update review.", "Failed to update review."));
     } finally {
       setIsUpdating(false);
     }
@@ -215,12 +216,13 @@ export default function ReviewSection({
 
   async function handleDeleteReview(reviewId: string) {
     if (!confirm(t("Are you sure you want to delete this review?", "Are you sure you want to delete this review?"))) return;
+    setError(null);
     try {
       await deleteReview(app.id, reviewId, { uid: currentUserId, email: currentUserEmail });
       await loadReviews();
       if (onRatingChanged) onRatingChanged();
     } catch (err: any) {
-      alert(err?.message || t("Failed to delete review", "Failed to delete review"));
+      setError(err?.message || t("Failed to delete review", "Failed to delete review"));
     }
   }
 
@@ -430,6 +432,12 @@ export default function ReviewSection({
             {reviews.length > 0 && `${visibleReviews.length} of ${reviews.length}`}
           </span>
         </div>
+
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 text-xs font-bold text-rose-600 dark:text-rose-400" id="review-action-error">
+            {error}
+          </div>
+        )}
 
         {loading ? (
           <div className="py-12 text-center text-xs text-slate-400 animate-pulse" id="reviews-loading">

@@ -11,6 +11,18 @@ import {
   DATE_UNAVAILABLE_LABEL,
 } from "./src/lib/dateFormat";
 import { handleExtendedWorkerRoutes } from "./workerExtraRoutes";
+import worker from "./worker";
+import {
+  ALL_PERMISSIONS,
+  PRIMARY_OWNER_EMAIL,
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  validateAndSanitizePermissions,
+  getDefaultPermissionsForRole,
+  syncPermissionsToLegacy,
+  hydrateUserPermissions,
+  hasUserPermission,
+} from "./src/lib/permissions";
 
 // Test 1: Filename Version Extraction Helper
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
@@ -381,6 +393,466 @@ async function runTests() {
     globalThis.fetch = originalFetch;
   }
   console.log("  ✓ Worker Resend email auth (401/403), validation (400), and D1 audit log verified.");
+
+  // Test 11: User Registration Default Role & Escalation Prevention
+  console.log("\n[Test 11] User Registration Default Role & Role Escalation Prevention:");
+  assert.equal(normalizeUserRole(undefined, "customer@example.com"), "user");
+  assert.equal(normalizeUserRole("", "customer@example.com"), "user");
+  assert.equal(normalizeUserRole("bogus_role", "customer@example.com"), "user");
+  assert.equal(normalizeUserRole("user", PRIMARY_OWNER_EMAIL), "super_admin");
+  assert.equal(isProtectedOwnerEmail(PRIMARY_OWNER_EMAIL), true);
+  assert.equal(isProtectedOwnerEmail("tonygists@gmail.com"), false);
+
+  const rbacUsers = new Map<string, any>([
+    [
+      "user_super_owner",
+      {
+        id: "user_super_owner",
+        email: PRIMARY_OWNER_EMAIL,
+        role: "super_admin",
+        display_name: "Primary Store Owner",
+        permissions: JSON.stringify(getDefaultPermissionsForRole("super_admin")),
+        admin_privileges: JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).adminPrivileges),
+        is_premium: 1,
+        email_verified: 1,
+        account_status: "active",
+        created_at: isoSample,
+        updated_at: isoSample,
+      },
+    ],
+    [
+      "user_secondary_admin",
+      {
+        id: "user_secondary_admin",
+        email: "staff-admin@example.com",
+        role: "admin",
+        display_name: "Staff Admin",
+        permissions: JSON.stringify(getDefaultPermissionsForRole("admin")),
+        admin_privileges: JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("admin")).adminPrivileges),
+        is_premium: 0,
+        email_verified: 1,
+        account_status: "active",
+        created_at: isoSample,
+        updated_at: isoSample,
+      },
+    ],
+    [
+      "user_standard_1",
+      {
+        id: "user_standard_1",
+        email: "standard@example.com",
+        role: "user",
+        display_name: "Standard User",
+        permissions: JSON.stringify(getDefaultPermissionsForRole("user")),
+        admin_privileges: JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("user")).adminPrivileges),
+        is_premium: 0,
+        email_verified: 1,
+        account_status: "active",
+        created_at: isoSample,
+        updated_at: isoSample,
+      },
+    ],
+  ]);
+
+  const r2Objects = new Map<string, string>();
+  const rbacAuditLogs: any[] = [];
+
+  const mockR2Bucket: any = {
+    async put(key: string, value: any) {
+      const text = typeof value === "string" ? value : new TextDecoder().decode(value);
+      r2Objects.set(key, text);
+      return { key };
+    },
+    async get(key: string) {
+      if (!r2Objects.has(key)) return null;
+      const raw = r2Objects.get(key)!;
+      return {
+        key,
+        async json() {
+          return JSON.parse(raw);
+        },
+        async text() {
+          return raw;
+        },
+        async arrayBuffer() {
+          return new TextEncoder().encode(raw).buffer;
+        },
+      };
+    },
+    async head(key: string) {
+      if (!r2Objects.has(key)) return null;
+      return { key, size: r2Objects.get(key)!.length };
+    },
+    async list(opts?: { prefix?: string }) {
+      const prefix = opts?.prefix || "";
+      const objects = Array.from(r2Objects.entries())
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([k, v]) => ({ key: k, size: v.length, uploaded: new Date() }));
+      return { objects, truncated: false };
+    },
+    async delete(key: string) {
+      r2Objects.delete(key);
+    },
+  };
+
+  const rbacDb: any = {
+    async batch(stmts: any[]) {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+    async exec() {
+      return { count: 0, duration: 1 };
+    },
+    prepare(sql: string) {
+      let bound: any[] = [];
+      const q = {
+        bind(...args: any[]) {
+          bound = args;
+          return q;
+        },
+        async first() {
+          if (sql.includes("SELECT 1 as ok")) return { ok: 1 };
+          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 14 };
+          if (sql.includes("SELECT id, role FROM users")) {
+            const matches = Array.from(rbacUsers.values()).filter(
+              (u) => !u.role || !["user", "developer", "admin", "super_admin"].includes(String(u.role).toLowerCase())
+            );
+            return matches[0] || null;
+          }
+          if (sql.includes("FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?))")) {
+            const [id, email] = bound;
+            return (
+              rbacUsers.get(id) ||
+              Array.from(rbacUsers.values()).find((u) => u.email.toLowerCase() === String(email || "").toLowerCase()) ||
+              null
+            );
+          }
+          if (sql.includes("FROM users WHERE id = ? OR LOWER(email) = LOWER(?)")) {
+            const [id, email] = bound;
+            return (
+              rbacUsers.get(id) ||
+              Array.from(rbacUsers.values()).find((u) => u.email.toLowerCase() === String(email || "").toLowerCase()) ||
+              null
+            );
+          }
+          if (sql.includes("FROM users WHERE LOWER(email) = LOWER(?)")) {
+            const [email] = bound;
+            return Array.from(rbacUsers.values()).find((u) => u.email.toLowerCase() === String(email || "").toLowerCase()) || null;
+          }
+          if (sql.includes("FROM users WHERE id = ?")) {
+            return rbacUsers.get(bound[0]) || null;
+          }
+          if (sql.includes("SELECT COUNT(*) as cnt FROM users")) {
+            return { cnt: rbacUsers.size };
+          }
+          return null;
+        },
+        async all() {
+          if (sql.includes("FROM sqlite_master")) {
+            return {
+              results: [
+                "schema_migrations", "apps", "users", "app_backups", "deleted_apps", "deleted_users",
+                "reviews", "notifications", "fcm_tokens", "coupons", "sales", "downloads",
+                "pending_payments", "premium_requests", "audit_logs", "app_assets", "html_blocks",
+                "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
+                "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents"
+              ].map((name) => ({ name })),
+            };
+          }
+          if (sql.startsWith("PRAGMA table_info(users)")) {
+            return {
+              results: [
+                "id", "email", "password_hash", "role", "display_name", "photo_url",
+                "permissions", "admin_privileges", "account_status", "email_verified",
+                "is_premium", "wishlist", "downloads", "purchases", "bio", "website",
+                "developer_name", "last_active", "migrated_to_r2_at", "created_at", "updated_at",
+              ].map((name) => ({ name })),
+            };
+          }
+          if (sql.startsWith("PRAGMA table_info")) {
+            return {
+              results: [
+                "id", "name", "min_android", "target_android", "read_by", "email", "created_at", "updated_at"
+              ].map((name) => ({ name })),
+            };
+          }
+          if (sql.includes("FROM deleted_users")) {
+            return { results: [] };
+          }
+          if (sql.includes("FROM users")) {
+            return { results: Array.from(rbacUsers.values()) };
+          }
+          return { results: [] };
+        },
+        async run() {
+          if (sql.includes("INSERT INTO users")) {
+            const [
+              id, email, password_hash, role, display_name,
+              permissions, admin_privileges, is_premium,
+              last_active, created_at, updated_at,
+            ] = bound;
+            rbacUsers.set(id, {
+              id,
+              email,
+              password_hash,
+              role,
+              display_name,
+              photo_url: "",
+              permissions,
+              admin_privileges,
+              account_status: "active",
+              email_verified: 1,
+              is_premium,
+              last_active,
+              created_at,
+              updated_at,
+            });
+          } else if (sql.includes("UPDATE users SET") && sql.includes("migrated_to_r2_at")) {
+            const [migratedAt, id] = bound;
+            const row = rbacUsers.get(id);
+            if (row) {
+              row.migrated_to_r2_at = migratedAt;
+            }
+          } else if (sql.includes("UPDATE users SET")) {
+            const [role, display_name, email, permissions, admin_privileges, is_premium, updated_at, id] = bound;
+            const row = rbacUsers.get(id);
+            if (row) {
+              row.role = role;
+              row.display_name = display_name;
+              row.email = email;
+              row.permissions = permissions;
+              row.admin_privileges = admin_privileges;
+              row.is_premium = is_premium;
+              row.updated_at = updated_at;
+            }
+          } else if (sql.includes("INSERT INTO audit_logs")) {
+            rbacAuditLogs.push({ id: bound[0], action: bound[1], targetUid: bound[2], actor: bound[4] });
+          }
+          return { success: true };
+        },
+      };
+      return q;
+    },
+  };
+
+  const rbacEnv: any = {
+    DB: rbacDb,
+    APPS_BUCKET: mockR2Bucket,
+  };
+
+  // Attempt to register with spoofed admin/super_admin role -> forced to "user"
+  const regRes = await worker.fetch(
+    new Request("https://tonygists.test/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "newcustomer@example.com",
+        password: "Password123!",
+        name: "New Customer",
+        role: "super_admin",
+        permissions: { "users.manage_roles": true, "settings.manage": true },
+      }),
+    }),
+    rbacEnv
+  );
+  assert.equal(regRes.status, 200, "Registration fallback should return 200");
+  const regJson: any = await regRes.json();
+  assert.equal(regJson.success, true);
+  assert.equal(regJson.profile?.role, "user", "New registration must always receive standard 'user' role");
+  assert.equal(hasUserPermission(regJson.profile, "users.manage_roles"), false, "New customer must not inherit admin permissions");
+
+  // Verify /api/auth/me returns the exact same "user" role from DB
+  const meRes = await worker.fetch(
+    new Request("https://tonygists.test/api/auth/me", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${regJson.profile.uid}` },
+    }),
+    rbacEnv
+  );
+  const meJson: any = await meRes.json();
+  assert.equal(meJson.success, true);
+  assert.equal(meJson.user?.role, "user", "/api/auth/me must return authoritative 'user' role");
+  console.log("  ✓ Registration forces 'user' role, rejects client escalation, and /api/auth/me agrees.");
+
+  // Test 12: All 27 Canonical Permissions Lifecycle
+  console.log("\n[Test 12] All 27 Canonical Permissions Lifecycle:");
+  assert.equal(ALL_PERMISSIONS.length, 27, `Expected 27 canonical permissions, found ${ALL_PERMISSIONS.length}`);
+
+  const userDefaults = getDefaultPermissionsForRole("user");
+  const devDefaults = getDefaultPermissionsForRole("developer");
+  const adminDefaults = getDefaultPermissionsForRole("admin");
+  const superDefaults = getDefaultPermissionsForRole("super_admin");
+
+  assert.equal(Object.values(userDefaults).filter(Boolean).length, 0, "User role should have 0 privileged permissions by default");
+  assert.equal(devDefaults["apps.create"], true, "Developer default includes apps.create");
+  assert.equal(devDefaults["apps.publish"], false, "Developer default excludes apps.publish");
+  assert.equal(adminDefaults["apps.publish"], true, "Admin default includes apps.publish");
+  assert.equal(adminDefaults["users.manage_roles"], false, "Admin default excludes users.manage_roles");
+  assert.equal(Object.values(superDefaults).filter(Boolean).length, 27, "Super Admin must have all 27 permissions enabled");
+
+  // Toggle each of the 27 permissions individually on an admin baseline
+  for (const perm of ALL_PERMISSIONS) {
+    const allFalse = Object.fromEntries(ALL_PERMISSIONS.map((p) => [p.id, false]));
+    const singleEnabled = { ...allFalse, [perm.id]: true };
+    const synced = syncPermissionsToLegacy(singleEnabled);
+    const hydrated = hydrateUserPermissions("admin", synced.permissions, synced.adminPrivileges);
+    assert.equal(hydrated[perm.id], true, `Permission ${perm.id} should be enabled when toggled ON`);
+    for (const other of ALL_PERMISSIONS) {
+      if (other.id !== perm.id) {
+        assert.equal(hydrated[other.id], false, `Permission ${other.id} should remain false when only ${perm.id} is ON`);
+      }
+    }
+    assert.equal(
+      hasUserPermission({ role: "admin", email: "staff@example.com", permissions: synced.permissions, adminPrivileges: synced.adminPrivileges }, perm.id),
+      true
+    );
+  }
+
+  // Select All vs Clear All + sanitization
+  const sanitizedDirty = validateAndSanitizePermissions({
+    "apps.create": true,
+    "fake.nonexistent.perm": true,
+    publishApps: true,
+    "users.view": false,
+  });
+  assert.equal(sanitizedDirty["apps.create"], true);
+  assert.equal(sanitizedDirty["apps.publish"], true);
+  assert.equal(sanitizedDirty["users.view"], false);
+  assert.equal("fake.nonexistent.perm" in sanitizedDirty, false, "Unknown permission keys must be stripped");
+  console.log("  ✓ All 27 permissions verified for role defaults, individual toggles, Select All, Clear All, and sanitization.");
+
+  // Test 13: Worker RBAC & Cloudflare R2 User Sync Endpoints
+  console.log("\n[Test 13] Worker RBAC Enforcement & Cloudflare R2 User Sync:");
+  const callUpdateRole = (authHeader: string | null, payload: any) =>
+    handleExtendedWorkerRoutes(
+      new Request("https://tonygists.test/api/auth/update-role", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authHeader ? { Authorization: authHeader } : {}),
+        },
+        body: JSON.stringify(payload),
+      }),
+      rbacEnv,
+      new URL("https://tonygists.test/api/auth/update-role"),
+      "/api/auth/update-role",
+      "POST",
+      {},
+      (r) => r
+    );
+
+  // 13a. Unauthenticated -> 401
+  assert.equal((await callUpdateRole(null, { targetUid: "user_standard_1", role: "admin" }))?.status, 401);
+  // 13b. Standard user cannot escalate roles -> 403
+  assert.equal((await callUpdateRole("Bearer user_standard_1", { targetUid: "user_standard_1", role: "admin" }))?.status, 403);
+  // 13c. Secondary admin without users.manage_roles cannot change roles -> 403
+  assert.equal((await callUpdateRole("Bearer user_secondary_admin", { targetUid: "user_standard_1", role: "developer" }))?.status, 403);
+  // 13d. Secondary admin cannot assign super_admin -> 403
+  assert.equal((await callUpdateRole("Bearer user_secondary_admin", { targetUid: "user_standard_1", role: "super_admin" }))?.status, 403);
+  // 13e. Nobody can demote primary store owner -> 403
+  assert.equal((await callUpdateRole("Bearer user_super_owner", { targetUid: "user_super_owner", role: "user" }))?.status, 403);
+
+  // 13f. Super Admin promotes standard user to developer with custom permission subset -> 200 & synced to R2 without passwordHash
+  const allPermsOff = Object.fromEntries(ALL_PERMISSIONS.map((p) => [p.id, false]));
+  const customDevPerms = { ...allPermsOff, "apps.create": true, "apps.edit_own": true, "analytics.view_own": true };
+  const promoteRes = await callUpdateRole("Bearer user_super_owner", {
+    targetUid: "user_standard_1",
+    role: "developer",
+    permissions: customDevPerms,
+  });
+  assert.equal(promoteRes?.status, 200, "Super Admin role/permission update must return 200");
+  const promoteJson: any = await promoteRes!.json();
+  assert.equal(promoteJson.role, "developer");
+  assert.equal(promoteJson.permissions?.["apps.create"], true);
+  assert.equal(promoteJson.permissions?.["apps.delete"], false);
+  const r2UserObj = await mockR2Bucket.get("users/user_standard_1.json");
+  assert(r2UserObj, "Updated user must be written to R2");
+  const r2UserJson = await r2UserObj.json();
+  assert.equal(r2UserJson.role, "developer");
+  assert.equal("passwordHash" in r2UserJson, false, "R2 user profile must never store passwordHash");
+  assert.equal("password_hash" in r2UserJson, false, "R2 user profile must never store password_hash");
+
+  // 13g. R2 Sync & Status endpoints RBAC + Verification
+  const r2MigrateUnauth = await handleExtendedWorkerRoutes(
+    new Request("https://tonygists.test/api/admin/users/migrate-to-r2", { method: "POST" }),
+    rbacEnv,
+    new URL("https://tonygists.test/api/admin/users/migrate-to-r2"),
+    "/api/admin/users/migrate-to-r2",
+    "POST",
+    {},
+    (r) => r
+  );
+  assert.equal(r2MigrateUnauth?.status, 401);
+
+  const r2MigrateForbidden = await handleExtendedWorkerRoutes(
+    new Request("https://tonygists.test/api/admin/users/migrate-to-r2", {
+      method: "POST",
+      headers: { Authorization: "Bearer user_standard_1" },
+    }),
+    rbacEnv,
+    new URL("https://tonygists.test/api/admin/users/migrate-to-r2"),
+    "/api/admin/users/migrate-to-r2",
+    "POST",
+    {},
+    (r) => r
+  );
+  assert.equal(r2MigrateForbidden?.status, 403);
+
+  const r2MigrateOk = await handleExtendedWorkerRoutes(
+    new Request("https://tonygists.test/api/admin/users/migrate-to-r2", {
+      method: "POST",
+      headers: { Authorization: "Bearer user_super_owner" },
+    }),
+    rbacEnv,
+    new URL("https://tonygists.test/api/admin/users/migrate-to-r2"),
+    "/api/admin/users/migrate-to-r2",
+    "POST",
+    {},
+    (r) => r
+  );
+  assert.equal(r2MigrateOk?.status, 200);
+  const r2MigrateJson: any = await r2MigrateOk!.json();
+  assert.equal(r2MigrateJson.success, true);
+  assert(r2MigrateJson.verified >= 4, `Expected >=4 verified users in R2, got ${r2MigrateJson.verified}`);
+
+  const r2StatusOk = await handleExtendedWorkerRoutes(
+    new Request("https://tonygists.test/api/admin/users/r2-status", {
+      method: "GET",
+      headers: { Authorization: "Bearer user_secondary_admin" },
+    }),
+    rbacEnv,
+    new URL("https://tonygists.test/api/admin/users/r2-status"),
+    "/api/admin/users/r2-status",
+    "GET",
+    {},
+    (r) => r
+  );
+  assert.equal(r2StatusOk?.status, 200);
+  const r2StatusJson: any = await r2StatusOk!.json();
+  assert.equal(r2StatusJson.r2Ready, true);
+  assert(r2StatusJson.totalR2Users >= 4);
+  console.log("  ✓ Worker RBAC (401/403/200), owner protection, audit logs, and R2 Verify Sync verified.");
+
+  // Test 14: Client UI Security & Zero-Alert Compliance
+  console.log("\n[Test 14] Client UI Security & Zero-Alert / Zero-Bypass Invariants:");
+  const clientFilesToCheck = [
+    "src/App.tsx",
+    "src/firebase.ts",
+    "src/lib/apkUtils.ts",
+    "src/components/AdminPanel.tsx",
+    "src/components/AnalyticsDashboard.tsx",
+    "src/components/ReviewSection.tsx",
+    "src/components/FraudReportModals.tsx",
+  ];
+  for (const relFile of clientFilesToCheck) {
+    const content = fs.readFileSync(path.resolve(relFile), "utf-8");
+    assert(!/\balert\s*\(/.test(content), `${relFile} must not contain alert() or window.alert()`);
+    assert(!content.includes("window.open("), `${relFile} must not contain window.open()`);
+    assert(!/R2_ACCESS_KEY|R2_SECRET_ACCESS_KEY|RESEND_API_KEY/.test(content), `${relFile} must not reference R2/Resend secrets`);
+    assert(!/emailLower\s*===\s*["']tonygists@gmail\.com["']|uEmail\s*===\s*["']tonygists@gmail\.com["']/.test(content), `${relFile} must not have legacy secondary-owner email bypasses`);
+  }
+  console.log(`  ✓ Verified zero alert(), zero window.open(), zero secret leakage, and zero email bypasses across ${clientFilesToCheck.length} client files.`);
 
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");

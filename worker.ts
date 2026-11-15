@@ -1,4 +1,13 @@
-import { handleExtendedWorkerRoutes } from "./workerExtraRoutes";
+import {
+  handleExtendedWorkerRoutes,
+  verifyWorkerUser,
+  requireWorkerPermission,
+  isAppOwnedByUser,
+  formatUserProfileRow,
+  syncUserToR2Worker,
+  deleteUserFromR2Worker,
+  rebuildR2UsersIndexWorker,
+} from "./workerExtraRoutes";
 import {
   ensureD1DatabaseInitialized,
   inspectD1SchemaStatus,
@@ -6,6 +15,13 @@ import {
   EXPECTED_D1_DATABASE_ID,
   type D1InitReport,
 } from "./d1SchemaInitializer";
+import {
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  getDefaultPermissionsForRole,
+  syncPermissionsToLegacy,
+  hasUserPermission,
+} from "./src/lib/permissions";
 
 export interface Env {
   DB: D1Database;
@@ -158,22 +174,9 @@ async function hashPassword(password: string, salt: string = "tonygists-d1-auth-
   return Array.from(new Uint8Array(exported)).map(b => b.toString(16).padStart(2, "0")).join("");
 }
 
-function isAppAdmin(email: string): boolean {
-  const e = (email || "").toLowerCase().trim();
-  return (
-    e === "tonygists2@gmail.com" ||
-    e === "tonygiststv@gmail.com" ||
-    e === "tonygists@gmail.com" ||
-    e === "tonyonosemudiana@gmail.com" ||
-    e === "honestwebsolutions@gmail.com"
-  );
-}
-
-function getAppRole(email: string): string {
-  const e = (email || "").toLowerCase().trim();
-  if (e === "tonygiststv@gmail.com" || e === "tonyonosemudiana@gmail.com") return "super_admin";
-  if (e === "tonygists2@gmail.com" || e === "tonygists@gmail.com" || e === "honestwebsolutions@gmail.com") return "admin";
-  return "user";
+function extractAppIdFromR2Key(rawKey: string): string {
+  const m = cleanR2Key(rawKey).match(/^apps\/([^\/]+)\//i);
+  return m ? decodeURIComponent(m[1]) : "";
 }
 
 function formatAppRow(row: any): any {
@@ -763,6 +766,10 @@ export default {
 
       // 1B. ADMIN D1 SCHEMA STATUS & EXPLICIT MIGRATION ROUTES
       if (path === "/api/admin/d1/status" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "audit_logs.view"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const statusInfo = await inspectD1SchemaStatus(env.DB);
         const countTables = ["apps", "users", "reviews", "downloads", "html_blocks", "analytics_events", "publishing_audit_logs", "app_assets"] as const;
         const rowCounts: Record<string, number> = {};
@@ -784,6 +791,10 @@ export default {
       }
 
       if (path === "/api/admin/d1/migrate" && method === "POST") {
+        const permAuth = await requireWorkerPermission(request, env, "settings.manage");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         try {
           const report = await ensureWorkerDatabaseReady(env, true);
           return Response.json({
@@ -806,10 +817,33 @@ export default {
       if (path === "/api/apps" && method === "GET") {
         const category = url.searchParams.get("category");
         const query = url.searchParams.get("q") || url.searchParams.get("search");
-        const includeDeleted = url.searchParams.get("include_deleted") === "true";
-        const isAdmin = url.searchParams.get("admin") === "true" || 
-                        request.headers.get("x-admin-request") === "true" || 
-                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+        const wantsDeleted = url.searchParams.get("include_deleted") === "true";
+
+        let viewerProfile: any = null;
+        if ((request.headers.get("authorization") || "").trim()) {
+          const authRes = await verifyWorkerUser(request, env);
+          if (authRes.ok) {
+            viewerProfile = authRes.profile;
+          }
+        }
+
+        const canSeeAllApps = Boolean(
+          viewerProfile &&
+            (hasUserPermission(viewerProfile, "apps.edit_all") ||
+              hasUserPermission(viewerProfile, "apps.publish") ||
+              hasUserPermission(viewerProfile, "apps.delete"))
+        );
+        const canSeeOwnDrafts = Boolean(
+          viewerProfile &&
+            (canSeeAllApps ||
+              hasUserPermission(viewerProfile, "apps.edit_own") ||
+              hasUserPermission(viewerProfile, "apps.create") ||
+              hasUserPermission(viewerProfile, "apps.upload_apk") ||
+              hasUserPermission(viewerProfile, "apps.manage_versions") ||
+              hasUserPermission(viewerProfile, "apps.manage_releases") ||
+              hasUserPermission(viewerProfile, "analytics.view_own"))
+        );
+        const includeDeleted = wantsDeleted && Boolean(viewerProfile && hasUserPermission(viewerProfile, "apps.delete"));
 
         let sql = "SELECT * FROM apps";
         const whereClauses: string[] = [];
@@ -820,7 +854,7 @@ export default {
           whereClauses.push("id NOT IN (SELECT id FROM deleted_apps)");
         }
 
-        if (!isAdmin) {
+        if (!canSeeAllApps && !canSeeOwnDrafts) {
           whereClauses.push("(status = 'published' OR status = 'active' OR status IS NULL)");
           whereClauses.push("(published = 1 OR published = '1' OR published IS NULL)");
           whereClauses.push("(visibility IN ('public', 'published', '') OR visibility IS NULL)");
@@ -846,7 +880,21 @@ export default {
         const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
         const { results } = await stmt.all();
 
-        const formatted = (results || []).map(formatAppRow);
+        const filteredRows = (results || []).filter((row: any) => {
+          if (canSeeAllApps) return true;
+          const isPublic =
+            !["unpublished", "suspended", "draft", "deleted"].includes(String(row.status || "").toLowerCase()) &&
+            row.published !== 0 &&
+            row.published !== "0" &&
+            !["private", "draft"].includes(String(row.visibility || "").toLowerCase());
+          if (isPublic) return true;
+          if (canSeeOwnDrafts && viewerProfile) {
+            return isAppOwnedByUser(row, viewerProfile.uid, viewerProfile.email);
+          }
+          return false;
+        });
+
+        const formatted = filteredRows.map(formatAppRow);
 
         const responseHeaders = {
           ...headers,
@@ -860,9 +908,6 @@ export default {
       // 3. SINGLE APP DETAILS: GET /api/apps/:id
       if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+$/)) {
         const idOrSlug = path.split("/")[3];
-        const isAdmin = url.searchParams.get("admin") === "true" || 
-                        request.headers.get("x-admin-request") === "true" || 
-                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
         const row: any = await env.DB.prepare(
           "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
         ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first();
@@ -871,8 +916,31 @@ export default {
           return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
         }
 
-        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
-          return Response.json({ success: false, message: "This application is currently unpublished or suspended.", status: row.status }, { status: 403, headers });
+        const isRestricted =
+          row.status === "unpublished" ||
+          row.status === "suspended" ||
+          row.status === "draft" ||
+          row.published === 0 ||
+          row.published === "0" ||
+          row.visibility === "private" ||
+          row.visibility === "draft";
+
+        if (isRestricted) {
+          let allowed = false;
+          if ((request.headers.get("authorization") || "").trim()) {
+            const authRes = await verifyWorkerUser(request, env);
+            if (authRes.ok) {
+              allowed =
+                hasUserPermission(authRes.profile, "apps.edit_all") ||
+                hasUserPermission(authRes.profile, "apps.publish") ||
+                hasUserPermission(authRes.profile, "apps.delete") ||
+                (hasUserPermission(authRes.profile, "apps.edit_own") &&
+                  isAppOwnedByUser(row, authRes.uid, authRes.email));
+            }
+          }
+          if (!allowed) {
+            return Response.json({ success: false, message: "This application is currently unpublished or suspended.", status: row.status }, { status: 403, headers });
+          }
         }
 
         return Response.json(formatAppRow(row), {
@@ -945,6 +1013,14 @@ export default {
           cleanId = incomingPkg.replace(/[^a-z0-9_-]/g, "-") || `app-${Date.now()}`;
           appData.id = cleanId;
         }
+
+        const appPermAuth = existingRow
+          ? await requireWorkerPermission(request, env, ["apps.edit_all", "apps.edit_own"], { appId: existingRow.id })
+          : await requireWorkerPermission(request, env, "apps.create");
+        if (!appPermAuth.ok && "status" in appPermAuth) {
+          return Response.json({ success: false, message: appPermAuth.message }, { status: appPermAuth.status, headers });
+        }
+        const actorAuth = appPermAuth;
 
         const existing = formatAppRow(existingRow);
         const existingVc = Number(existing?.versionCode || existing?.version_code || 0);
@@ -1043,7 +1119,12 @@ export default {
         // A metadata edit or APK release upload must never unpublish an existing
         // listing because of a stale/missing `published` field in its payload.
         if (!existing) {
-          if (appData.status && typeof appData.status === "string" && ["published", "unpublished", "suspended"].includes(appData.status.toLowerCase())) {
+          const canPublishLive = hasUserPermission(actorAuth.profile, "apps.publish");
+          if (!canPublishLive) {
+            finalStatus = "unpublished";
+            finalPublished = 0;
+            finalVisibility = "private";
+          } else if (appData.status && typeof appData.status === "string" && ["published", "unpublished", "suspended"].includes(appData.status.toLowerCase())) {
             finalStatus = appData.status.toLowerCase();
             if (finalStatus === "published") {
               finalPublished = 1;
@@ -1189,9 +1270,9 @@ export default {
             finalVisibility,
             appData.category || existing?.category || "Utilities",
             appData.pricing || "free",
-            appData.creatorId || existing?.creatorId || "",
-            appData.uploadedBy || existing?.uploadedBy || "",
-            appData.ownerId || existing?.ownerId || "",
+            appData.creatorId || existing?.creatorId || actorAuth.uid || "",
+            appData.uploadedBy || existing?.uploadedBy || actorAuth.uid || "",
+            appData.ownerId || existing?.ownerId || actorAuth.uid || "",
             String(appData.minAndroid || appData.min_android || "").trim() || String(existing?.minAndroid || existing?.min_android || "").trim() || "Android 8.0 (Oreo)",
             String(appData.targetAndroid || appData.target_android || "").trim() || String(existing?.targetAndroid || existing?.target_android || "").trim() || "Android 14 (U)"
           ).run();
@@ -1278,6 +1359,10 @@ export default {
 
       // 4B. UPDATE APP STATUS: POST /api/apps/status
       if (path === "/api/apps/status" && method === "POST") {
+        const permAuth = await requireWorkerPermission(request, env, "apps.publish");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
         const appId = String(body.appId || body.id || "").trim().toLowerCase();
         const rawStatus = String(body.status || "").trim().toLowerCase();
@@ -1343,6 +1428,10 @@ export default {
 
       // 5. DELETE APP: POST /api/apps/delete
       if (path === "/api/apps/delete" && method === "POST") {
+        const permAuth = await requireWorkerPermission(request, env, "apps.delete");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
         const appId = String(body.appId || body.id || "").trim().toLowerCase();
         if (!appId) {
@@ -1377,7 +1466,7 @@ export default {
             INSERT INTO deleted_apps (id, deleted_at, deleted_by)
             VALUES (?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at
-          `).bind(appId, now, body.deletedBy || "admin").run();
+          `).bind(appId, now, permAuth.uid || body.deletedBy || "admin").run();
 
           await env.DB.prepare(
             "UPDATE apps SET status = 'deleted', published = 0, updated_at = ? WHERE id = ? OR LOWER(id) = ?"
@@ -1392,6 +1481,10 @@ export default {
 
       // 6. RESTORE DELETED APP: POST /api/admin/apps/restore
       if (path === "/api/admin/apps/restore" && method === "POST") {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.delete", "apps.publish"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
         const appId = String(body.appId || body.id || "").trim().toLowerCase();
         if (!appId) {
@@ -1411,6 +1504,10 @@ export default {
 
       // 7. GET DELETED APPS: GET /api/admin/apps/deleted
       if (path === "/api/admin/apps/deleted" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.delete", "apps.publish", "apps.edit_all"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const { results } = await env.DB.prepare(
           "SELECT * FROM apps WHERE status = 'deleted' OR id IN (SELECT id FROM deleted_apps)"
         ).all();
@@ -1433,12 +1530,29 @@ export default {
           return new Response("Application not found", { status: 404, headers });
         }
 
-        const isAdmin = url.searchParams.get("admin") === "true" || 
-                        request.headers.get("x-admin-request") === "true" || 
-                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+        const isRestricted =
+          row.status === "unpublished" ||
+          row.status === "suspended" ||
+          row.status === "draft" ||
+          row.published === 0 ||
+          row.published === "0" ||
+          row.visibility === "private" ||
+          row.visibility === "draft";
 
-        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
-          return new Response("This application is currently unpublished or suspended and not available for download.", { status: 403, headers });
+        if (isRestricted) {
+          let allowed = false;
+          if ((request.headers.get("authorization") || "").trim()) {
+            const authRes = await verifyWorkerUser(request, env);
+            if (authRes.ok) {
+              allowed =
+                hasUserPermission(authRes.profile, "apps.edit_all") ||
+                hasUserPermission(authRes.profile, "apps.publish") ||
+                (hasUserPermission(authRes.profile, "apps.edit_own") && isAppOwnedByUser(row, authRes.uid, authRes.email));
+            }
+          }
+          if (!allowed) {
+            return new Response("This application is currently unpublished or suspended and not available for download.", { status: 403, headers });
+          }
         }
 
         const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
@@ -1548,12 +1662,29 @@ export default {
           return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
         }
 
-        const isAdmin = url.searchParams.get("admin") === "true" || 
-                        request.headers.get("x-admin-request") === "true" || 
-                        ((request.headers.get("authorization") || "").startsWith("Bearer "));
+        const isRestricted =
+          row.status === "unpublished" ||
+          row.status === "suspended" ||
+          row.status === "draft" ||
+          row.published === 0 ||
+          row.published === "0" ||
+          row.visibility === "private" ||
+          row.visibility === "draft";
 
-        if (!isAdmin && (row.status === "unpublished" || row.status === "suspended" || row.status === "draft" || row.published === 0 || row.published === "0" || row.visibility === "private" || row.visibility === "draft")) {
-          return Response.json({ success: false, message: "This application is currently unpublished or suspended and not available for download." }, { status: 403, headers });
+        if (isRestricted) {
+          let allowed = false;
+          if ((request.headers.get("authorization") || "").trim()) {
+            const authRes = await verifyWorkerUser(request, env);
+            if (authRes.ok) {
+              allowed =
+                hasUserPermission(authRes.profile, "apps.edit_all") ||
+                hasUserPermission(authRes.profile, "apps.publish") ||
+                (hasUserPermission(authRes.profile, "apps.edit_own") && isAppOwnedByUser(row, authRes.uid, authRes.email));
+            }
+          }
+          if (!allowed) {
+            return Response.json({ success: false, message: "This application is currently unpublished or suspended and not available for download." }, { status: 403, headers });
+          }
         }
 
         const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
@@ -1683,57 +1814,84 @@ export default {
 
       // 10C. DOWNLOADS SUMMARY & TELEMETRY: GET /api/analytics/downloads/summary
       if (method === "GET" && path === "/api/analytics/downloads/summary") {
-        const stats: any = await env.DB.prepare(`
-          SELECT 
-            COALESCE(SUM(downloads_count), 0) as total_completed,
-            COALESCE(SUM(download_requests_count), 0) as total_requests,
-            COALESCE(SUM(failed_downloads_count), 0) as total_failed
-          FROM apps
-        `).first();
-
-        const appsList: any = await env.DB.prepare(`
-          SELECT id, name, package_name, version, downloads_count, download_requests_count, failed_downloads_count
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "analytics.view_own"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const canViewAll = hasUserPermission(permAuth.profile, "analytics.view_all");
+        const appsListAll: any = await env.DB.prepare(`
+          SELECT id, name, package_name, version, downloads_count, download_requests_count, failed_downloads_count,
+                 creator_id, owner_id, uploaded_by, developer_email, contact_email
           FROM apps
           ORDER BY downloads_count DESC
         `).all();
+        const visibleApps = canViewAll
+          ? (appsListAll?.results || [])
+          : (appsListAll?.results || []).filter((a: any) => isAppOwnedByUser(a, permAuth.uid, permAuth.email));
+        const visibleIds = visibleApps.map((a: any) => String(a.id));
 
-        const recentDownloads: any = await env.DB.prepare(`
-          SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
-          FROM downloads
-          ORDER BY created_at DESC
-          LIMIT 100
-        `).all();
+        const totalCompleted = visibleApps.reduce((acc: number, a: any) => acc + Number(a.downloads_count || 0), 0);
+        const totalRequests = visibleApps.reduce((acc: number, a: any) => acc + Number(a.download_requests_count || 0), 0);
+        const totalFailed = visibleApps.reduce((acc: number, a: any) => acc + Number(a.failed_downloads_count || 0), 0);
 
-        const dailyStats: any = await env.DB.prepare(`
-          SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
-          FROM downloads
-          WHERE created_at IS NOT NULL
-          GROUP BY date
-          ORDER BY date DESC
-          LIMIT 30
-        `).all();
-
-        const monthlyStats: any = await env.DB.prepare(`
-          SELECT strftime('%Y-%m', created_at) as month, count(*) as count
-          FROM downloads
-          WHERE created_at IS NOT NULL
-          GROUP BY month
-          ORDER BY month DESC
-          LIMIT 12
-        `).all();
+        let recentDownloadsResults: any[] = [];
+        let dailyResults: any[] = [];
+        let monthlyResults: any[] = [];
+        if (canViewAll) {
+          recentDownloadsResults = (await env.DB.prepare(`
+            SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
+            FROM downloads
+            ORDER BY created_at DESC
+            LIMIT 100
+          `).all()).results || [];
+          dailyResults = (await env.DB.prepare(`
+            SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
+            FROM downloads
+            WHERE created_at IS NOT NULL
+            GROUP BY date
+            ORDER BY date DESC
+            LIMIT 30
+          `).all()).results || [];
+          monthlyResults = (await env.DB.prepare(`
+            SELECT strftime('%Y-%m', created_at) as month, count(*) as count
+            FROM downloads
+            WHERE created_at IS NOT NULL
+            GROUP BY month
+            ORDER BY month DESC
+            LIMIT 12
+          `).all()).results || [];
+        } else if (visibleIds.length > 0) {
+          const ph = visibleIds.map(() => "?").join(",");
+          recentDownloadsResults = (await env.DB.prepare(`
+            SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
+            FROM downloads WHERE app_id IN (${ph})
+            ORDER BY created_at DESC LIMIT 100
+          `).bind(...visibleIds).all()).results || [];
+          dailyResults = (await env.DB.prepare(`
+            SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
+            FROM downloads WHERE app_id IN (${ph}) AND created_at IS NOT NULL
+            GROUP BY date ORDER BY date DESC LIMIT 30
+          `).bind(...visibleIds).all()).results || [];
+          monthlyResults = (await env.DB.prepare(`
+            SELECT strftime('%Y-%m', created_at) as month, count(*) as count
+            FROM downloads WHERE app_id IN (${ph}) AND created_at IS NOT NULL
+            GROUP BY month ORDER BY month DESC LIMIT 12
+          `).bind(...visibleIds).all()).results || [];
+        }
 
         const resHeaders = new Headers(headers);
         resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
 
         return Response.json({
           success: true,
-          totalCompleted: Number(stats?.total_completed || 0),
-          totalRequests: Math.max(Number(stats?.total_requests || 0), Number(stats?.total_completed || 0)),
-          totalFailed: Number(stats?.total_failed || 0),
-          apps: appsList?.results || [],
-          recentDownloads: recentDownloads?.results || [],
-          byDay: dailyStats?.results || [],
-          byMonth: monthlyStats?.results || []
+          scope: canViewAll ? "all" : "own",
+          totalCompleted,
+          totalRequests: Math.max(totalRequests, totalCompleted),
+          totalFailed,
+          apps: visibleApps,
+          recentDownloads: recentDownloadsResults,
+          byDay: dailyResults,
+          byMonth: monthlyResults
         }, { headers: resHeaders });
       }
 
@@ -1743,6 +1901,10 @@ export default {
         const { appId, fileType, fileName, versionCode, slotIndex, screenshotId, fileSize, mimeType } = body;
         if (!appId || !fileName) {
           return Response.json({ success: false, message: "Missing required appId or fileName." }, { status: 400, headers });
+        }
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
         }
 
         const cleanAppId = String(appId).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
@@ -1818,6 +1980,11 @@ export default {
         if (!targetKey) {
           return Response.json({ success: false, message: "Missing target key parameter." }, { status: 400, headers });
         }
+        const keyAppId = extractAppIdFromR2Key(targetKey);
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: keyAppId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const rawContentType = request.headers.get("Content-Type") || "application/octet-stream";
         let resolvedMime = rawContentType;
         let bodyBytes: ArrayBuffer;
@@ -1859,6 +2026,10 @@ export default {
       if (path === "/api/admin/r2/multipart/part-url" && method === "POST") {
         const body: any = await request.json().catch(() => ({}));
         const cleanKey = cleanR2Key(body.key || "");
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: extractAppIdFromR2Key(cleanKey) });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const uploadId = String(body.uploadId || "");
         const partNumber = Number(body.partNumber || 1);
         if (!cleanKey || !uploadId || partNumber < 1) {
@@ -1873,6 +2044,10 @@ export default {
 
       if (path === "/api/admin/r2/multipart/part" && (method === "PUT" || method === "POST")) {
         const cleanKey = cleanR2Key(url.searchParams.get("key") || "");
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: extractAppIdFromR2Key(cleanKey) });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const uploadId = url.searchParams.get("uploadId") || "";
         const partNumber = Number(url.searchParams.get("partNumber") || 0);
         if (!cleanKey || !uploadId || partNumber < 1) {
@@ -1891,6 +2066,10 @@ export default {
       if (path === "/api/admin/r2/multipart/abort" && method === "POST") {
         const body: any = await request.json().catch(() => ({}));
         const cleanKey = cleanR2Key(body.key || "");
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: extractAppIdFromR2Key(cleanKey) });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const uploadId = String(body.uploadId || "");
         if (cleanKey && uploadId) {
           const bucket = getR2Bucket(env);
@@ -2198,6 +2377,10 @@ export default {
         if (!cleanKey || !uploadId || !body.appId) {
           return Response.json({ success: false, message: "Missing key, uploadId, or appId." }, { status: 400, headers });
         }
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: body.appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const normalizedParts = rawParts.map((p: any) => ({
           partNumber: Number(p.PartNumber ?? p.partNumber),
           etag: String(p.ETag ?? p.etag ?? "").replace(/['"]/g, "")
@@ -2224,6 +2407,10 @@ export default {
         if (!body.key || !body.appId) {
           return Response.json({ success: false, message: "Missing key or appId." }, { status: 400, headers });
         }
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId: body.appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         return await finalizeUploadedR2Asset(body);
       }
 
@@ -2233,6 +2420,10 @@ export default {
         const { appId, assetType, fileName, fileData, mimeType, sha256, slotIndex } = body;
         if (!appId || !assetType || !fileData) {
           return Response.json({ success: false, message: "Missing required appId, assetType, or fileData." }, { status: 400, headers });
+        }
+        const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"], { appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
         }
 
         const cleanAppId = String(appId).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
@@ -2366,6 +2557,10 @@ export default {
 
       // 12C. PUBLISHING AUDIT LOGS: GET /api/admin/publishing/audit-logs
       if (path === "/api/admin/publishing/audit-logs" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, "audit_logs.view");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         try {
           const limit = Number(url.searchParams.get("limit")) || 50;
           const { results } = await env.DB.prepare(`
@@ -2391,6 +2586,10 @@ export default {
 
       // 12D. PUBLISHING DIAGNOSTICS: GET /api/admin/publishing/diagnostics
       if (path === "/api/admin/publishing/diagnostics" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["ads.diagnostics", "settings.manage", "audit_logs.view"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         try {
           const d1Stats: any = await env.DB.prepare(`
             SELECT 
@@ -2484,6 +2683,10 @@ export default {
       // 13. DELETE ASSET FROM R2 & D1: POST /api/admin/apps/:appId/delete-r2-asset
       if (method === "POST" && (path.match(/^\/api\/admin\/apps\/[^\/]+\/delete-r2-asset$/) || path.match(/^\/api\/admin\/apps\/[^\/]+\/delete-apk$/))) {
         const appId = path.split("/")[4];
+        const permAuth = await requireWorkerPermission(request, env, ["apps.edit_all", "apps.edit_own", "apps.upload_apk", "apps.delete"], { appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
         const assetType = String(body.assetType || (path.endsWith("delete-apk") ? "apk" : "")).toLowerCase();
         const rawInput = body.assetKey || body.assetUrl || "";
@@ -2599,12 +2802,24 @@ export default {
 
       // 14. GET APK VERSIONS LIST: GET /api/apk-versions
       if (path === "/api/apk-versions" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.manage_versions", "apps.manage_releases", "apps.edit_all", "apps.edit_own"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const canSeeAll =
+          hasUserPermission(permAuth.profile, "apps.edit_all") ||
+          hasUserPermission(permAuth.profile, "apps.publish") ||
+          hasUserPermission(permAuth.profile, "apps.delete");
+
         const { results } = await env.DB.prepare(
-          "SELECT id, name, package_name, version, version_code, release_items, apk_object_key, apk_storage_path, apk_file_size, file_size_bytes, apk_sha256, last_updated FROM apps WHERE status != 'deleted' OR status IS NULL"
+          "SELECT id, name, package_name, version, version_code, release_items, apk_object_key, apk_storage_path, apk_file_size, file_size_bytes, apk_sha256, last_updated, creator_id, owner_id, uploaded_by, developer_email, contact_email FROM apps WHERE status != 'deleted' OR status IS NULL"
         ).all();
 
         const allVersions: any[] = [];
         for (const app of (results || [])) {
+          if (!canSeeAll && !isAppOwnedByUser(app, permAuth.uid, permAuth.email)) {
+            continue;
+          }
           const releases = parseJsonField<any[]>(app.release_items, []);
           if (releases.length > 0) {
             for (const r of releases) {
@@ -2669,6 +2884,11 @@ export default {
 
         if (!targetApp) {
           return Response.json({ success: false, message: `Version "${versionId}" not found.` }, { status: 404, headers });
+        }
+
+        const permAuth = await requireWorkerPermission(request, env, ["apps.delete", "apps.manage_versions", "apps.edit_all"], { appId: targetApp.id });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
         }
 
         const bucket = getR2Bucket(env);
@@ -2738,6 +2958,10 @@ export default {
         if (!appId || !versionId) {
           return Response.json({ success: false, message: "Missing appId or versionId." }, { status: 400, headers });
         }
+        const permAuth = await requireWorkerPermission(request, env, ["apps.manage_versions", "apps.manage_releases", "apps.edit_all"], { appId });
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
 
         const appRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(appId).first();
         if (!appRow) {
@@ -2783,73 +3007,156 @@ export default {
 
       // 17. USERS LIST: GET /api/users
       if (path === "/api/users" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["users.view", "users.edit", "users.manage_roles", "users.manage_permissions"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const { results } = await env.DB.prepare(
-          "SELECT id, email, role, display_name, photo_url, is_premium, created_at FROM users"
+          "SELECT * FROM users WHERE id NOT IN (SELECT id FROM deleted_users) ORDER BY updated_at DESC, created_at DESC"
         ).all().catch(() => ({ results: [] }));
 
-        return Response.json({ success: true, users: results || [] }, { headers });
+        const formatted = (results || []).map(formatUserProfileRow).filter(Boolean);
+        return Response.json({ success: true, users: formatted }, { headers });
       }
 
       // 18. UPSERT USER: POST /api/users
       if (path === "/api/users" && method === "POST") {
+        const callerAuth = await verifyWorkerUser(request, env);
+        if (!callerAuth.ok && "status" in callerAuth) {
+          return Response.json({ success: false, message: callerAuth.message }, { status: callerAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
-        const uid = body.uid || body.id;
-        const email = body.email;
+        const uid = String(body.uid || body.id || callerAuth.uid || "").trim();
+        const email = String(body.email || callerAuth.email || "").trim().toLowerCase();
         if (!uid || !email) {
           return Response.json({ success: false, message: "Missing uid or email." }, { status: 400, headers });
         }
 
+        const isSelf = callerAuth.uid === uid || (callerAuth.email && callerAuth.email === email);
+        if (!isSelf && callerAuth.role !== "super_admin" && !hasUserPermission(callerAuth.profile, "users.edit") && !hasUserPermission(callerAuth.profile, "users.manage_roles")) {
+          return Response.json({ success: false, message: "Forbidden: Missing required privilege (users.edit)." }, { status: 403, headers });
+        }
+
+        const existingRow: any = await env.DB.prepare(
+          "SELECT * FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+        ).bind(uid, email).first().catch(() => null);
+
+        const defaultRole = isProtectedOwnerEmail(email) ? "super_admin" : "user";
+        const authoritativeRole = existingRow
+          ? normalizeUserRole(existingRow.role, existingRow.email || email)
+          : defaultRole;
+        const authoritativePerms = existingRow?.permissions
+          ? existingRow.permissions
+          : JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole(authoritativeRole)).permissions);
+        const authoritativePrivs = existingRow?.admin_privileges
+          ? existingRow.admin_privileges
+          : JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole(authoritativeRole)).adminPrivileges);
+
         const now = new Date().toISOString();
+        const targetId = existingRow?.id || uid;
+        const displayName = String(body.displayName || body.display_name || existingRow?.display_name || email.split("@")[0] || "User").trim();
+        const photoURL = String(body.photoURL || body.photo_url || existingRow?.photo_url || "");
+        const wishlistJson = JSON.stringify(Array.isArray(body.wishlist) ? body.wishlist : (existingRow?.wishlist ? parseJsonField<string[]>(existingRow.wishlist, []) : []));
+        const downloadsJson = JSON.stringify(Array.isArray(body.downloads) ? body.downloads : (existingRow?.downloads ? parseJsonField<string[]>(existingRow.downloads, []) : []));
+        const purchasesJson = JSON.stringify(Array.isArray(body.purchases) ? body.purchases : (existingRow?.purchases ? parseJsonField<string[]>(existingRow.purchases, []) : []));
+        const bio = body.bio !== undefined ? String(body.bio || "") : String(existingRow?.bio || "");
+        const website = body.website !== undefined ? String(body.website || "") : String(existingRow?.website || "");
+        const developerName = body.developerName !== undefined ? String(body.developerName || "") : String(existingRow?.developer_name || "");
+
         await env.DB.prepare(`
-          INSERT INTO users (id, email, role, display_name, photo_url, is_premium, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO users (
+            id, email, role, display_name, photo_url, permissions, admin_privileges,
+            wishlist, downloads, purchases, bio, website, developer_name,
+            account_status, email_verified, is_premium, last_active, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            role = excluded.role,
             display_name = excluded.display_name,
             photo_url = excluded.photo_url,
-            is_premium = excluded.is_premium,
+            wishlist = excluded.wishlist,
+            downloads = excluded.downloads,
+            purchases = excluded.purchases,
+            bio = excluded.bio,
+            website = excluded.website,
+            developer_name = excluded.developer_name,
+            last_active = excluded.last_active,
             updated_at = excluded.updated_at
         `).bind(
-          uid, email, body.role || "user", body.displayName || body.display_name || "",
-          body.photoURL || body.photo_url || "", body.isPremium ? 1 : 0, now, now
+          targetId,
+          email,
+          authoritativeRole,
+          displayName,
+          photoURL,
+          authoritativePerms,
+          authoritativePrivs,
+          wishlistJson,
+          downloadsJson,
+          purchasesJson,
+          bio,
+          website,
+          developerName,
+          authoritativeRole === "super_admin" ? 1 : (existingRow?.is_premium ? 1 : 0),
+          now,
+          existingRow?.created_at || now,
+          now
         ).run();
 
-        return Response.json({ success: true, message: "User profile updated in D1." }, { headers });
+        const savedRow: any = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").bind(targetId).first().catch(() => null);
+        const formatted = formatUserProfileRow(savedRow || { id: targetId, email, role: authoritativeRole, display_name: displayName, photo_url: photoURL });
+        await syncUserToR2Worker(env, formatted).catch(() => {});
+        await rebuildR2UsersIndexWorker(env).catch(() => {});
+
+        return Response.json({ success: true, message: "User profile updated in D1.", user: formatted, profile: formatted }, { headers });
       }
 
       // 19. DELETE USER: DELETE /api/users/:uid
       if (method === "DELETE" && path.match(/^\/api\/users\/[^\/]+$/)) {
+        const permAuth = await requireWorkerPermission(request, env, "users.manage_roles");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const uid = decodeURIComponent(path.split("/")[3]);
+        const targetRow: any = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").bind(uid).first().catch(() => null);
+        if (targetRow) {
+          const targetRole = normalizeUserRole(targetRow.role, targetRow.email);
+          if (isProtectedOwnerEmail(targetRow.email) || (targetRole === "super_admin" && permAuth.role !== "super_admin")) {
+            return Response.json({ success: false, message: "Forbidden: Protected super_admin account cannot be deleted." }, { status: 403, headers });
+          }
+          if (uid === permAuth.uid) {
+            return Response.json({ success: false, message: "Forbidden: You cannot delete your own active account." }, { status: 403, headers });
+          }
+          await env.DB.prepare(
+            "INSERT INTO deleted_users (id, email, deleted_at, deleted_by) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at"
+          ).bind(uid, String(targetRow.email || ""), new Date().toISOString(), permAuth.uid).run().catch(() => {});
+        }
         await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(uid).run();
+        await deleteUserFromR2Worker(env, uid).catch(() => {});
+        await rebuildR2UsersIndexWorker(env).catch(() => {});
         return Response.json({ success: true, message: `User ${uid} deleted.` }, { headers });
       }
 
       // 19B. GET SINGLE USER: GET /api/users/:uid
       if (method === "GET" && path.match(/^\/api\/users\/[^\/]+$/)) {
+        const callerAuth = await verifyWorkerUser(request, env);
+        if (!callerAuth.ok && "status" in callerAuth) {
+          return Response.json({ success: false, message: callerAuth.message }, { status: callerAuth.status, headers });
+        }
         const uid = decodeURIComponent(path.split("/")[3]);
         const row: any = await env.DB.prepare(
-          "SELECT id, email, role, display_name, photo_url, is_premium, created_at, updated_at FROM users WHERE id = ? OR LOWER(email) = LOWER(?) LIMIT 1"
+          "SELECT * FROM users WHERE id = ? OR LOWER(email) = LOWER(?) LIMIT 1"
         ).bind(uid, uid).first().catch(() => null);
 
         if (!row) {
           return Response.json({ success: false, message: "User not found" }, { status: 404, headers });
         }
 
-        const isSuper = row.role === "super_admin" || isAppAdmin(row.email);
-        const resolvedRole = isSuper ? "super_admin" : (row.role || getAppRole(row.email));
+        const profile = formatUserProfileRow(row);
+        const isSelf = callerAuth.uid === profile.uid || (callerAuth.email && callerAuth.email === profile.email);
+        if (!isSelf && !hasUserPermission(callerAuth.profile, "users.view") && !hasUserPermission(callerAuth.profile, "users.manage_roles") && !hasUserPermission(callerAuth.profile, "users.edit")) {
+          return Response.json({ success: false, message: "Forbidden: Missing required privilege (users.view)." }, { status: 403, headers });
+        }
 
-        return Response.json({
-          uid: row.id,
-          id: row.id,
-          email: row.email,
-          displayName: row.display_name || row.email?.split("@")[0] || "User",
-          photoURL: row.photo_url || "",
-          role: resolvedRole,
-          isPremium: Boolean(row.is_premium),
-          emailVerified: true,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at
-        }, { headers });
+        return Response.json(profile, { headers });
       }
 
       // 19C. AUTH REGISTER: POST /api/auth/register & /api/auth/register-fallback
@@ -2875,24 +3182,45 @@ export default {
         const customUid = "user_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
         const pwdHash = await hashPassword(password);
         const now = new Date().toISOString();
-        const role = getAppRole(email);
+        // Enforce standard "user" role on every registration (protected owner email only stays super_admin)
+        const role = isProtectedOwnerEmail(email) ? "super_admin" : "user";
+        const synced = syncPermissionsToLegacy(getDefaultPermissionsForRole(role));
 
         await env.DB.prepare(`
-          INSERT INTO users (id, email, password_hash, role, display_name, photo_url, is_premium, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)
-        `).bind(customUid, email, pwdHash, role, name, isAppAdmin(email) ? 1 : 0, now, now).run();
+          INSERT INTO users (
+            id, email, password_hash, role, display_name, photo_url,
+            permissions, admin_privileges, account_status, email_verified,
+            is_premium, last_active, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, '', ?, ?, 'active', 1, ?, ?, ?, ?)
+        `).bind(
+          customUid,
+          email,
+          pwdHash,
+          role,
+          name,
+          JSON.stringify(synced.permissions),
+          JSON.stringify(synced.adminPrivileges),
+          role === "super_admin" ? 1 : 0,
+          now,
+          now,
+          now
+        ).run();
 
-        const profile = {
-          uid: customUid,
+        const savedRow: any = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").bind(customUid).first().catch(() => null);
+        const profile = formatUserProfileRow(savedRow || {
           id: customUid,
           email,
-          displayName: name,
-          photoURL: "",
+          display_name: name,
           role,
-          isPremium: isAppAdmin(email),
-          emailVerified: true,
-          createdAt: now
-        };
+          permissions: JSON.stringify(synced.permissions),
+          admin_privileges: JSON.stringify(synced.adminPrivileges),
+          created_at: now,
+          updated_at: now,
+        });
+
+        await syncUserToR2Worker(env, profile).catch(() => {});
+        await rebuildR2UsersIndexWorker(env).catch(() => {});
 
         return Response.json({
           success: true,
@@ -2925,30 +3253,14 @@ export default {
             return Response.json({ success: false, message: "Invalid email or password. Please try again." }, { status: 401, headers });
           }
         } else {
-          // If no password_hash stored yet (e.g. from seed or initial migration), set it upon first login
           const newHash = await hashPassword(password);
           await env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, userRow.id).run().catch(() => {});
         }
 
-        // Ensure admin roles for designated administrator accounts
-        const assignedRole = (email === "tonygists2@gmail.com" || email === "tonygiststv@gmail.com" || isAppAdmin(email))
-          ? getAppRole(email)
-          : (userRow.role || "user");
-
-        if (assignedRole !== userRow.role) {
-          await env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(assignedRole, userRow.id).run().catch(() => {});
+        const profile = formatUserProfileRow(userRow);
+        if (profile.role !== userRow.role) {
+          await env.DB.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").bind(profile.role, new Date().toISOString(), userRow.id).run().catch(() => {});
         }
-
-        const profile = {
-          uid: userRow.id,
-          id: userRow.id,
-          email: userRow.email,
-          displayName: userRow.display_name || userRow.email.split("@")[0],
-          photoURL: userRow.photo_url || "",
-          role: assignedRole,
-          isPremium: Boolean(userRow.is_premium) || isAppAdmin(email),
-          emailVerified: true
-        };
 
         return Response.json({
           success: true,
@@ -2959,32 +3271,14 @@ export default {
 
       // 19E. AUTH CURRENT USER: GET /api/auth/me
       if (path === "/api/auth/me" && method === "GET") {
-        const authHeader = request.headers.get("Authorization") || "";
-        const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-        if (!token) {
-          return Response.json({ success: false, user: null }, { headers });
-        }
-
-        const userRow: any = await env.DB.prepare(
-          "SELECT id, email, role, display_name, photo_url, is_premium, created_at FROM users WHERE id = ? LIMIT 1"
-        ).bind(token).first().catch(() => null);
-
-        if (!userRow) {
+        const authRes = await verifyWorkerUser(request, env);
+        if (!authRes.ok) {
           return Response.json({ success: false, user: null }, { headers });
         }
 
         return Response.json({
           success: true,
-          user: {
-            uid: userRow.id,
-            id: userRow.id,
-            email: userRow.email,
-            displayName: userRow.display_name || userRow.email.split("@")[0],
-            photoURL: userRow.photo_url || "",
-            role: isAppAdmin(userRow.email) ? getAppRole(userRow.email) : (userRow.role || "user"),
-            isPremium: Boolean(userRow.is_premium),
-            emailVerified: true
-          }
+          user: authRes.profile
         }, { headers });
       }
 
@@ -3170,6 +3464,10 @@ export default {
 
       // 23. POST NOTIFICATION: POST /api/db/notifications/:id & POST /api/notifications
       if (method === "POST" && (path.startsWith("/api/db/notifications/") || path === "/api/notifications")) {
+        const permAuth = await requireWorkerPermission(request, env, ["push_notifications.manage", "announcements.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const body: any = await request.json().catch(() => ({}));
         const rawId = path.startsWith("/api/db/notifications/") ? decodeURIComponent(path.split("/")[4] || "") : String(body.id || "");
         const id = rawId.trim() || `notif_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
@@ -3226,7 +3524,6 @@ export default {
           }, { status: 500, headers });
         }
 
-        // Optional FCM HTTP v1 Push dispatch when FIREBASE_SERVICE_ACCOUNT_JSON secret & tokens exist
         const fcmResult = await dispatchFcmBroadcast(env, {
           id,
           title,
@@ -3262,6 +3559,10 @@ export default {
 
       // 23B. DELETE NOTIFICATION: DELETE /api/notifications/:id & /api/db/notifications/:id
       if (method === "DELETE" && (path.match(/^\/api\/notifications\/[^\/]+$/) || path.match(/^\/api\/db\/notifications\/[^\/]+$/))) {
+        const permAuth = await requireWorkerPermission(request, env, ["push_notifications.manage", "announcements.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const id = decodeURIComponent(path.split("/").pop() || "");
         await env.DB.prepare("DELETE FROM notifications WHERE id = ?").bind(id).run();
         return Response.json({ success: true, id }, { headers: { ...headers, "Cache-Control": "no-store" } });
@@ -3269,6 +3570,10 @@ export default {
 
       // 24. SALES: GET /api/db/sales
       if (path === "/api/db/sales" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "analytics.view_own", "settings.manage", "users.view"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const { results } = await env.DB.prepare(
           "SELECT * FROM sales ORDER BY created_at DESC LIMIT 50"
         ).all().catch(() => ({ results: [] }));
@@ -3278,8 +3583,17 @@ export default {
 
       // 25. HTML BLOCKS: GET /api/html-blocks & /api/db/html_blocks
       if ((path === "/api/html-blocks" || path === "/api/db/html_blocks") && method === "GET") {
-        const onlyPublished = url.searchParams.get("published") === "true";
-        const onlyActive = url.searchParams.get("status") === "active";
+        let canViewAllBlocks = false;
+        if ((request.headers.get("authorization") || "").trim()) {
+          const authRes = await verifyWorkerUser(request, env);
+          if (authRes.ok) {
+            canViewAllBlocks =
+              hasUserPermission(authRes.profile, "ads.view") ||
+              hasUserPermission(authRes.profile, "ads.manage");
+          }
+        }
+        const onlyPublished = url.searchParams.get("published") === "true" || !canViewAllBlocks;
+        const onlyActive = url.searchParams.get("status") === "active" || !canViewAllBlocks;
         const placement = url.searchParams.get("placement");
 
         let sql = "SELECT * FROM html_blocks";
@@ -3312,7 +3626,7 @@ export default {
         }
 
         // Secondary R2 fallback if D1 returned 0 results
-        if (blocks.length === 0 && !placement && !onlyPublished) {
+        if (blocks.length === 0 && !placement && canViewAllBlocks) {
           try {
             const bucket = getR2Bucket(env);
             const listed = await bucket.list({ prefix: "app-store/html-blocks/" });
@@ -3340,6 +3654,46 @@ export default {
         }, { headers: resHeaders });
       }
 
+      // 25B. HTML BLOCKS DIAGNOSTICS: GET /api/html-blocks/diagnostics
+      if (path === "/api/html-blocks/diagnostics" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["ads.diagnostics", "ads.manage", "ads.view"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const { results } = await env.DB.prepare("SELECT * FROM html_blocks ORDER BY updated_at DESC").all().catch(() => ({ results: [] }));
+        const blocks = (results || []).map(formatHtmlBlockRow);
+        const bucket = env.APPS_BUCKET || env.BUCKET;
+        const diagnostics = await Promise.all(
+          blocks.map(async (b: any) => {
+            let r2Exists = false;
+            let r2SizeBytes = 0;
+            if (bucket) {
+              const head = await bucket.head(`app-store/html-blocks/${b.id}.json`).catch(() => null);
+              if (head) {
+                r2Exists = true;
+                r2SizeBytes = head.size || 0;
+              }
+            }
+            const code = String(b.html_code || b.htmlContent || "");
+            const isAdsterra = /invoke\.js|highperformanceformat\.com|atOptions/i.test(code);
+            const isAdSense = /adsbygoogle|ca-pub-/i.test(code);
+            const hasScript = /<script\b/i.test(code);
+            return {
+              id: b.id,
+              title: b.title || b.name,
+              placement: b.placement,
+              status: b.status,
+              published: Boolean(b.published),
+              provider: isAdsterra ? "Adsterra Network" : isAdSense ? "Google AdSense" : hasScript ? "Custom JavaScript" : "Static HTML",
+              r2Exists,
+              r2SizeBytes,
+              updatedAt: b.updated_at || b.updatedAt,
+            };
+          })
+        );
+        return Response.json({ success: true, total: diagnostics.length, diagnostics }, { headers });
+      }
+
       // 26. SINGLE HTML BLOCK: GET /api/html-blocks/:id & /api/db/html_blocks/:id
       if (method === "GET" && (path.match(/^\/api\/html-blocks\/[^\/]+$/) || path.match(/^\/api\/db\/html_blocks\/[^\/]+$/))) {
         const id = decodeURIComponent(path.split("/").pop()!);
@@ -3365,11 +3719,21 @@ export default {
         }
 
         const formatted = formatHtmlBlockRow(row);
+        if (!formatted.published || formatted.status !== "active") {
+          const permAuth = await requireWorkerPermission(request, env, ["ads.view", "ads.manage"]);
+          if (!permAuth.ok && "status" in permAuth) {
+            return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+          }
+        }
         return Response.json({ success: true, data: formatted, block: formatted }, { headers });
       }
 
       // 27. UPSERT HTML BLOCK: POST /api/html-blocks & /api/db/html_blocks & /api/db/html_blocks/:id
       if (method === "POST" && (path === "/api/html-blocks" || path === "/api/db/html_blocks" || path.startsWith("/api/db/html_blocks/"))) {
+        const permAuth = await requireWorkerPermission(request, env, "ads.manage");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         let body: any = {};
         try {
           body = await request.json();
@@ -3389,7 +3753,7 @@ export default {
         const published = body.published === true || body.published === 1 || body.visibility === "published";
         const visibility = published ? "published" : "draft";
         const customPageId = body.custom_page_id || body.customPageId || null;
-        const createdBy = body.created_by || body.createdBy || "admin";
+        const createdBy = permAuth.uid || body.created_by || body.createdBy || "admin";
         const nowIso = new Date().toISOString();
         const r2Key = `app-store/html-blocks/${id}.json`;
 
@@ -3397,14 +3761,12 @@ export default {
           return Response.json({ success: false, message: "Block Name is required." }, { status: 400, headers });
         }
 
-        // Fetch existing record to preserve creation timestamp & versioning
         const existingRow: any = await env.DB.prepare("SELECT * FROM html_blocks WHERE id = ?").bind(id).first().catch(() => null);
         const createdAt = existingRow?.created_at || body.created_at || body.createdAt || nowIso;
         const currentVersion = Number(existingRow?.version || body.version || 0);
         const newVersion = currentVersion + 1;
         const publishedAt = published ? (existingRow?.published_at || body.published_at || nowIso) : null;
 
-        // Process audit logs
         const incomingAuditLogs = parseJsonField<any[]>(body.audit_logs || body.auditLogs, []);
         const existingAuditLogs = parseJsonField<any[]>(existingRow?.audit_logs, []);
         const mergedAuditLogs = [
@@ -3417,7 +3779,6 @@ export default {
           }
         ];
 
-        // 1. Write to Cloudflare R2 permanent store
         const bucket = getR2Bucket(env);
         const canonicalR2Record = {
           id,
@@ -3455,7 +3816,6 @@ export default {
             }
           });
 
-          // Verify R2 write
           const verifiedHead = await bucket.head(r2Key);
           if (!verifiedHead) {
             throw new Error(`Cloudflare R2 verification failed for key: ${r2Key}`);
@@ -3468,7 +3828,6 @@ export default {
           }, { status: 500, headers });
         }
 
-        // 2. Upsert into Cloudflare D1 authoritative table
         try {
           await env.DB.prepare(`
             INSERT INTO html_blocks (
@@ -3539,13 +3898,15 @@ export default {
 
       // 28. DELETE HTML BLOCK: DELETE /api/html-blocks/:id & /api/db/html_blocks/:id
       if (method === "DELETE" && (path.match(/^\/api\/html-blocks\/[^\/]+$/) || path.match(/^\/api\/db\/html_blocks\/[^\/]+$/))) {
+        const permAuth = await requireWorkerPermission(request, env, "ads.manage");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
         const id = decodeURIComponent(path.split("/").pop()!);
         const r2Key = `app-store/html-blocks/${id}.json`;
 
-        // 1. Delete from Cloudflare D1
         await env.DB.prepare("DELETE FROM html_blocks WHERE id = ?").bind(id).run().catch(() => {});
 
-        // 2. Delete from Cloudflare R2
         try {
           const bucket = getR2Bucket(env);
           await bucket.delete(r2Key).catch(() => {});

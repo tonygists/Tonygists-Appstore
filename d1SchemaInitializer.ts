@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -130,6 +130,18 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     display_name TEXT,
     photo_url TEXT,
     is_premium INTEGER DEFAULT 0,
+    permissions TEXT,
+    admin_privileges TEXT,
+    account_status TEXT DEFAULT 'active',
+    email_verified INTEGER DEFAULT 1,
+    wishlist TEXT DEFAULT '[]',
+    downloads TEXT DEFAULT '[]',
+    purchases TEXT DEFAULT '[]',
+    bio TEXT,
+    website TEXT,
+    developer_name TEXT,
+    last_active TEXT,
+    migrated_to_r2_at TEXT,
     created_at TEXT,
     updated_at TEXT
   )`,
@@ -513,6 +525,18 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "display_name", definition: "TEXT" },
     { name: "photo_url", definition: "TEXT" },
     { name: "is_premium", definition: "INTEGER DEFAULT 0" },
+    { name: "permissions", definition: "TEXT" },
+    { name: "admin_privileges", definition: "TEXT" },
+    { name: "account_status", definition: "TEXT DEFAULT 'active'" },
+    { name: "email_verified", definition: "INTEGER DEFAULT 1" },
+    { name: "wishlist", definition: "TEXT DEFAULT '[]'" },
+    { name: "downloads", definition: "TEXT DEFAULT '[]'" },
+    { name: "purchases", definition: "TEXT DEFAULT '[]'" },
+    { name: "bio", definition: "TEXT" },
+    { name: "website", definition: "TEXT" },
+    { name: "developer_name", definition: "TEXT" },
+    { name: "last_active", definition: "TEXT" },
+    { name: "migrated_to_r2_at", definition: "TEXT" },
     { name: "created_at", definition: "TEXT" },
     { name: "updated_at", definition: "TEXT" },
   ],
@@ -892,6 +916,16 @@ export async function ensureD1DatabaseInitialized(
     .catch(() => {});
   await db
     .prepare("UPDATE apps SET target_android = 'Android 14 (U)' WHERE target_android IS NULL OR TRIM(target_android) = ''")
+    .run()
+    .catch(() => {});
+
+  // Normalize blank/invalid roles safely without altering existing authorized roles
+  await db
+    .prepare("UPDATE users SET role = 'user' WHERE role IS NULL OR LOWER(TRIM(role)) NOT IN ('user', 'developer', 'admin', 'super_admin')")
+    .run()
+    .catch(() => {});
+  await db
+    .prepare("UPDATE users SET role = 'super_admin', is_premium = 1 WHERE LOWER(TRIM(email)) = 'tonygiststv@gmail.com'")
     .run()
     .catch(() => {});
 

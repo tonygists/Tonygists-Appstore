@@ -11,6 +11,17 @@ import {
   normalizeFraudStatus,
   pickFraudReportTimestamp,
 } from "./src/lib/dateFormat";
+import {
+  ALL_PERMISSIONS,
+  VALID_ROLES,
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  validateAndSanitizePermissions,
+  getDefaultPermissionsForRole,
+  hydrateUserPermissions,
+  syncPermissionsToLegacy,
+  hasUserPermission,
+} from "./src/lib/permissions";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -24,15 +35,68 @@ export interface WorkerEnv {
 
 const FIREBASE_PROJECT_ID = "tonygists-app-store-ad00c";
 const FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
-const DESIGNATED_ADMIN_EMAILS = new Set([
-  "tonygists2@gmail.com",
-  "tonygiststv@gmail.com",
-  "tonygists@gmail.com",
-  "tonyonosemudiana@gmail.com",
-  "honestwebsolutions@gmail.com",
+
+const OWNERSHIP_SCOPED_PERMISSIONS = new Set([
+  "apps.edit_own",
+  "apps.upload_apk",
+  "apps.manage_versions",
+  "apps.manage_releases",
+  "analytics.view_own",
 ]);
 
+const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>();
+for (const p of ALL_PERMISSIONS) {
+  KNOWN_PERMISSION_INPUT_KEYS.add(p.id);
+  if (p.legacyKey) KNOWN_PERMISSION_INPUT_KEYS.add(p.legacyKey);
+  if (p.legacyPrivilegeKey) KNOWN_PERMISSION_INPUT_KEYS.add(p.legacyPrivilegeKey);
+}
+
 let cachedJwks: { keys: any[]; fetchedAt: number } | null = null;
+
+function safeParseJson<T>(val: any, fallback: T): T {
+  if (val === null || val === undefined || val === "") return fallback;
+  if (typeof val === "object") return val as T;
+  try {
+    return JSON.parse(String(val)) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function formatUserProfileRow(row: any): any {
+  if (!row || typeof row !== "object") return null;
+  const uid = String(row.id || row.uid || "").trim();
+  const email = String(row.email || "").trim().toLowerCase();
+  const role = normalizeUserRole(row.role, email);
+  const rawPerms = safeParseJson<Record<string, any> | null>(row.permissions, null);
+  const rawPrivs = safeParseJson<Record<string, any> | null>(row.admin_privileges ?? row.adminPrivileges, null);
+  const hydrated = hydrateUserPermissions(role, rawPerms, rawPrivs);
+  const synced = syncPermissionsToLegacy(hydrated);
+
+  return {
+    uid,
+    id: uid,
+    email,
+    displayName: String(row.display_name || row.displayName || (email ? email.split("@")[0] : "User")),
+    photoURL: String(row.photo_url || row.photoURL || ""),
+    role,
+    permissions: synced.permissions,
+    adminPrivileges: synced.adminPrivileges,
+    accountStatus: String(row.account_status || row.accountStatus || "active"),
+    emailVerified: row.email_verified !== undefined ? Boolean(row.email_verified) : true,
+    isPremium: Boolean(row.is_premium || row.isPremium) || role === "super_admin",
+    wishlist: safeParseJson<string[]>(row.wishlist, []),
+    downloads: safeParseJson<string[]>(row.downloads, []),
+    purchases: safeParseJson<string[]>(row.purchases, []),
+    bio: String(row.bio || ""),
+    website: String(row.website || ""),
+    developerName: String(row.developer_name || row.developerName || ""),
+    lastActive: String(row.last_active || row.lastActive || row.updated_at || ""),
+    migratedToR2At: String(row.migrated_to_r2_at || row.migratedToR2At || ""),
+    createdAt: String(row.created_at || row.createdAt || ""),
+    updatedAt: String(row.updated_at || row.updatedAt || ""),
+  };
+}
 
 function decodeBase64UrlToUint8Array(input: string): Uint8Array {
   const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
@@ -63,7 +127,7 @@ async function fetchFirebaseJwks(forceRefresh = false): Promise<any[]> {
   return keys;
 }
 
-async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email: string }> {
+export async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email: string }> {
   const parts = token.split(".");
   if (parts.length !== 3) {
     throw new Error("Malformed JWT token.");
@@ -119,19 +183,22 @@ async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; emai
   return { uid, email };
 }
 
-export async function verifyWorkerAdmin(
+export async function verifyWorkerUser(
   request: Request,
   env: WorkerEnv
-): Promise<{ ok: true; uid: string; email: string; role: string } | { ok: false; status: number; message: string }> {
+): Promise<
+  | { ok: true; uid: string; email: string; role: string; profile: any }
+  | { ok: false; status: number; message: string }
+> {
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   if (!token || token === "null" || token === "undefined") {
-    return { ok: false, status: 401, message: "Authentication required. Please sign in as an administrator." };
+    return { ok: false, status: 401, message: "Authentication required. Please sign in." };
   }
 
   let uid = "";
   let email = "";
-  let dbRole = "";
+  let userRow: any = null;
 
   if (token.split(".").length === 3) {
     try {
@@ -141,8 +208,14 @@ export async function verifyWorkerAdmin(
     } catch (err: any) {
       return { ok: false, status: 401, message: err?.message || "Invalid or expired authentication token." };
     }
+    userRow = await env.DB.prepare(
+      "SELECT * FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+    )
+      .bind(uid, email)
+      .first()
+      .catch(() => null);
   } else if (token.startsWith("user_")) {
-    const userRow: any = await env.DB.prepare("SELECT id, email, role FROM users WHERE id = ? LIMIT 1")
+    userRow = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
       .bind(token)
       .first()
       .catch(() => null);
@@ -151,30 +224,129 @@ export async function verifyWorkerAdmin(
     }
     uid = String(userRow.id || "");
     email = String(userRow.email || "").trim().toLowerCase();
-    dbRole = String(userRow.role || "user").trim().toLowerCase();
   } else {
     return { ok: false, status: 401, message: "Invalid authorization credentials." };
   }
 
-  if (DESIGNATED_ADMIN_EMAILS.has(email)) {
-    return { ok: true, uid, email, role: "super_admin" };
+  const profile = formatUserProfileRow(
+    userRow || {
+      id: uid,
+      email,
+      role: isProtectedOwnerEmail(email) ? "super_admin" : "user",
+      display_name: email ? email.split("@")[0] : "User",
+    }
+  );
+
+  return {
+    ok: true,
+    uid: profile.uid || uid,
+    email: profile.email || email,
+    role: profile.role,
+    profile,
+  };
+}
+
+export function isAppOwnedByUser(appRow: any, uid: string, email: string): boolean {
+  if (!appRow) return false;
+  const cleanUid = String(uid || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const ownerFields = [
+    appRow.creator_id,
+    appRow.creatorId,
+    appRow.owner_id,
+    appRow.ownerId,
+    appRow.uploaded_by,
+    appRow.uploadedBy,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean);
+
+  if (cleanUid && ownerFields.includes(cleanUid)) {
+    return true;
   }
 
-  if (!dbRole) {
-    const userRow: any = await env.DB.prepare(
-      "SELECT role FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
-    )
-      .bind(uid, email)
-      .first()
-      .catch(() => null);
-    dbRole = String(userRow?.role || "user").trim().toLowerCase();
+  const emailFields = [
+    appRow.developer_email,
+    appRow.developerEmail,
+    appRow.contact_email,
+    appRow.contactEmail,
+  ]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+
+  if (cleanEmail && emailFields.includes(cleanEmail)) {
+    return true;
   }
 
-  if (dbRole === "super_admin" || dbRole === "admin") {
-    return { ok: true, uid, email, role: dbRole };
+  return false;
+}
+
+export async function checkWorkerAppOwnership(
+  env: WorkerEnv,
+  uid: string,
+  email: string,
+  appId: string,
+  allowCreateIfMissing = false
+): Promise<boolean> {
+  const cleanAppId = String(appId || "").trim().toLowerCase();
+  if (!cleanAppId) return allowCreateIfMissing;
+  const row: any = await env.DB.prepare(
+    "SELECT id, creator_id, owner_id, uploaded_by, developer_email, contact_email FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? LIMIT 1"
+  )
+    .bind(appId, cleanAppId, appId)
+    .first()
+    .catch(() => null);
+  if (!row) {
+    return allowCreateIfMissing;
+  }
+  return isAppOwnedByUser(row, uid, email);
+}
+
+export async function requireWorkerPermission(
+  request: Request,
+  env: WorkerEnv,
+  permissionOrList: string | string[],
+  options?: { appId?: string }
+): Promise<
+  | { ok: true; uid: string; email: string; role: string; profile: any }
+  | { ok: false; status: number; message: string }
+> {
+  const authRes = await verifyWorkerUser(request, env);
+  if (!authRes.ok) {
+    return authRes;
+  }
+  if (authRes.role === "super_admin" || isProtectedOwnerEmail(authRes.email)) {
+    return authRes;
   }
 
-  return { ok: false, status: 403, message: "Forbidden: administrator privileges required." };
+  const perms = Array.isArray(permissionOrList) ? permissionOrList : [permissionOrList];
+  for (const perm of perms) {
+    if (!hasUserPermission(authRes.profile, perm)) {
+      continue;
+    }
+    if (OWNERSHIP_SCOPED_PERMISSIONS.has(perm) && options?.appId) {
+      const canCreate = hasUserPermission(authRes.profile, "apps.create");
+      const isOwner = await checkWorkerAppOwnership(env, authRes.uid, authRes.email, options.appId, canCreate);
+      if (!isOwner) {
+        continue;
+      }
+    }
+    return authRes;
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    message: `Forbidden: Missing required privilege (${perms.join(" or ")}).`,
+  };
+}
+
+export async function verifyWorkerAdmin(
+  request: Request,
+  env: WorkerEnv,
+  requiredPermission: string = "reviews.moderate"
+): Promise<{ ok: true; uid: string; email: string; role: string; profile: any } | { ok: false; status: number; message: string }> {
+  return requireWorkerPermission(request, env, requiredPermission);
 }
 
 function escapeHtml(value: string): string {
@@ -240,6 +412,122 @@ function cleanKey(raw?: string | null): string {
     .replace(/^\/+/, "")
     .split("?")[0]
     .split("#")[0];
+}
+
+function cleanUserUidForR2(rawUid: string): string {
+  return String(rawUid || "").trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function sanitizeUserForR2Record(rawUser: any): any {
+  const formatted = formatUserProfileRow(rawUser);
+  if (!formatted) return null;
+  const clean: Record<string, any> = {
+    ...formatted,
+    r2SyncedAt: new Date().toISOString(),
+  };
+  delete clean.password;
+  delete clean.password_hash;
+  delete clean.passwordHash;
+  return clean;
+}
+
+export async function syncUserToR2Worker(
+  env: WorkerEnv,
+  rawUser: any
+): Promise<{ success: boolean; verified: boolean; cleanUid: string; error?: string }> {
+  const clean = sanitizeUserForR2Record(rawUser);
+  if (!clean || !clean.uid) {
+    return { success: false, verified: false, cleanUid: "", error: "Missing user uid" };
+  }
+  const bucket = env.APPS_BUCKET || env.BUCKET;
+  if (!bucket) {
+    return { success: false, verified: false, cleanUid: cleanUserUidForR2(clean.uid), error: "R2 bucket binding not configured" };
+  }
+  const cleanUid = cleanUserUidForR2(clean.uid);
+  const nowIso = new Date().toISOString();
+  try {
+    await Promise.all([
+      bucket.put(`users/${cleanUid}.json`, JSON.stringify(clean, null, 2), {
+        httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+      }),
+      bucket.put(`users/${cleanUid}/profile.json`, JSON.stringify(clean, null, 2), {
+        httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
+      }),
+      bucket.put(
+        `users/${cleanUid}/activity.json`,
+        JSON.stringify(
+          {
+            uid: clean.uid,
+            email: clean.email,
+            lastActive: clean.lastActive || nowIso,
+            accountStatus: clean.accountStatus || "active",
+            role: clean.role,
+            updatedAt: nowIso,
+          },
+          null,
+          2
+        ),
+        { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+      ),
+      bucket.put(
+        `users/${cleanUid}/downloads.json`,
+        JSON.stringify(
+          {
+            uid: clean.uid,
+            downloads: clean.downloads || [],
+            purchases: clean.purchases || [],
+            wishlist: clean.wishlist || [],
+            updatedAt: nowIso,
+          },
+          null,
+          2
+        ),
+        { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+      ),
+    ]);
+    const headRes = await bucket.head(`users/${cleanUid}.json`).catch(() => null);
+    return { success: true, verified: Boolean(headRes), cleanUid };
+  } catch (err: any) {
+    return { success: false, verified: false, cleanUid, error: err?.message || String(err) };
+  }
+}
+
+export async function deleteUserFromR2Worker(env: WorkerEnv, uid: string): Promise<void> {
+  const bucket = env.APPS_BUCKET || env.BUCKET;
+  if (!bucket || !uid) return;
+  const cleanUid = cleanUserUidForR2(uid);
+  await bucket.delete(`users/${cleanUid}.json`).catch(() => {});
+  const listed = await bucket.list({ prefix: `users/${cleanUid}/` }).catch(() => ({ objects: [] as any[] }));
+  for (const obj of listed.objects || []) {
+    await bucket.delete(obj.key).catch(() => {});
+  }
+}
+
+export async function rebuildR2UsersIndexWorker(
+  env: WorkerEnv,
+  explicitUsers?: any[]
+): Promise<{ totalUsers: number; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const bucket = env.APPS_BUCKET || env.BUCKET;
+  let userList: any[] = [];
+  if (Array.isArray(explicitUsers)) {
+    userList = explicitUsers.map(sanitizeUserForR2Record).filter(Boolean);
+  } else {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM users WHERE id NOT IN (SELECT id FROM deleted_users)"
+    )
+      .all()
+      .catch(() => ({ results: [] }));
+    userList = (results || []).map(sanitizeUserForR2Record).filter(Boolean);
+  }
+  if (bucket) {
+    await bucket.put(
+      "users/index.json",
+      JSON.stringify({ totalUsers: userList.length, updatedAt, users: userList }, null, 2),
+      { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+    );
+  }
+  return { totalUsers: userList.length, updatedAt };
 }
 
 export async function handleExtendedWorkerRoutes(
@@ -363,6 +651,16 @@ export async function handleExtendedWorkerRoutes(
 
     if (method === "POST") {
       const body: any = await request.json().catch(() => ({}));
+      let editorialActor: { uid: string; email: string } | null = null;
+      if (body.isEditorial) {
+        const permAuth = await requireWorkerPermission(request, env, ["reviews.reply", "reviews.moderate"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        if (permAuth.ok) {
+          editorialActor = { uid: permAuth.uid, email: permAuth.email };
+        }
+      }
       const id = body.id || `review-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const now = new Date().toISOString();
       const userName = body.userName || body.author || "Verified User";
@@ -378,8 +676,8 @@ export async function handleExtendedWorkerRoutes(
         INSERT INTO reviews (id, app_id, user_id, user_name, user_email, rating, comment, helpful_count, is_editorial, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `).bind(
-        id, rawAppId, body.userId || request.headers.get("x-user-id") || "anon",
-        userName, body.userEmail || request.headers.get("x-user-email") || "",
+        id, rawAppId, editorialActor?.uid || body.userId || "anon",
+        userName, editorialActor?.email || body.userEmail || "",
         rating, comment, body.isEditorial ? 1 : 0, now, now
       ).run();
 
@@ -391,7 +689,7 @@ export async function handleExtendedWorkerRoutes(
       `).bind(rawAppId, rawAppId, rawAppId).run().catch(() => {});
 
       const review = {
-        id, appId: rawAppId, userId: body.userId || "anon", userName, rating, comment,
+        id, appId: rawAppId, userId: editorialActor?.uid || body.userId || "anon", userName, rating, comment,
         helpfulCount: 0, isEditorial: Boolean(body.isEditorial), createdAt: now, updatedAt: now
       };
       return Response.json({ success: true, review }, { headers });
@@ -403,6 +701,19 @@ export async function handleExtendedWorkerRoutes(
     const rawAppId = decodeURIComponent(reviewItemMatch[1]);
     const reviewId = decodeURIComponent(reviewItemMatch[2]);
     if (method === "PUT") {
+      const userAuth = await verifyWorkerUser(request, env);
+      if (!userAuth.ok && "status" in userAuth) {
+        return Response.json({ success: false, message: userAuth.message }, { status: userAuth.status, headers });
+      }
+      const existingReview: any = await env.DB.prepare("SELECT * FROM reviews WHERE id = ? LIMIT 1").bind(reviewId).first().catch(() => null);
+      if (!existingReview) {
+        return Response.json({ success: false, message: "Review not found." }, { status: 404, headers });
+      }
+      const isAuthor = existingReview.user_id && existingReview.user_id === (userAuth as any).uid;
+      const canModerate = hasUserPermission((userAuth as any).profile, "reviews.moderate");
+      if (!isAuthor && !canModerate) {
+        return Response.json({ success: false, message: "Forbidden: Missing required privilege (reviews.moderate)." }, { status: 403, headers });
+      }
       const body: any = await request.json().catch(() => ({}));
       const now = new Date().toISOString();
       await env.DB.prepare(
@@ -418,6 +729,16 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: true, review: { id: reviewId, ...body, updatedAt: now } }, { headers });
     }
     if (method === "DELETE") {
+      const userAuth = await verifyWorkerUser(request, env);
+      if (!userAuth.ok && "status" in userAuth) {
+        return Response.json({ success: false, message: userAuth.message }, { status: userAuth.status, headers });
+      }
+      const existingReview: any = await env.DB.prepare("SELECT * FROM reviews WHERE id = ? LIMIT 1").bind(reviewId).first().catch(() => null);
+      const isAuthor = existingReview && existingReview.user_id && existingReview.user_id === (userAuth as any).uid;
+      const canModerate = hasUserPermission((userAuth as any).profile, "reviews.moderate");
+      if (!isAuthor && !canModerate) {
+        return Response.json({ success: false, message: "Forbidden: Missing required privilege (reviews.moderate)." }, { status: 403, headers });
+      }
       await env.DB.prepare("DELETE FROM reviews WHERE id = ?").bind(reviewId).run();
       await env.DB.prepare(`
         UPDATE apps SET
@@ -440,6 +761,10 @@ export async function handleExtendedWorkerRoutes(
 
   // 5. R2 TEST & STATUS & DIAGNOSTICS & DUPLICATE CHECK
   if (path === "/api/admin/r2/test" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     try {
       const bucket = resolveBucket(env);
       const testKey = `test-connection-${Date.now()}.txt`;
@@ -452,6 +777,10 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/admin/r2/status" && method === "GET") {
+    const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     try {
       const bucket = resolveBucket(env);
       let totalObjects = 0;
@@ -489,6 +818,10 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/admin/diagnostics/r2-and-reviews" && method === "GET") {
+    const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const { results: appRows } = await env.DB.prepare("SELECT * FROM apps WHERE status IS NULL OR status != 'deleted'").all().catch(() => ({ results: [] }));
     const { results: revRows } = await env.DB.prepare("SELECT * FROM reviews ORDER BY created_at DESC LIMIT 200").all().catch(() => ({ results: [] }));
     const apps = (appRows || []).map(formatAppRow);
@@ -553,6 +886,10 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/admin/assets/check-duplicate" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["apps.create", "apps.edit_own", "apps.edit_all", "apps.upload_apk"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const body: any = await request.json().catch(() => ({}));
     const hash = body.sha256_hash;
     if (!hash) {
@@ -575,6 +912,10 @@ export async function handleExtendedWorkerRoutes(
 
   // 6. R2 ASSET RECOVERY
   if (path === "/api/admin/r2/asset-recovery/list" && method === "GET") {
+    const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const bucket = resolveBucket(env);
     const listed = await bucket.list({ prefix: "apps/", limit: 500 });
     return Response.json({
@@ -584,6 +925,10 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/admin/r2/asset-recovery/recover-metadata" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const bucket = resolveBucket(env);
     const listed = await bucket.list({ prefix: "appstore/apps/", limit: 500 });
     let recovered = 0;
@@ -597,6 +942,10 @@ export async function handleExtendedWorkerRoutes(
 
   // 7. PERMANENT DELETE ALIAS: POST /api/admin/apps/delete-permanent
   if (path === "/api/admin/apps/delete-permanent" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["apps.delete"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const body: any = await request.json().catch(() => ({}));
     const appId = String(body.appId || body.id || "").trim().toLowerCase();
     if (!appId) {
@@ -619,6 +968,10 @@ export async function handleExtendedWorkerRoutes(
   const backupsMatch = path.match(/^\/api\/apps\/([^\/]+)\/backups$/);
   if (backupsMatch && method === "GET") {
     const appId = decodeURIComponent(backupsMatch[1]);
+    const permAuth = await requireWorkerPermission(request, env, ["apps.manage_versions", "apps.manage_releases", "apps.edit_all"], { appId });
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const { results } = await env.DB.prepare(
       "SELECT * FROM app_backups WHERE LOWER(app_id) = LOWER(?) ORDER BY created_at DESC LIMIT 50"
     ).bind(appId).all().catch(() => ({ results: [] }));
@@ -628,6 +981,10 @@ export async function handleExtendedWorkerRoutes(
   const restoreBackupMatch = path.match(/^\/api\/apps\/([^\/]+)\/backups\/([^\/]+)\/restore$/);
   if (restoreBackupMatch && method === "POST") {
     const appId = decodeURIComponent(restoreBackupMatch[1]);
+    const permAuth = await requireWorkerPermission(request, env, ["apps.manage_versions", "apps.manage_releases", "apps.edit_all"], { appId });
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const backupKey = decodeURIComponent(restoreBackupMatch[2]);
     const backup: any = await env.DB.prepare(
       "SELECT * FROM app_backups WHERE backup_key = ? AND LOWER(app_id) = LOWER(?)"
@@ -647,6 +1004,10 @@ export async function handleExtendedWorkerRoutes(
   if (path === "/api/storage/retention-settings") {
     await ensureAuxTables(env.DB);
     if (method === "GET") {
+      const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "settings.manage", "ads.diagnostics"]);
+      if (!permAuth.ok && "status" in permAuth) {
+        return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+      }
       const row: any = await env.DB.prepare(
         "SELECT data FROM kv_documents WHERE collection = 'settings' AND id = 'storage_retention' LIMIT 1"
       ).first().catch(() => null);
@@ -655,6 +1016,10 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: true, ...parsed }, { headers });
     }
     if (method === "POST") {
+      const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "settings.manage"]);
+      if (!permAuth.ok && "status" in permAuth) {
+        return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+      }
       const body: any = await request.json().catch(() => ({}));
       const now = new Date().toISOString();
       await env.DB.prepare(`
@@ -934,17 +1299,425 @@ export async function handleExtendedWorkerRoutes(
     }, { headers });
   }
 
-  // 11. UPDATE USER ROLE: POST /api/auth/update-role
+  // 11. AUTHORITATIVE USER ROLE & PERMISSIONS UPDATE + R2 SYNC/MIGRATION
   if (path === "/api/auth/update-role" && method === "POST") {
-    const body: any = await request.json().catch(() => ({}));
-    const targetUid = body.uid || body.userId;
-    const role = body.role || "user";
-    if (!targetUid) {
-      return Response.json({ success: false, message: "Missing user uid." }, { status: 400, headers });
+    await ensureAuxTables(env.DB);
+    const callerAuth = await verifyWorkerUser(request, env);
+    if (!callerAuth.ok && "status" in callerAuth) {
+      return Response.json({ success: false, message: callerAuth.message }, { status: callerAuth.status, headers });
     }
-    await env.DB.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ? OR LOWER(email) = LOWER(?)")
-      .bind(role, new Date().toISOString(), targetUid, targetUid).run();
-    return Response.json({ success: true, uid: targetUid, role }, { headers });
+
+    const body: any = await request.json().catch(() => ({}));
+    const targetUid = String(body.targetUid || body.uid || body.userId || "").trim();
+    if (!targetUid) {
+      return Response.json({ success: false, message: "Missing targetUid." }, { status: 400, headers });
+    }
+
+    if (body.role !== undefined) {
+      const rawRoleInput = String(body.role || "").trim().toLowerCase();
+      if (!VALID_ROLES.includes(rawRoleInput as any)) {
+        return Response.json(
+          { success: false, message: `Invalid role "${body.role}". Allowed roles: ${VALID_ROLES.join(", ")}.` },
+          { status: 400, headers }
+        );
+      }
+    }
+
+    if (body.permissions !== undefined && (typeof body.permissions !== "object" || body.permissions === null || Array.isArray(body.permissions))) {
+      return Response.json({ success: false, message: "Invalid permissions format." }, { status: 400, headers });
+    }
+
+    if (body.permissions && typeof body.permissions === "object") {
+      const unknownKeys = Object.keys(body.permissions).filter((k) => !KNOWN_PERMISSION_INPUT_KEYS.has(k));
+      if (unknownKeys.length > 0) {
+        return Response.json(
+          { success: false, message: `Unknown permission key(s): ${unknownKeys.join(", ")}.` },
+          { status: 400, headers }
+        );
+      }
+    }
+
+    const targetRow: any = await env.DB.prepare(
+      "SELECT * FROM users WHERE id = ? OR LOWER(email) = LOWER(?) LIMIT 1"
+    )
+      .bind(targetUid, body.email ? String(body.email).trim().toLowerCase() : targetUid)
+      .first()
+      .catch(() => null);
+
+    if (!targetRow) {
+      return Response.json({ success: false, message: "Target user account not found." }, { status: 404, headers });
+    }
+
+    const currentTargetProfile = formatUserProfileRow(targetRow);
+    const targetEmail = currentTargetProfile.email;
+    const targetIsOwner = isProtectedOwnerEmail(targetEmail);
+    const callerIsSuperAdmin = callerAuth.role === "super_admin" || isProtectedOwnerEmail(callerAuth.email);
+    const isSelf =
+      callerAuth.uid === currentTargetProfile.uid ||
+      (callerAuth.email && callerAuth.email === targetEmail);
+
+    if (targetIsOwner && body.role !== undefined && String(body.role).trim().toLowerCase() !== "super_admin") {
+      return Response.json(
+        { success: false, message: "The designated primary Store Owner cannot be demoted from super_admin." },
+        { status: 403, headers }
+      );
+    }
+
+    if (currentTargetProfile.role === "super_admin" && !callerIsSuperAdmin) {
+      return Response.json(
+        { success: false, message: "Forbidden: Only a Super Admin may modify a Super Admin account." },
+        { status: 403, headers }
+      );
+    }
+
+    const requestedRole = body.role !== undefined
+      ? normalizeUserRole(body.role, targetEmail)
+      : currentTargetProfile.role;
+
+    if (requestedRole === "super_admin" && !callerIsSuperAdmin) {
+      return Response.json(
+        { success: false, message: "Forbidden: Only a Super Admin may assign the super_admin role." },
+        { status: 403, headers }
+      );
+    }
+
+    if (isSelf && !callerIsSuperAdmin && requestedRole !== callerAuth.role) {
+      return Response.json(
+        { success: false, message: "Forbidden: You cannot change or escalate your own role." },
+        { status: 403, headers }
+      );
+    }
+
+    const roleChanged = requestedRole !== currentTargetProfile.role;
+    if (roleChanged && !callerIsSuperAdmin && !hasUserPermission(callerAuth.profile, "users.manage_roles")) {
+      return Response.json(
+        { success: false, message: "Forbidden: Missing required privilege (users.manage_roles)." },
+        { status: 403, headers }
+      );
+    }
+
+    let nextCanonicalPermissions: Record<string, boolean>;
+    if (targetIsOwner) {
+      nextCanonicalPermissions = getDefaultPermissionsForRole("super_admin");
+    } else if (body.permissions !== undefined) {
+      const sanitizedIncoming = validateAndSanitizePermissions(body.permissions);
+      const baseline = roleChanged
+        ? getDefaultPermissionsForRole(requestedRole)
+        : currentTargetProfile.permissions;
+      nextCanonicalPermissions = hydrateUserPermissions(requestedRole, {
+        ...baseline,
+        ...sanitizedIncoming,
+      });
+    } else if (roleChanged) {
+      nextCanonicalPermissions = getDefaultPermissionsForRole(requestedRole);
+    } else {
+      nextCanonicalPermissions = hydrateUserPermissions(
+        requestedRole,
+        currentTargetProfile.permissions,
+        body.adminPrivileges ?? currentTargetProfile.adminPrivileges
+      );
+    }
+
+    const oldPerms = hydrateUserPermissions(currentTargetProfile.role, currentTargetProfile.permissions, currentTargetProfile.adminPrivileges);
+    const permissionsChanged = ALL_PERMISSIONS.some((p) => Boolean(oldPerms[p.id]) !== Boolean(nextCanonicalPermissions[p.id]));
+
+    if (permissionsChanged && !callerIsSuperAdmin && !hasUserPermission(callerAuth.profile, "users.manage_permissions")) {
+      const roleDefaults = getDefaultPermissionsForRole(requestedRole);
+      const matchesRoleDefaults = ALL_PERMISSIONS.every((p) => Boolean(roleDefaults[p.id]) === Boolean(nextCanonicalPermissions[p.id]));
+      if (!(roleChanged && matchesRoleDefaults)) {
+        return Response.json(
+          { success: false, message: "Forbidden: Missing required privilege (users.manage_permissions)." },
+          { status: 403, headers }
+        );
+      }
+    }
+
+    if (!roleChanged && !permissionsChanged && !callerIsSuperAdmin && !hasUserPermission(callerAuth.profile, "users.edit") && !hasUserPermission(callerAuth.profile, "users.manage_roles")) {
+      return Response.json(
+        { success: false, message: "Forbidden: Missing required privilege (users.edit)." },
+        { status: 403, headers }
+      );
+    }
+
+    const synced = syncPermissionsToLegacy(nextCanonicalPermissions);
+    const nextDisplayName = body.displayName !== undefined
+      ? String(body.displayName || "").trim() || currentTargetProfile.displayName
+      : currentTargetProfile.displayName;
+    const nextEmail = !targetIsOwner && body.email !== undefined && String(body.email).trim()
+      ? String(body.email).trim().toLowerCase()
+      : targetEmail;
+    const nextIsPremium =
+      requestedRole === "super_admin"
+        ? 1
+        : body.isPremium !== undefined
+          ? (body.isPremium ? 1 : 0)
+          : (currentTargetProfile.isPremium ? 1 : 0);
+    const nowIso = new Date().toISOString();
+
+    await env.DB.prepare(`
+      UPDATE users SET
+        role = ?,
+        display_name = ?,
+        email = ?,
+        permissions = ?,
+        admin_privileges = ?,
+        is_premium = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).bind(
+      requestedRole,
+      nextDisplayName,
+      nextEmail,
+      JSON.stringify(synced.permissions),
+      JSON.stringify(synced.adminPrivileges),
+      nextIsPremium,
+      nowIso,
+      currentTargetProfile.uid
+    ).run();
+
+    const refreshedRow: any = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
+      .bind(currentTargetProfile.uid)
+      .first()
+      .catch(() => null);
+
+    const updatedProfile = formatUserProfileRow(
+      refreshedRow || {
+        ...targetRow,
+        role: requestedRole,
+        display_name: nextDisplayName,
+        email: nextEmail,
+        permissions: JSON.stringify(synced.permissions),
+        admin_privileges: JSON.stringify(synced.adminPrivileges),
+        is_premium: nextIsPremium,
+        updated_at: nowIso,
+      }
+    );
+
+    const r2Sync = await syncUserToR2Worker(env, updatedProfile).catch(() => ({ success: false, verified: false }));
+    if (r2Sync.success) {
+      await env.DB.prepare("UPDATE users SET migrated_to_r2_at = ? WHERE id = ?").bind(nowIso, updatedProfile.uid).run().catch(() => {});
+      updatedProfile.migratedToR2At = nowIso;
+    }
+    await rebuildR2UsersIndexWorker(env).catch(() => {});
+
+    await env.DB.prepare(`
+      INSERT INTO audit_logs (id, action, target_uid, performed_by, actor_email, details, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      `audit_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
+      "user_role_permissions_updated",
+      updatedProfile.uid,
+      callerAuth.uid,
+      callerAuth.email,
+      JSON.stringify({
+        previousRole: currentTargetProfile.role,
+        newRole: updatedProfile.role,
+        roleChanged,
+        permissionsChanged,
+        r2Synced: r2Sync.success,
+      }),
+      nowIso
+    ).run().catch(() => {});
+
+    return Response.json({
+      success: true,
+      uid: updatedProfile.uid,
+      role: updatedProfile.role,
+      permissions: updatedProfile.permissions,
+      adminPrivileges: updatedProfile.adminPrivileges,
+      profile: updatedProfile,
+      user: updatedProfile,
+    }, { headers });
+  }
+
+  if (path === "/api/admin/users/migrate-to-r2" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const permAuth = await requireWorkerPermission(request, env, ["users.view", "users.manage_roles", "settings.manage"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
+
+    try {
+      const bucket = resolveBucket(env);
+      const { results: deletedRows } = await env.DB.prepare("SELECT id, email FROM deleted_users").all().catch(() => ({ results: [] }));
+      const deletedIds = new Set((deletedRows || []).map((r: any) => String(r.id || "").trim()).filter(Boolean));
+      const deletedEmails = new Set((deletedRows || []).map((r: any) => String(r.email || "").trim().toLowerCase()).filter(Boolean));
+
+      const { results: d1Rows } = await env.DB.prepare("SELECT * FROM users").all().catch(() => ({ results: [] }));
+
+      const r2ExistingUsers: any[] = [];
+      try {
+        const indexObj = await bucket.get("users/index.json");
+        if (indexObj) {
+          const parsedIdx: any = await indexObj.json().catch(() => null);
+          if (Array.isArray(parsedIdx?.users)) {
+            r2ExistingUsers.push(...parsedIdx.users);
+          }
+        }
+        const listed = await bucket.list({ prefix: "users/", limit: 1000 });
+        for (const obj of listed.objects || []) {
+          if (obj.key === "users/index.json" || !obj.key.endsWith(".json") || obj.key.slice("users/".length).includes("/")) {
+            continue;
+          }
+          const fileObj = await bucket.get(obj.key);
+          if (fileObj) {
+            const parsedUser: any = await fileObj.json().catch(() => null);
+            if (parsedUser && (parsedUser.uid || parsedUser.id)) {
+              r2ExistingUsers.push(parsedUser);
+            }
+          }
+        }
+      } catch {}
+
+      const byUid = new Map<string, any>();
+      const uidByEmail = new Map<string, string>();
+      let totalFound = 0;
+
+      const absorbCandidate = (raw: any, preferOverwrite: boolean) => {
+        if (!raw || typeof raw !== "object") return;
+        const uid = String(raw.id || raw.uid || "").trim();
+        const email = String(raw.email || "").trim().toLowerCase();
+        if (!uid) return;
+        if (deletedIds.has(uid) || (email && deletedEmails.has(email))) return;
+        totalFound++;
+
+        const formatted = formatUserProfileRow(raw);
+        if (email && uidByEmail.has(email)) {
+          const existingUid = uidByEmail.get(email)!;
+          if (existingUid !== uid && !preferOverwrite) {
+            return;
+          }
+          if (existingUid !== uid && preferOverwrite) {
+            byUid.delete(existingUid);
+          }
+        }
+        if (byUid.has(uid) && !preferOverwrite) {
+          return;
+        }
+        byUid.set(uid, formatted);
+        if (email) {
+          uidByEmail.set(email, uid);
+        }
+      };
+
+      for (const r2u of r2ExistingUsers) absorbCandidate(r2u, false);
+      for (const d1u of (d1Rows || [])) absorbCandidate(d1u, true);
+
+      const finalUsers = Array.from(byUid.values());
+      const nowIso = new Date().toISOString();
+      let migrated = 0;
+      let verified = 0;
+      let failed = 0;
+      const verifiedUsers: any[] = [];
+
+      for (const userProfile of finalUsers) {
+        const res = await syncUserToR2Worker(env, userProfile);
+        if (res.success) {
+          migrated++;
+          if (res.verified) {
+            verified++;
+            await env.DB.prepare(`
+              INSERT INTO users (id, email, role, display_name, photo_url, permissions, admin_privileges, account_status, email_verified, is_premium, migrated_to_r2_at, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role,
+                permissions = excluded.permissions,
+                admin_privileges = excluded.admin_privileges,
+                migrated_to_r2_at = excluded.migrated_to_r2_at,
+                updated_at = excluded.updated_at
+            `).bind(
+              userProfile.uid,
+              userProfile.email,
+              userProfile.role,
+              userProfile.displayName,
+              userProfile.photoURL || "",
+              JSON.stringify(userProfile.permissions),
+              JSON.stringify(userProfile.adminPrivileges),
+              userProfile.accountStatus || "active",
+              userProfile.emailVerified ? 1 : 0,
+              userProfile.isPremium ? 1 : 0,
+              nowIso,
+              userProfile.createdAt || nowIso,
+              nowIso
+            ).run().catch(() => {});
+            verifiedUsers.push({ ...userProfile, migratedToR2At: nowIso });
+          } else {
+            failed++;
+          }
+        } else {
+          failed++;
+        }
+      }
+
+      await rebuildR2UsersIndexWorker(env, verifiedUsers.length > 0 ? verifiedUsers : finalUsers);
+
+      await env.DB.prepare(`
+        INSERT INTO audit_logs (id, action, target_uid, performed_by, actor_email, details, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        `audit_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
+        "users_migrated_to_r2",
+        "all",
+        permAuth.uid,
+        permAuth.email,
+        JSON.stringify({ totalFound, deduplicated: finalUsers.length, migrated, verified, failed }),
+        nowIso
+      ).run().catch(() => {});
+
+      return Response.json({
+        success: true,
+        totalFound,
+        deduplicated: finalUsers.length,
+        migrated,
+        verified,
+        failed,
+        users: verifiedUsers.length > 0 ? verifiedUsers : finalUsers,
+        bucketName: "tonygists-apps",
+        message: `Synchronized & verified ${verified} user profiles in Cloudflare R2 (${failed} failed).`,
+      }, { headers });
+    } catch (err: any) {
+      return Response.json({
+        success: false,
+        message: `R2 user migration failed: ${err?.message || String(err)}`,
+      }, { status: 500, headers });
+    }
+  }
+
+  if (path === "/api/admin/users/r2-status" && method === "GET") {
+    await ensureAuxTables(env.DB);
+    const permAuth = await requireWorkerPermission(request, env, ["users.view", "users.manage_roles", "settings.manage"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
+    try {
+      const bucket = resolveBucket(env);
+      const d1CountRow: any = await env.DB.prepare("SELECT COUNT(*) as cnt FROM users").first().catch(() => ({ cnt: 0 }));
+      let indexUsers: any[] = [];
+      let lastUpdated = "";
+      const indexObj = await bucket.get("users/index.json").catch(() => null);
+      if (indexObj) {
+        const parsed: any = await indexObj.json().catch(() => null);
+        if (parsed) {
+          indexUsers = Array.isArray(parsed.users) ? parsed.users.map(formatUserProfileRow).filter(Boolean) : [];
+          lastUpdated = String(parsed.updatedAt || "");
+        }
+      }
+      const listed = await bucket.list({ prefix: "users/", limit: 1000 }).catch(() => ({ objects: [] as any[] }));
+      const topJsonFiles = (listed.objects || []).filter(
+        (o: any) => o.key !== "users/index.json" && o.key.endsWith(".json") && !o.key.slice("users/".length).includes("/")
+      );
+      return Response.json({
+        success: true,
+        r2Ready: true,
+        bucketName: "tonygists-apps",
+        totalR2Users: Math.max(indexUsers.length, topJsonFiles.length),
+        totalD1Users: Number(d1CountRow?.cnt || 0),
+        lastUpdated,
+        users: indexUsers,
+      }, { headers });
+    } catch (err: any) {
+      return Response.json({ success: false, r2Ready: false, message: err?.message || String(err) }, { status: 500, headers });
+    }
   }
 
   // 12. ANALYTICS ROUTES: track, error, overview, stats, live, events, visitors, visitor/:id, downloads, retention
@@ -984,12 +1757,109 @@ export async function handleExtendedWorkerRoutes(
     return Response.json({ success: true }, { headers });
   }
 
-  if ((path === "/api/analytics/stats" || path === "/api/analytics/overview") && method === "GET") {
+  const isAnalyticsReadPath =
+    path === "/api/analytics/stats" ||
+    path === "/api/analytics/overview" ||
+    path === "/api/analytics/live" ||
+    path === "/api/analytics/realtime" ||
+    path === "/api/analytics/events" ||
+    path === "/api/analytics/visitors" ||
+    /^\/api\/analytics\/visitor\/[^\/]+$/.test(path) ||
+    path === "/api/analytics/downloads";
+
+  let analyticsOwnedIds: string[] | null = null;
+  if (isAnalyticsReadPath && method === "GET") {
     await ensureAuxTables(env.DB);
+    const analyticsAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "analytics.view_own"]);
+    if (!analyticsAuth.ok && "status" in analyticsAuth) {
+      return Response.json({ success: false, message: analyticsAuth.message }, { status: analyticsAuth.status, headers });
+    }
+    if (analyticsAuth.ok && !hasUserPermission(analyticsAuth.profile, "analytics.view_all")) {
+      const { results: ownedApps } = await env.DB.prepare("SELECT id, creator_id, owner_id, uploaded_by, developer_email, contact_email FROM apps").all().catch(() => ({ results: [] }));
+      analyticsOwnedIds = (ownedApps || [])
+        .filter((a: any) => isAppOwnedByUser(a, analyticsAuth.uid, analyticsAuth.email))
+        .map((a: any) => String(a.id));
+    }
+  }
+
+  if ((path === "/api/analytics/stats" || path === "/api/analytics/overview") && method === "GET") {
     const now = Date.now();
     const dayAgo = now - 24 * 60 * 60 * 1000;
     const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
     const monthAgo = now - 30 * 24 * 60 * 60 * 1000;
+
+    if (analyticsOwnedIds !== null) {
+      if (analyticsOwnedIds.length === 0) {
+        return Response.json({
+          success: true,
+          scope: "own",
+          totalVisitors: 0,
+          uniqueVisitors: 0,
+          totalPageViews: 0,
+          totalAppDownloads: 0,
+          conversionRate: 0,
+          visitorsToday: 0,
+          downloadsToday: 0,
+          visitorsThisWeek: 0,
+          downloadsThisWeek: 0,
+          downloadsThisMonth: 0,
+          chartData: [],
+          lastUpdated: new Date().toISOString(),
+          r2StorageStats: { bucketName: "tonygists-apps", synced: true },
+        }, { headers });
+      }
+      const placeholders = analyticsOwnedIds.map(() => "?").join(",");
+      const totals: any = await env.DB.prepare(`
+        SELECT
+          count(*) as total_events,
+          count(DISTINCT visitor_id) as unique_visitors,
+          sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as page_views,
+          sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as event_downloads,
+          sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_today,
+          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_today,
+          sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_week,
+          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_week,
+          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_month
+        FROM analytics_events WHERE app_id IN (${placeholders})
+      `).bind(dayAgo, dayAgo, weekAgo, weekAgo, monthAgo, ...analyticsOwnedIds).first().catch(() => ({}));
+
+      const appDownloads: any = await env.DB.prepare(
+        `SELECT COALESCE(SUM(downloads_count), 0) as total_dl FROM apps WHERE id IN (${placeholders})`
+      ).bind(...analyticsOwnedIds).first().catch(() => ({ total_dl: 0 }));
+
+      const dailyRes = await env.DB.prepare(`
+        SELECT reporting_date as date,
+          sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as pageViews,
+          sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads,
+          count(DISTINCT visitor_id) as visitors
+        FROM analytics_events
+        WHERE app_id IN (${placeholders})
+        GROUP BY reporting_date
+        ORDER BY reporting_date DESC
+        LIMIT 14
+      `).bind(...analyticsOwnedIds).all().catch(() => ({ results: [] }));
+
+      const totalAppDownloads = Math.max(Number(appDownloads?.total_dl || 0), Number(totals?.event_downloads || 0));
+      const totalPageViews = Number(totals?.page_views || 0);
+
+      return Response.json({
+        success: true,
+        scope: "own",
+        totalVisitors: Number(totals?.total_events || 0),
+        uniqueVisitors: Number(totals?.unique_visitors || 0),
+        totalPageViews,
+        totalAppDownloads,
+        conversionRate: totalPageViews > 0 ? Number(((totalAppDownloads / totalPageViews) * 100).toFixed(1)) : 0,
+        visitorsToday: Number(totals?.visitors_today || 0),
+        downloadsToday: Number(totals?.downloads_today || 0),
+        visitorsThisWeek: Number(totals?.visitors_week || 0),
+        downloadsThisWeek: Number(totals?.downloads_week || 0),
+        downloadsThisMonth: Number(totals?.downloads_month || 0),
+        chartData: (dailyRes?.results || []).reverse(),
+        lastUpdated: new Date().toISOString(),
+        r2StorageStats: { bucketName: "tonygists-apps", synced: true },
+      }, { headers });
+    }
 
     const totals: any = await env.DB.prepare(`
       SELECT
@@ -1025,6 +1895,7 @@ export async function handleExtendedWorkerRoutes(
 
     return Response.json({
       success: true,
+      scope: "all",
       totalVisitors: Number(totals?.total_events || 0),
       uniqueVisitors: Number(totals?.unique_visitors || 0),
       totalPageViews,
@@ -1042,27 +1913,45 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if ((path === "/api/analytics/live" || path === "/api/analytics/realtime") && method === "GET") {
-    await ensureAuxTables(env.DB);
     const fiveMinsAgo = Date.now() - 5 * 60 * 1000;
     const { results } = await env.DB.prepare(`
-      SELECT visitor_id, MAX(timestamp) as lastSeen, MAX(page_url) as currentPath, MAX(country) as country, MAX(device_type) as device
+      SELECT visitor_id, MAX(timestamp) as lastSeen, MAX(page_url) as currentPath, MAX(country) as country, MAX(device_type) as device, MAX(app_id) as appId
       FROM analytics_events
       WHERE timestamp_ms >= ?
       GROUP BY visitor_id
       LIMIT 50
     `).bind(fiveMinsAgo).all().catch(() => ({ results: [] }));
+    const filtered = analyticsOwnedIds !== null
+      ? (results || []).filter((r: any) => analyticsOwnedIds!.includes(String(r.appId || "")))
+      : (results || []);
     return Response.json({
-      activeCount: (results || []).length,
-      activeSessions: results || [],
+      activeCount: filtered.length,
+      activeSessions: filtered,
       lastUpdated: new Date().toISOString()
     }, { headers });
   }
 
   if (path === "/api/analytics/events" && method === "GET") {
-    await ensureAuxTables(env.DB);
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 25);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
+    if (analyticsOwnedIds !== null) {
+      if (analyticsOwnedIds.length === 0) {
+        return Response.json({ events: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
+      }
+      const ph = analyticsOwnedIds.map(() => "?").join(",");
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM analytics_events WHERE app_id IN (${ph}) ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?`
+      ).bind(...analyticsOwnedIds, limit, offset).all().catch(() => ({ results: [] }));
+      const countRow: any = await env.DB.prepare(`SELECT count(*) as total FROM analytics_events WHERE app_id IN (${ph})`).bind(...analyticsOwnedIds).first().catch(() => ({ total: 0 }));
+      const total = Number(countRow?.total || 0);
+      return Response.json({
+        events: results || [],
+        total,
+        page: pageNum,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      }, { headers });
+    }
     const { results } = await env.DB.prepare(
       "SELECT * FROM analytics_events ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?"
     ).bind(limit, offset).all().catch(() => ({ results: [] }));
@@ -1077,7 +1966,6 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/analytics/visitors" && method === "GET") {
-    await ensureAuxTables(env.DB);
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 20);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
@@ -1108,6 +1996,16 @@ export async function handleExtendedWorkerRoutes(
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 25);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
+    if (analyticsOwnedIds !== null) {
+      if (analyticsOwnedIds.length === 0) {
+        return Response.json({ downloads: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
+      }
+      const ph = analyticsOwnedIds.map(() => "?").join(",");
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM downloads WHERE app_id IN (${ph}) ORDER BY created_at DESC LIMIT ? OFFSET ?`
+      ).bind(...analyticsOwnedIds, limit, offset).all().catch(() => ({ results: [] }));
+      return Response.json({ downloads: results || [], total: (results || []).length, page: pageNum, totalPages: 1 }, { headers });
+    }
     const { results } = await env.DB.prepare(
       "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ? OFFSET ?"
     ).bind(limit, offset).all().catch(() => ({ results: [] }));
@@ -1115,6 +2013,10 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if (path === "/api/analytics/retention" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "settings.manage"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     const body: any = await request.json().catch(() => ({}));
     if (body.action === "anonymize_ips") {
       await env.DB.prepare("UPDATE analytics_events SET ip_address = '0.0.0.0'").run().catch(() => {});
@@ -1127,6 +2029,10 @@ export async function handleExtendedWorkerRoutes(
 
   // 13. GENERIC UPLOAD FALLBACK: POST /api/upload
   if (path === "/api/upload" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, ["apps.upload_apk", "apps.create", "apps.edit_own", "apps.edit_all"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
     try {
       const form = await request.formData();
       const file = form.get("file");
@@ -1160,7 +2066,7 @@ export async function handleExtendedWorkerRoutes(
     await ensureAuxTables(env.DB);
 
     if (colName === "fraud_reports" && method === "GET") {
-      const adminAuth = await verifyWorkerAdmin(request, env);
+      const adminAuth = await verifyWorkerAdmin(request, env, "reviews.moderate");
       if (!adminAuth.ok && "status" in adminAuth) {
         return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
       }
@@ -1172,6 +2078,29 @@ export async function handleExtendedWorkerRoutes(
       `).all().catch(() => ({ results: [] }));
       const items = (results || []).map(formatFraudReportRow).filter(Boolean);
       return Response.json({ success: true, data: items }, { headers });
+    }
+
+    if (colName === "audit_logs" || colName === "publishing_audit_logs") {
+      const auditAuth = await requireWorkerPermission(request, env, "audit_logs.view");
+      if (!auditAuth.ok && "status" in auditAuth) {
+        return Response.json({ success: false, message: auditAuth.message }, { status: auditAuth.status, headers });
+      }
+    }
+
+    if (colName === "users" && method === "GET") {
+      const userListAuth = await requireWorkerPermission(request, env, ["users.view", "users.edit", "users.manage_roles"]);
+      if (!userListAuth.ok && "status" in userListAuth) {
+        return Response.json({ success: false, message: userListAuth.message }, { status: userListAuth.status, headers });
+      }
+      const { results } = await env.DB.prepare("SELECT * FROM users").all().catch(() => ({ results: [] }));
+      return Response.json({ success: true, data: (results || []).map(formatUserProfileRow) }, { headers });
+    }
+
+    if (colName === "premium_requests" && method === "GET") {
+      const premAuth = await requireWorkerPermission(request, env, ["users.edit", "settings.manage", "users.view"]);
+      if (!premAuth.ok && "status" in premAuth) {
+        return Response.json({ success: false, message: premAuth.message }, { status: premAuth.status, headers });
+      }
     }
 
     if (colName === "reviews" && method === "GET") {
@@ -1201,7 +2130,7 @@ export async function handleExtendedWorkerRoutes(
     await ensureAuxTables(env.DB);
 
     if (colName === "fraud_reports") {
-      const adminAuth = await verifyWorkerAdmin(request, env);
+      const adminAuth = await verifyWorkerAdmin(request, env, "reviews.moderate");
       if (!adminAuth.ok && "status" in adminAuth) {
         return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
       }
@@ -1243,6 +2172,74 @@ export async function handleExtendedWorkerRoutes(
       }
     }
 
+    if (colName === "audit_logs" || colName === "publishing_audit_logs") {
+      if (method === "GET") {
+        const auditAuth = await requireWorkerPermission(request, env, "audit_logs.view");
+        if (!auditAuth.ok && "status" in auditAuth) {
+          return Response.json({ success: false, message: auditAuth.message }, { status: auditAuth.status, headers });
+        }
+      } else {
+        return Response.json({ success: false, message: "Audit logs are system-managed and read-only." }, { status: 403, headers });
+      }
+    }
+
+    if (colName === "users") {
+      if (method === "GET") {
+        const authRes = await verifyWorkerUser(request, env);
+        if (!authRes.ok && "status" in authRes) {
+          return Response.json({ success: false, message: authRes.message }, { status: authRes.status, headers });
+        }
+        if (authRes.ok && authRes.uid !== docId && !hasUserPermission(authRes.profile, "users.view") && !hasUserPermission(authRes.profile, "users.manage_roles")) {
+          return Response.json({ success: false, message: "Forbidden: Missing required privilege (users.view)." }, { status: 403, headers });
+        }
+      } else if (method === "POST") {
+        const permAuth = await requireWorkerPermission(request, env, ["users.edit", "users.manage_roles"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      } else if (method === "DELETE") {
+        const permAuth = await requireWorkerPermission(request, env, ["users.manage_roles"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      }
+    }
+
+    if (method === "POST" || method === "DELETE") {
+      if (colName === "settings") {
+        const requiredPerms =
+          docId === "about"
+            ? ["about.manage", "settings.manage"]
+            : docId === "seo"
+              ? ["settings.seo_manage", "settings.manage"]
+              : ["settings.manage"];
+        const permAuth = await requireWorkerPermission(request, env, requiredPerms);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      } else if (colName === "coupons") {
+        const permAuth = await requireWorkerPermission(request, env, "coupons.manage");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      } else if (colName === "notifications") {
+        const permAuth = await requireWorkerPermission(request, env, ["push_notifications.manage", "announcements.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      } else if (colName === "html_blocks") {
+        const permAuth = await requireWorkerPermission(request, env, "ads.manage");
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      } else if (colName === "premium_requests" && method === "DELETE") {
+        const permAuth = await requireWorkerPermission(request, env, ["users.edit", "settings.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+      }
+    }
+
     if (method === "GET") {
       const row: any = await env.DB.prepare(
         "SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1"
@@ -1267,7 +2264,15 @@ export async function handleExtendedWorkerRoutes(
       }
       const body: any = await request.json().catch(() => ({}));
       const now = new Date().toISOString();
-      const record = { ...existingData, ...body, id: body.id || existingData.id || docId, updatedAt: now };
+      const sanitizedBody = { ...body };
+      if (colName === "users") {
+        delete sanitizedBody.role;
+        delete sanitizedBody.permissions;
+        delete sanitizedBody.adminPrivileges;
+        delete sanitizedBody.password;
+        delete sanitizedBody.password_hash;
+      }
+      const record = { ...existingData, ...sanitizedBody, id: sanitizedBody.id || existingData.id || docId, updatedAt: now };
       await env.DB.prepare(`
         INSERT INTO kv_documents (collection, id, data, updated_at)
         VALUES (?, ?, ?, ?)

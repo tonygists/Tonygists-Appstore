@@ -71,7 +71,8 @@ import {
   DEFAULT_PRIVACY_SECTIONS,
   db,
   runMigration,
-  getHtmlBlocks
+  getHtmlBlocks,
+  updateUserProfile
 } from "./firebase";
 import { 
   doc, 
@@ -85,11 +86,57 @@ import {
   onSnapshot 
 } from "./firebase";
 import { AppDetails, UserProfile, SystemNotification, AboutInfoSettings, HtmlBlock } from "./types";
+import {
+  ALL_PERMISSIONS,
+  isProtectedOwnerEmail,
+  normalizeUserRole,
+  hasUserPermission
+} from "./lib/permissions";
 import { initR2AnalyticsTracker, trackR2PageView, trackR2AppView } from "./lib/r2AnalyticsTracker";
 import { motion, AnimatePresence } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { LANGUAGES, getLangBadge } from "./i18n";
 import { initAutoTranslator, setAutoTranslatorLanguage } from "./lib/autoTranslator";
+
+function hasConsoleAccess(profile?: UserProfile | null): boolean {
+  if (!profile) return false;
+  if (isProtectedOwnerEmail(profile.email)) return true;
+  const role = normalizeUserRole(profile.role);
+  if (role === "super_admin" || role === "admin" || role === "developer") return true;
+  return ALL_PERMISSIONS.some((p) => hasUserPermission(profile, p.id));
+}
+
+function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings" {
+  if (!profile) return "apps-manager";
+  if (isProtectedOwnerEmail(profile.email) || normalizeUserRole(profile.role) === "super_admin") return "dashboard";
+  if (hasUserPermission(profile, "analytics.view_all") || hasUserPermission(profile, "analytics.view_own")) return "dashboard";
+  if (hasUserPermission(profile, "apps.view") || hasUserPermission(profile, "apps.edit_all") || hasUserPermission(profile, "apps.edit_own")) return "apps-manager";
+  if (hasUserPermission(profile, "apps.create")) return "add-app";
+  if (hasUserPermission(profile, "apps.upload_apk") || hasUserPermission(profile, "apps.manage_versions")) return "apk-versions";
+  if (hasUserPermission(profile, "fraud_reports.view")) return "fraud-reports";
+  if (hasUserPermission(profile, "users.view")) return "users";
+  if (hasUserPermission(profile, "reviews.moderate") || hasUserPermission(profile, "reviews.reply")) return "reviews";
+  if (hasUserPermission(profile, "push_notifications.manage") || hasUserPermission(profile, "announcements.manage")) return "notifications";
+  if (hasUserPermission(profile, "about.manage") || hasUserPermission(profile, "settings.manage")) return "about-settings";
+  if (hasUserPermission(profile, "settings.seo_manage")) return "play-store";
+  if (hasUserPermission(profile, "ads.manage") || hasUserPermission(profile, "ads.diagnostics")) return "html-code";
+  if (hasUserPermission(profile, "storage.cleanup") || hasUserPermission(profile, "audit_logs.view")) return "r2-settings";
+  return "apps-manager";
+}
+
+function getUserRoleBadge(profile?: UserProfile | null): { label: string; className: string } {
+  const role = isProtectedOwnerEmail(profile?.email) ? "super_admin" : normalizeUserRole(profile?.role);
+  if (role === "super_admin") {
+    return { label: "Super Admin", className: "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border-amber-200 dark:border-amber-800" };
+  }
+  if (role === "admin") {
+    return { label: "Admin", className: "bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800" };
+  }
+  if (role === "developer") {
+    return { label: "Developer", className: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800" };
+  }
+  return { label: "User", className: "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 border-slate-200 dark:border-slate-700" };
+}
 
 const ADMIN_ROUTE_MAP: { [key: string]: string } = {
   "/admin/dashboard": "dashboard",
@@ -444,12 +491,14 @@ function AppContent() {
               true // Verified if auth verified
             );
           } else if (!profile.emailVerified) {
-            profile.emailVerified = true;
-            await createUserProfile(profile.uid, profile.email, profile.displayName, profile.photoURL, true);
+            profile = { ...profile, emailVerified: true };
+            await updateUserProfile(profile.uid, { emailVerified: true });
           }
           setUserProfile(profile);
-          if (profile && (profile.role === "super_admin" || profile.role === "admin")) {
+          if (hasConsoleAccess(profile)) {
             localStorage.setItem("admin_logged_in", "true");
+          } else {
+            localStorage.removeItem("admin_logged_in");
           }
           
           setVerificationPendingEmail(null);
@@ -466,8 +515,10 @@ function AppContent() {
             const profile = await fetchUserProfile(localUid);
             if (profile) {
               setUserProfile(profile);
-              if (profile.role === "super_admin" || profile.role === "admin") {
+              if (hasConsoleAccess(profile)) {
                 localStorage.setItem("admin_logged_in", "true");
+              } else {
+                localStorage.removeItem("admin_logged_in");
               }
               setVerificationPendingEmail(null);
               console.log("Custom fallback session verified and loaded successfully:", profile.displayName);
@@ -593,6 +644,52 @@ function AppContent() {
     };
   }, []);
 
+  // Keep userProfile synchronized across dashboards, tab switches, and window focus
+  useEffect(() => {
+    const refreshActiveProfile = async () => {
+      const uid = auth.currentUser?.uid || localStorage.getItem("current_uid");
+      if (!uid) return;
+      try {
+        const fresh = await fetchUserProfile(uid);
+        if (fresh) {
+          setUserProfile(fresh);
+          if (hasConsoleAccess(fresh)) {
+            localStorage.setItem("admin_logged_in", "true");
+          } else {
+            localStorage.removeItem("admin_logged_in");
+          }
+        }
+      } catch {}
+    };
+
+    const handleProfileUpdated = (e: Event) => {
+      const custom = e as CustomEvent<{ uid?: string; profile?: UserProfile }>;
+      const activeUid = auth.currentUser?.uid || localStorage.getItem("current_uid") || userProfile?.uid;
+      if (custom?.detail?.uid && activeUid && custom.detail.uid === activeUid) {
+        if (custom.detail.profile) {
+          setUserProfile(custom.detail.profile);
+          if (hasConsoleAccess(custom.detail.profile)) {
+            localStorage.setItem("admin_logged_in", "true");
+          } else {
+            localStorage.removeItem("admin_logged_in");
+          }
+        }
+        refreshActiveProfile();
+      }
+    };
+
+    const handleFocus = () => {
+      refreshActiveProfile();
+    };
+
+    window.addEventListener("tonygists_profile_updated", handleProfileUpdated);
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.removeEventListener("tonygists_profile_updated", handleProfileUpdated);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [userProfile?.uid]);
+
   // Synchronize state with path-based routing (e.g. /apps/tonygists-browser)
   const syncRouteWithUrl = () => {
     const path = window.location.pathname;
@@ -639,10 +736,7 @@ function AppContent() {
         setAdminActiveTab(matchedTab as any);
       } else {
         if (path === "/admin" || path === "/admin/") {
-          const uEmail = userProfile?.email?.toLowerCase().trim() || "";
-          const isSuper = uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com";
-          const defaultTab = isSuper ? "dashboard" : "apps-manager";
-          setAdminActiveTab(defaultTab);
+          setAdminActiveTab(getDefaultConsoleTab(userProfile));
         } else {
           setAdminActiveTab("dashboard");
         }
@@ -746,12 +840,15 @@ function AppContent() {
       const app = apps.find(a => a.id === appId);
       path = `/app/${app?.slug || appId}`;
     } else if (view === "admin") {
-      const uEmail = userProfile?.email?.toLowerCase().trim() || "";
-      const isSuper = uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com";
-      const defaultTab = isSuper ? "dashboard" : "apps-manager";
-      // Ensure we have a valid admin active tab or set to default
+      const defaultTab = getDefaultConsoleTab(userProfile);
       const currentTab = adminActiveTab || defaultTab;
       path = ADMIN_TAB_TO_ROUTE[currentTab] || "/admin/dashboard";
+      const uid = auth.currentUser?.uid || localStorage.getItem("current_uid");
+      if (uid) {
+        fetchUserProfile(uid).then((fresh) => {
+          if (fresh) setUserProfile(fresh);
+        }).catch(() => {});
+      }
     } else if (view === "sitemap") {
       path = aboutInfo.customSeoPageUrl || "/site-directory";
     } else if (view === "privacy") {
@@ -915,14 +1012,11 @@ function AppContent() {
         // Direct load when not logged in: trigger auth modal automatically
         setShowAuthModal(true);
       } else {
-        // Logged in: verify administrative or developer privileges
-        const uEmail = userProfile.email?.toLowerCase().trim() || "";
-        const isSuper = userProfile.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com";
-        const isAdmin = userProfile.role === "admin" || isSuper;
-        
-        if (isAdmin) {
+        // Logged in: verify administrative, developer, or custom-permissioned console privileges
+        const consoleAllowed = hasConsoleAccess(userProfile);
+        if (consoleAllowed) {
           if (path === "/admin" || path === "/admin/") {
-            const defaultTab = isSuper ? "dashboard" : "apps-manager";
+            const defaultTab = getDefaultConsoleTab(userProfile);
             setAdminActiveTab(defaultTab);
             window.history.replaceState({ view: "admin" }, "", ADMIN_TAB_TO_ROUTE[defaultTab]);
           } else {
@@ -951,7 +1045,7 @@ function AppContent() {
     }, 10000);
 
     try {
-      const isUserAdmin = Boolean(userProfile?.role === "admin" || localStorage.getItem("admin_logged_in") === "true");
+      const isUserAdmin = Boolean(hasConsoleAccess(userProfile) || localStorage.getItem("admin_logged_in") === "true");
       const list = await getApps(true, isUserAdmin);
       clearTimeout(timeoutId);
       // The Cloudflare D1 response is authoritative, including a valid empty list.
@@ -1136,12 +1230,12 @@ function AppContent() {
           let profile = await fetchUserProfile(userCredential.user.uid);
           if (!profile) {
             const emailLower = authEmail.trim().toLowerCase();
-            const isTony = emailLower === "tonygiststv@gmail.com" || emailLower === "tonygists@gmail.com";
+            const isTony = isProtectedOwnerEmail(emailLower);
             const dName = isTony ? "Tonygists Owner" : authEmail.split("@")[0];
             profile = await createUserProfile(userCredential.user.uid, authEmail.trim(), dName, undefined, true);
           } else if (!profile.emailVerified) {
-            profile.emailVerified = true;
-            await createUserProfile(profile.uid, profile.email, profile.displayName, profile.photoURL, true);
+            profile = { ...profile, emailVerified: true };
+            await updateUserProfile(profile.uid, { emailVerified: true });
           }
           loggedInProfile = profile;
         } catch (authErr: any) {
@@ -1171,6 +1265,11 @@ function AppContent() {
 
         setUserProfile(loggedInProfile);
         localStorage.setItem("current_uid", loggedInUid);
+        if (hasConsoleAccess(loggedInProfile)) {
+          localStorage.setItem("admin_logged_in", "true");
+        } else {
+          localStorage.removeItem("admin_logged_in");
+        }
         setShowAuthModal(false);
         setAuthEmail("");
         setAuthPassword("");
@@ -1294,6 +1393,11 @@ function AppContent() {
 
       setUserProfile(finalProfile);
       localStorage.setItem("current_uid", finalUid);
+      if (hasConsoleAccess(finalProfile)) {
+        localStorage.setItem("admin_logged_in", "true");
+      } else {
+        localStorage.removeItem("admin_logged_in");
+      }
 
       // Clean up states
       setIsOtpStep(false);
@@ -1458,13 +1562,19 @@ function AppContent() {
             user.uid,
             user.email || "",
             user.displayName || user.email?.split("@")[0] || "User",
-            user.photoURL || undefined
+            user.photoURL || undefined,
+            true
           );
         } else {
           console.log("Profile retrieved successfully for Google user:", profile.displayName);
         }
         setUserProfile(profile);
         localStorage.setItem("current_uid", user.uid);
+        if (hasConsoleAccess(profile)) {
+          localStorage.setItem("admin_logged_in", "true");
+        } else {
+          localStorage.removeItem("admin_logged_in");
+        }
         setShowAuthModal(false);
         setActiveView("landing");
         console.log("Google Auth succeeded. User redirected to dashboard.");
@@ -1513,6 +1623,8 @@ function AppContent() {
     console.log("Logging out user...");
     setShowUserMenu(false);
     localStorage.removeItem("current_uid");
+    localStorage.removeItem("admin_logged_in");
+    localStorage.removeItem("tonygists_admin");
     if (userProfileUnsubscribeRef.current) {
       userProfileUnsubscribeRef.current();
       userProfileUnsubscribeRef.current = null;
@@ -1577,10 +1689,15 @@ function AppContent() {
                           true
                         );
                       } else if (!profile.emailVerified) {
-                        profile.emailVerified = true;
-                        await createUserProfile(profile.uid, profile.email, profile.displayName, profile.photoURL, true);
+                        profile = { ...profile, emailVerified: true };
+                        await updateUserProfile(profile.uid, { emailVerified: true });
                       }
                       setUserProfile(profile);
+                      if (hasConsoleAccess(profile)) {
+                        localStorage.setItem("admin_logged_in", "true");
+                      } else {
+                        localStorage.removeItem("admin_logged_in");
+                      }
                       setVerificationPendingEmail(null);
                     } else {
                       setAuthError("We couldn't confirm your verification yet. Please ensure you clicked the link in the email.");
@@ -1679,9 +1796,9 @@ function AppContent() {
             >
               {t("Apps Catalog")}
             </button>
-            {(userProfile?.role === "admin" || userProfile?.role === "super_admin") && (
+            {hasConsoleAccess(userProfile) && (
               <button 
-                onClick={() => setActiveView("admin")} 
+                onClick={() => navigateTo("admin")} 
                 className={`hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors flex items-center gap-1 ${activeView === "admin" ? "text-indigo-600 dark:text-indigo-400 font-extrabold" : ""}`}
                 id="nav-btn-admin"
               >
@@ -1694,9 +1811,9 @@ function AppContent() {
           <div className="flex items-center gap-1 sm:gap-3 shrink-0" id="header-quick-actions">
             
             {/* Admin Console Quick Mobile Button */}
-            {(userProfile?.role === "admin" || userProfile?.role === "super_admin") && (
+            {hasConsoleAccess(userProfile) && (
               <button
-                onClick={() => setActiveView("admin")}
+                onClick={() => navigateTo("admin")}
                 className={`p-1.5 sm:p-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black shrink-0 ${
                   activeView === "admin"
                     ? "bg-indigo-600 text-white shadow-md shadow-indigo-500/10"
@@ -1830,13 +1947,23 @@ function AppContent() {
                   />
                 </button>
 
-                <div className={`absolute right-0 top-10 w-48 bg-white dark:bg-slate-900 rounded-2xl border border-slate-100 dark:border-slate-800 p-2 shadow-xl transition-all animate-fade-in z-50 ${showUserMenu ? "block" : "hidden group-hover:block"}`}>
-                  <div className="px-2 py-1.5 border-b border-slate-100 dark:border-slate-800/80 mb-1.5">
-                    <p className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{userProfile.displayName}</p>
+                <div className={`absolute right-0 top-10 w-52 bg-white dark:bg-slate-900 rounded-2xl border border-slate-100 dark:border-slate-800 p-2 shadow-xl transition-all animate-fade-in z-50 ${showUserMenu ? "block" : "hidden group-hover:block"}`}>
+                  <div className="px-2 py-1.5 border-b border-slate-100 dark:border-slate-800/80 mb-1.5 space-y-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <p className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{userProfile.displayName}</p>
+                      {(() => {
+                        const badge = getUserRoleBadge(userProfile);
+                        return (
+                          <span className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-wider shrink-0 ${badge.className}`} data-testid="user-dashboard-role-badge">
+                            {badge.label}
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <span className="text-[10px] text-slate-400 block line-clamp-1">{userProfile.email}</span>
                   </div>
 
-                  {(userProfile.role === "admin" || userProfile.role === "super_admin") && (
+                  {hasConsoleAccess(userProfile) && (
                     <button
                       onClick={() => { navigateTo("admin"); setShowUserMenu(false); }}
                       className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-black text-indigo-600 dark:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-850 flex items-center gap-1.5 mb-1 bg-indigo-50/50 dark:bg-indigo-950/25"
@@ -1991,9 +2118,7 @@ function AppContent() {
             )}
 
             {activeView === "admin" && (() => {
-              const checkEmail = userProfile?.email?.toLowerCase().trim() || "";
-              const isPlatformSuper = userProfile?.role === "super_admin" || checkEmail === "tonygiststv@gmail.com" || checkEmail === "tonygists@gmail.com" || checkEmail === "tonygists2@gmail.com";
-              const isPlatformAdmin = userProfile?.role === "admin" || isPlatformSuper;
+              const isConsoleAuthorized = hasConsoleAccess(userProfile);
 
               if (!userProfile) {
                 return (
@@ -2017,7 +2142,7 @@ function AppContent() {
                 );
               }
 
-              if (!isPlatformAdmin) {
+              if (!isConsoleAuthorized) {
                 return (
                   <div className="max-w-md mx-auto my-16 p-8 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-xl text-center space-y-6" id="admin-unauthorized">
                     <div className="h-16 w-16 mx-auto rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center">
@@ -2151,9 +2276,7 @@ function AppContent() {
             )}
 
             {(activeView as string) === "privacy" && (() => {
-              const uEmail = userProfile?.email?.toLowerCase().trim() || "";
-              const isSuper = userProfile?.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com" || uEmail === "tonygists2@gmail.com";
-              const isAdmin = userProfile?.role === "admin" || isSuper;
+              const isAdmin = isProtectedOwnerEmail(userProfile?.email) || ["super_admin", "admin"].includes(normalizeUserRole(userProfile?.role)) || hasUserPermission(userProfile, "about.manage") || hasUserPermission(userProfile, "settings.manage");
               const isVisible = isAdmin || (aboutInfo.showPublicPrivacyPolicy ?? true);
 
               if (!isVisible) {
@@ -2360,9 +2483,7 @@ function AppContent() {
           <span>{t("copyright")}</span>
           <div className="flex flex-wrap gap-4 items-center" id="footer-legal-links">
             {(() => {
-              const uEmail = userProfile?.email?.toLowerCase().trim() || "";
-              const isSuper = userProfile?.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com" || uEmail === "tonygists2@gmail.com";
-              const isAdmin = userProfile?.role === "admin" || isSuper;
+              const isAdmin = isProtectedOwnerEmail(userProfile?.email) || ["super_admin", "admin"].includes(normalizeUserRole(userProfile?.role)) || hasUserPermission(userProfile, "settings.seo_manage");
               const isVisible = isAdmin || aboutInfo.showPublicSeoLinks === true;
 
               if (!isVisible) return null;
@@ -2434,9 +2555,7 @@ function AppContent() {
             >
               <span>{t("Privacy Disclosures", "Privacy Disclosures")}</span>
               {!(aboutInfo.showPublicPrivacyPolicy ?? true) && (() => {
-                const uEmail = userProfile?.email?.toLowerCase().trim() || "";
-                const isSuper = userProfile?.role === "super_admin" || uEmail === "tonygiststv@gmail.com" || uEmail === "tonygists@gmail.com" || uEmail === "tonygists2@gmail.com";
-                const isAdmin = userProfile?.role === "admin" || isSuper;
+                const isAdmin = isProtectedOwnerEmail(userProfile?.email) || ["super_admin", "admin"].includes(normalizeUserRole(userProfile?.role)) || hasUserPermission(userProfile, "about.manage") || hasUserPermission(userProfile, "settings.manage");
                 return isAdmin ? (
                   <span className="text-[9px] bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 rounded font-black uppercase">
                     {t("Admin Only", "Admin Only")}
