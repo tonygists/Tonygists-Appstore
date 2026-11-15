@@ -5718,17 +5718,11 @@ async function startServer() {
     }
 
     const resendApiKey = String(process.env.RESEND_API_KEY || "").trim();
-    const resendFromEmail = String(process.env.RESEND_FROM_EMAIL || "").trim();
+    const resendFromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
     if (!resendApiKey) {
       return res.status(500).json({
         success: false,
         message: "Email service is not configured. Missing RESEND_API_KEY environment secret."
-      });
-    }
-    if (!resendFromEmail) {
-      return res.status(500).json({
-        success: false,
-        message: "Email sender is not configured. Missing RESEND_FROM_EMAIL environment variable."
       });
     }
 
@@ -5849,6 +5843,112 @@ async function startServer() {
         emailRecord
       });
     }
+
+  app.get("/api/admin/email/diagnostics", async (req, res) => {
+    const authResult = await authenticateExpressAdmin(req);
+    if (!authResult.ok && "status" in authResult) {
+      return res.status(authResult.status).json({ success: false, message: authResult.message });
+    }
+    const apiKey = String(process.env.RESEND_API_KEY || "").trim();
+    const fromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
+    const isConfigured = Boolean(apiKey && apiKey.startsWith("re_"));
+
+    let lastSuccess: any = null;
+    let lastError: any = null;
+    try {
+      const succRows = await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []);
+      lastSuccess = succRows?.[0] || null;
+      const errRows = await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []);
+      lastError = errRows?.[0] || null;
+    } catch {}
+
+    const fromAngle = fromEmail.match(/<([^>]+)>/);
+    const extractedFrom = (fromAngle ? fromAngle[1] : fromEmail).trim().toLowerCase();
+
+    return res.json({
+      success: true,
+      diagnostics: {
+        resendApiKeyStatus: isConfigured ? "CONFIGURED" : "NOT CONFIGURED",
+        resendApiKeyConfigured: isConfigured,
+        resendFromEmail: fromEmail,
+        senderDomainValid: !/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractedFrom),
+        lastSuccessfulEmail: lastSuccess ? { sentAt: lastSuccess.sent_at, recipient: lastSuccess.recipient_email, subject: lastSuccess.subject } : null,
+        lastEmailError: lastError ? { sentAt: lastError.sent_at, error: lastError.error_message, recipient: lastError.recipient_email } : null,
+        workerEnvironment: "Express / Node Server",
+      }
+    });
+  });
+
+  app.post("/api/admin/email/test", express.json(), async (req, res) => {
+    const authResult = await authenticateExpressAdmin(req);
+    if (!authResult.ok && "status" in authResult) {
+      return res.status(authResult.status).json({ success: false, message: authResult.message });
+    }
+    const recipient = String(req.body?.to || authResult.email || "").trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!recipient || !emailRegex.test(recipient)) {
+      return res.status(400).json({ success: false, message: "Valid recipient email address is required for test email." });
+    }
+
+    const apiKey = String(process.env.RESEND_API_KEY || "").trim();
+    const fromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
+    if (!apiKey) {
+      return res.status(500).json({ success: false, message: "Email service is not configured. Missing RESEND_API_KEY environment secret." });
+    }
+
+    const nowIso = new Date().toISOString();
+    const testId = `tmail_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    let status: "Sent" | "Failed" = "Failed";
+    let resendEmailId: string | null = null;
+    let errorMessage: string | null = null;
+
+    try {
+      const resendRes = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [recipient],
+          subject: "Tonygists Store — Test Email Diagnostic",
+          text: "Hello! This is a test email diagnostic sent from Tonygists Store Admin Console via Resend.",
+          html: `<div style="font-family:sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;"><h2>Tonygists Store Test Email</h2><p>Resend integration is configured and working successfully!</p></div>`
+        })
+      });
+      const resText = await resendRes.text();
+      let resJson: any = {};
+      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
+
+      if (resendRes.ok && resJson?.id) {
+        status = "Sent";
+        resendEmailId = String(resJson.id);
+      } else {
+        status = "Failed";
+        errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend HTTP ${resendRes.status}`);
+      }
+    } catch (e: any) {
+      status = "Failed";
+      errorMessage = e?.message || "Failed to connect to Resend API.";
+    }
+
+    const fromAngle = fromEmail.match(/<([^>]+)>/);
+    const extractedFrom = (fromAngle ? fromAngle[1] : fromEmail).trim().toLowerCase();
+
+    await executeD1Sql(`
+      INSERT INTO fraud_report_emails (
+        id, report_id, app_id, recipient_email, sender_email, subject, message,
+        status, resend_email_id, error_message, admin_id, admin_email, sent_at
+      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, 'Tonygists Store — Test Email Diagnostic', 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
+    `, [testId, recipient, extractedFrom, status, resendEmailId, errorMessage, authResult.uid, authResult.email, nowIso]).catch(() => {});
+
+    if (status !== "Sent") {
+      return res.status(502).json({ success: false, message: errorMessage || "Test email delivery failed." });
+    }
+
+    return res.json({ success: true, message: `Test email successfully accepted by Resend and delivered to ${recipient}.` });
+  });
 
     return res.json({
       success: true,

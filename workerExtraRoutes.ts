@@ -1161,18 +1161,12 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: false, message: "Please enter a valid message body (1-10,000 characters)." }, { status: 400, headers });
     }
 
-    const resendApiKey = String(env.RESEND_API_KEY || "").trim();
-    const resendFromEmail = String(env.RESEND_FROM_EMAIL || "").trim();
+    const resendApiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
+    const resendFromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
     if (!resendApiKey) {
       return Response.json({
         success: false,
         message: "Email service is not configured. Missing RESEND_API_KEY Cloudflare Worker secret."
-      }, { status: 500, headers });
-    }
-    if (!resendFromEmail) {
-      return Response.json({
-        success: false,
-        message: "Email sender is not configured. Missing RESEND_FROM_EMAIL Cloudflare Worker variable."
       }, { status: 500, headers });
     }
 
@@ -1297,6 +1291,110 @@ export async function handleExtendedWorkerRoutes(
       message: `Email sent to ${reportEmail}.`,
       emailRecord
     }, { headers });
+  }
+
+  // 10D. ADMIN EMAIL SERVICE DIAGNOSTICS: GET /api/admin/email/diagnostics & POST /api/admin/email/test
+  if (path === "/api/admin/email/diagnostics" && method === "GET") {
+    await ensureAuxTables(env.DB);
+    const adminAuth = await verifyWorkerAdmin(request, env);
+    if (!adminAuth.ok && "status" in adminAuth) {
+      return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
+    }
+    const apiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
+    const fromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
+    const isConfigured = Boolean(apiKey && apiKey.startsWith("re_"));
+
+    let lastSuccess: any = null;
+    let lastError: any = null;
+    try {
+      lastSuccess = await env.DB.prepare("SELECT * FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
+      lastError = await env.DB.prepare("SELECT * FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
+    } catch {}
+
+    return Response.json({
+      success: true,
+      diagnostics: {
+        resendApiKeyStatus: isConfigured ? "CONFIGURED" : "NOT CONFIGURED",
+        resendApiKeyConfigured: isConfigured,
+        resendFromEmail: fromEmail,
+        senderDomainValid: !/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractEmailAddress(fromEmail)),
+        lastSuccessfulEmail: lastSuccess ? { sentAt: lastSuccess.sent_at, recipient: lastSuccess.recipient_email, subject: lastSuccess.subject } : null,
+        lastEmailError: lastError ? { sentAt: lastError.sent_at, error: lastError.error_message, recipient: lastError.recipient_email } : null,
+        workerEnvironment: "Cloudflare Worker",
+      }
+    }, { headers });
+  }
+
+  if (path === "/api/admin/email/test" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const adminAuth = await verifyWorkerAdmin(request, env);
+    if (!adminAuth.ok && "status" in adminAuth) {
+      return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
+    }
+    const body: any = await request.json().catch(() => ({}));
+    const recipient = String(body.to || adminAuth.email || "").trim().toLowerCase();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!recipient || !emailRegex.test(recipient)) {
+      return Response.json({ success: false, message: "Valid recipient email address is required for test email." }, { status: 400, headers });
+    }
+
+    const apiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
+    const fromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
+    if (!apiKey) {
+      return Response.json({ success: false, message: "Email service is not configured. Missing RESEND_API_KEY Cloudflare Worker secret." }, { status: 500, headers });
+    }
+
+    const nowIso = new Date().toISOString();
+    const testId = `tmail_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    let status: "Sent" | "Failed" = "Failed";
+    let resendEmailId: string | null = null;
+    let errorMessage: string | null = null;
+
+    try {
+      const resendRes = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [recipient],
+          subject: "Tonygists Store — Test Email Diagnostic",
+          text: "Hello! This is a test email diagnostic sent from Tonygists Store Admin Console via Resend.",
+          html: `<div style="font-family:sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;"><h2>Tonygists Store Test Email</h2><p>Resend integration is configured and working successfully!</p></div>`
+        })
+      });
+      const resText = await resendRes.text();
+      let resJson: any = {};
+      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
+
+      if (resendRes.ok && resJson?.id) {
+        status = "Sent";
+        resendEmailId = String(resJson.id);
+      } else {
+        status = "Failed";
+        errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend HTTP ${resendRes.status}`);
+      }
+    } catch (e: any) {
+      status = "Failed";
+      errorMessage = e?.message || "Failed to connect to Resend API.";
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO fraud_report_emails (
+        id, report_id, app_id, recipient_email, sender_email, subject, message,
+        status, resend_email_id, error_message, admin_id, admin_email, sent_at
+      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, 'Tonygists Store — Test Email Diagnostic', 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
+    `).bind(
+      testId, recipient, extractEmailAddress(fromEmail), status, resendEmailId, errorMessage, adminAuth.uid, adminAuth.email, nowIso
+    ).run().catch(() => {});
+
+    if (status !== "Sent") {
+      return Response.json({ success: false, message: errorMessage || "Test email delivery failed." }, { status: 502, headers });
+    }
+
+    return Response.json({ success: true, message: `Test email successfully accepted by Resend and delivered to ${recipient}.` }, { headers });
   }
 
   // 11. AUTHORITATIVE USER ROLE & PERMISSIONS UPDATE + R2 SYNC/MIGRATION

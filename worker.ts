@@ -1404,7 +1404,7 @@ export default {
           const metaKey = `appstore/apps/${appId}/metadata.json`;
           const metaObj = await bucket.get(metaKey);
           if (metaObj) {
-            const meta = await metaObj.json().catch(() => ({}));
+            const meta = (await metaObj.json().catch(() => ({}))) as any;
             meta.status = rawStatus;
             meta.published = publishedVal === 1;
             meta.visibility = visibilityVal;
@@ -2845,8 +2845,8 @@ export default {
               versionCode: app.version_code || 1,
               releaseDate: app.last_updated || "Recent",
               apkDownloadUrl: `/api/apps/${app.id}/download`,
-              apkStoragePath: cleanR2Key(app.apk_storage_path || app.apk_object_key),
-              apkObjectKey: cleanR2Key(app.apk_object_key || app.apk_storage_path),
+              apkStoragePath: cleanR2Key(String((app as any).apk_storage_path || (app as any).apk_object_key || "")),
+              apkObjectKey: cleanR2Key(String((app as any).apk_object_key || (app as any).apk_storage_path || "")),
               apkSize: app.apk_file_size || "25 MB",
               fileSizeBytes: app.file_size_bytes || 0,
               sha256: app.apk_sha256 || "",
@@ -2875,9 +2875,10 @@ export default {
             targetRelease = match;
             break;
           }
-          if (versionId === `v-${app.version_code}-${app.id}` || (app.apk_object_key && versionId.includes(app.id))) {
-            targetApp = app;
-            targetRelease = { apkObjectKey: app.apk_object_key };
+          const typedApp = app as any;
+          if (versionId === `v-${typedApp.version_code}-${typedApp.id}` || (typedApp.apk_object_key && versionId.includes(String(typedApp.id)))) {
+            targetApp = typedApp;
+            targetRelease = { apkObjectKey: typedApp.apk_object_key };
             break;
           }
         }
