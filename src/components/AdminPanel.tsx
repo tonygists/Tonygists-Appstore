@@ -233,6 +233,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     canManagePlayStore: can("settings.seo_manage")
   };
 
+  // App Edit/Create mode states (must be initialized before tabVisibility)
+  const [isEditing, setIsEditing] = useState(false);
+  const [editingAppId, setEditingAppId] = useState<string | null>(null);
+
   // Apps Search & Filter State
   const [appSearchQuery, setAppSearchQuery] = useState("");
   const [appCategoryFilter, setAppCategoryFilter] = useState("ALL");
@@ -885,10 +889,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     }
   };
 
-  // App form states (Edit/Create mode support)
-  const [isEditing, setIsEditing] = useState(false);
-  const [editingAppId, setEditingAppId] = useState<string | null>(null);
-
+  // App form backup sync when editing an existing app
   useEffect(() => {
     if (isEditing && editingAppId) {
       fetchAppBackups(editingAppId);

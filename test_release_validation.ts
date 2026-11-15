@@ -854,6 +854,100 @@ async function runTests() {
   }
   console.log(`  ✓ Verified zero alert(), zero window.open(), zero secret leakage, and zero email bypasses across ${clientFilesToCheck.length} client files.`);
 
+  // Test 15: Super Admin AdminPanel Render Verification Across All 13 Tabs (No TDZ / ReferenceError)
+  console.log("\n[Test 15] AdminPanel Render & TDZ Regression Verification (All 13 Tabs):");
+  const prevWindow = (globalThis as any).window;
+  const prevLocalStorage = (globalThis as any).localStorage;
+  const prevDocument = (globalThis as any).document;
+  if (!(globalThis as any).localStorage) {
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+      clear: () => { store.clear(); },
+    };
+  }
+  if (!(globalThis as any).window) {
+    (globalThis as any).window = {
+      location: { origin: "https://appstore.tonygists.name.ng", pathname: "/admin/dashboard", href: "https://appstore.tonygists.name.ng/admin/dashboard" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    };
+  }
+  if (!(globalThis as any).document) {
+    (globalThis as any).document = {
+      documentElement: { classList: { add: () => {}, remove: () => {} } },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+  }
+  try {
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { I18nextProvider } = await import("react-i18next");
+    const i18n = (await import("./src/i18n")).default;
+    const { default: AdminPanel } = await import("./src/components/AdminPanel");
+
+    const superAdminProfile: any = {
+      uid: "user_super_owner",
+      id: "user_super_owner",
+      email: PRIMARY_OWNER_EMAIL,
+      displayName: "Tony GISTS Tv",
+      role: "super_admin",
+      permissions: syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).permissions,
+      adminPrivileges: syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).adminPrivileges,
+      wishlist: [],
+      downloads: [],
+      purchases: [],
+      emailVerified: true,
+      isPremium: true,
+      updatedAt: isoSample,
+    };
+
+    const allTabs = [
+      "dashboard",
+      "analytics",
+      "apps-manager",
+      "add-app",
+      "apk-versions",
+      "fraud-reports",
+      "users",
+      "notifications",
+      "reviews",
+      "about-settings",
+      "play-store",
+      "html-code",
+      "r2-settings",
+    ] as const;
+
+    for (const tab of allTabs) {
+      const html = renderToString(
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(AdminPanel, {
+            userEmail: PRIMARY_OWNER_EMAIL,
+            onAppModified: () => {},
+            onNotificationsUpdated: () => {},
+            activeTab: tab,
+            onTabChange: () => {},
+            currentUserProfile: superAdminProfile,
+          })
+        )
+      );
+      assert(html.includes("Super Admin Console"), `Tab "${tab}" must render Super Admin Console header`);
+      assert(!html.includes("Admin Console Encountered a Render Issue"), `Tab "${tab}" must not trigger render error`);
+    }
+    console.log(`  ✓ Rendered AdminPanel cleanly across all ${allTabs.length} tabs for Super Admin with zero TDZ/render errors.`);
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+    if (prevDocument === undefined) delete (globalThis as any).document;
+  }
+
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");
   console.log("==========================================");
