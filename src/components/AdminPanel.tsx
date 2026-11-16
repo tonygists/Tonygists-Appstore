@@ -70,7 +70,9 @@ import {
   FolderDown,
   Save,
   BarChart3,
-  Users
+  Users,
+  Send,
+  Server
 } from "lucide-react";
 import { AppDetails, AppCategory, AppReleaseItem, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
 import { formatBytes, isExternalApk, getFormattedExternalApkUrl, getFormattedImageUrl, extractGoogleDriveFileId, constructGoogleDriveDirectUrl, isGoogleDriveFolder, isValidGoogleDriveApkInput, GOOGLE_DRIVE_APK_FOLDER_ID, isWebApkPackage, generateWebApkAppId, validatePackageUniqueness, parseVersionFromName } from "../lib/apkUtils";
@@ -245,7 +247,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [adminAppsPage, setAdminAppsPage] = useState(1);
 
   // Cloudflare R2 Soft Delete & Asset Recovery State
-  const [r2SubTab, setR2SubTab] = useState<"status" | "analytics" | "users-migration" | "recycle-bin" | "asset-recovery" | "diagnostics">("status");
+  const [r2SubTab, setR2SubTab] = useState<"status" | "analytics" | "users-migration" | "recycle-bin" | "asset-recovery" | "diagnostics" | "email-diagnostics" | "orphan-apks">("status");
   const [deletedApps, setDeletedApps] = useState<any[]>([]);
   const [isFetchingDeletedApps, setIsFetchingDeletedApps] = useState(false);
   const [assetRecoveryList, setRecoveryList] = useState<any[]>([]);
@@ -260,6 +262,23 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [isFetchingAnalytics, setIsFetchingAnalytics] = useState(false);
   const [isMigratingUsers, setIsMigratingUsers] = useState(false);
   const [userMigrationReport, setUserMigrationReport] = useState<any | null>(null);
+
+  // Email Service Diagnostics State
+  const [emailDiagnostics, setEmailDiagnostics] = useState<any | null>(null);
+  const [isLoadingEmailDiagnostics, setIsLoadingEmailDiagnostics] = useState(false);
+  const [testEmailRecipient, setTestEmailRecipient] = useState<string>("");
+  const [isSendingTestEmail, setIsSendingTestEmail] = useState(false);
+  const [testEmailResult, setTestEmailResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  // Orphan APK Cleanup & Retry Queue State
+  const [orphanApkScan, setOrphanApkScan] = useState<any | null>(null);
+  const [isLoadingOrphanScan, setIsLoadingOrphanScan] = useState(false);
+  const [orphanFilter, setOrphanFilter] = useState<"all" | "orphan" | "active" | "ambiguous">("all");
+  const [selectedOrphanKeys, setSelectedOrphanKeys] = useState<string[]>([]);
+  const [showOrphanConfirmModal, setShowOrphanConfirmModal] = useState(false);
+  const [isDeletingOrphans, setIsDeletingOrphans] = useState(false);
+  const [isRetryingCleanup, setIsRetryingCleanup] = useState(false);
+  const [orphanActionMessage, setOrphanActionMessage] = useState<{ ok: boolean; message: string } | null>(null);
 
   // R2 & Reviews Diagnostic State
   const [r2ReviewDiagnostics, setR2ReviewDiagnostics] = useState<any>(null);
@@ -368,6 +387,10 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         fetchR2Analytics();
       } else if (r2SubTab === "diagnostics") {
         loadR2ReviewDiagnostics();
+      } else if (r2SubTab === "email-diagnostics") {
+        fetchEmailDiagnostics();
+      } else if (r2SubTab === "orphan-apks") {
+        fetchOrphanApks();
       }
     } else if (activeTab === "dashboard") {
       fetchR2Analytics();
@@ -1915,7 +1938,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setIsFetchingAnalytics(true);
     try {
       const headers = await getClientAuthHeaders();
-      const res = await fetch("/api/analytics/stats", { headers });
+      const res = await fetch(`/api/analytics/overview?timeRange=30days&t=${Date.now()}`, { headers, cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         setR2Analytics(data);
@@ -1924,6 +1947,112 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       console.warn("Failed to fetch R2 analytics:", e);
     } finally {
       setIsFetchingAnalytics(false);
+    }
+  };
+
+  const fetchEmailDiagnostics = async () => {
+    setIsLoadingEmailDiagnostics(true);
+    try {
+      const headers = await getClientAuthHeaders();
+      const res = await fetch(`/api/admin/email/diagnostics?t=${Date.now()}`, { headers, cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (data?.success && data?.diagnostics) {
+        setEmailDiagnostics(data.diagnostics);
+      }
+    } catch (e) {
+      console.warn("Failed to fetch email diagnostics:", e);
+    } finally {
+      setIsLoadingEmailDiagnostics(false);
+    }
+  };
+
+  const handleSendTestEmail = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const targetTo = (testEmailRecipient || userEmail || "").trim();
+    if (!targetTo) {
+      setTestEmailResult({ ok: false, message: "Please enter a recipient email address." });
+      return;
+    }
+    setIsSendingTestEmail(true);
+    setTestEmailResult(null);
+    try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const res = await fetch("/api/admin/email/test", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ to: targetTo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setTestEmailResult({
+        ok: Boolean(res.ok && data?.success),
+        message: data?.message || (res.ok ? `Test email delivered to ${targetTo}.` : `Failed (HTTP ${res.status})`),
+      });
+      fetchEmailDiagnostics();
+    } catch (err: any) {
+      setTestEmailResult({ ok: false, message: err?.message || "Network error sending test email." });
+    } finally {
+      setIsSendingTestEmail(false);
+    }
+  };
+
+  const fetchOrphanApks = async () => {
+    setIsLoadingOrphanScan(true);
+    try {
+      const headers = await getClientAuthHeaders();
+      const res = await fetch(`/api/admin/r2/orphan-apks?t=${Date.now()}`, { headers, cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (data?.success) {
+        setOrphanApkScan(data);
+        setSelectedOrphanKeys([]);
+      }
+    } catch (e) {
+      console.warn("Failed to scan orphan APKs:", e);
+    } finally {
+      setIsLoadingOrphanScan(false);
+    }
+  };
+
+  const handleDeleteSelectedOrphans = async () => {
+    if (selectedOrphanKeys.length === 0) return;
+    setIsDeletingOrphans(true);
+    setOrphanActionMessage(null);
+    try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const res = await fetch("/api/admin/r2/orphan-apks/delete", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ keys: selectedOrphanKeys }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setOrphanActionMessage({
+        ok: Boolean(res.ok && data?.success),
+        message: data?.message || "Orphan APK deletion completed.",
+      });
+      setShowOrphanConfirmModal(false);
+      await fetchOrphanApks();
+    } catch (err: any) {
+      setOrphanActionMessage({ ok: false, message: err?.message || "Failed to delete orphan APKs." });
+    } finally {
+      setIsDeletingOrphans(false);
+    }
+  };
+
+  const handleRetryCleanupQueue = async () => {
+    setIsRetryingCleanup(true);
+    setOrphanActionMessage(null);
+    try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const res = await fetch("/api/admin/r2/cleanup-retry", { method: "POST", headers });
+      const data = await res.json().catch(() => ({}));
+      setOrphanActionMessage({
+        ok: Boolean(res.ok && data?.success),
+        message: data?.message || "Cleanup retry finished.",
+      });
+      await fetchOrphanApks();
+    } catch (err: any) {
+      setOrphanActionMessage({ ok: false, message: err?.message || "Cleanup retry failed." });
+    } finally {
+      setIsRetryingCleanup(false);
     }
   };
 
@@ -4088,27 +4217,27 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     </span>
                   </div>
                   <h3 className="text-xl font-black text-slate-900 dark:text-white mt-2">
-                    {r2Analytics?.realtimeActiveVisitors || 1} Active
+                    {(r2Analytics?.realtimeActiveVisitors ?? 0).toLocaleString()} Active
                   </h3>
                 </div>
 
                 <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 flex flex-col justify-between min-h-[110px]">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">R2 Visitors</span>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">Visitors (30 Days)</span>
                     <Users className="h-5 w-5 text-emerald-500" />
                   </div>
                   <h3 className="text-xl font-black text-slate-900 dark:text-white mt-2">
-                    {r2Analytics?.totalVisitors ? r2Analytics.totalVisitors.toLocaleString() : "1,420"}
+                    {(r2Analytics?.totalVisitors ?? 0).toLocaleString()}
                   </h3>
                 </div>
 
                 <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 flex flex-col justify-between min-h-[110px]">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">R2 Page Views</span>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">Page Views (30 Days)</span>
                     <BarChart3 className="h-5 w-5 text-indigo-500" />
                   </div>
                   <h3 className="text-xl font-black text-slate-900 dark:text-white mt-2">
-                    {r2Analytics?.totalPageViews ? r2Analytics.totalPageViews.toLocaleString() : "8,450"}
+                    {(r2Analytics?.totalPageViews ?? 0).toLocaleString()}
                   </h3>
                 </div>
               </div>
@@ -8660,6 +8789,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   { id: "status", label: "Hosted Applications", count: apps.filter(a => a.apkObjectKey || a.storageType === "r2").length },
                   { id: "diagnostics", label: "R2 & Review Diagnostics", count: apps.length },
                   { id: "analytics", label: "Store Analytics", count: r2Analytics?.totalVisitors || 0 },
+                  { id: "orphan-apks", label: "Orphan APK Cleanup", count: orphanApkScan?.summary?.orphanCount || 0 },
+                  { id: "email-diagnostics", label: "Email Diagnostics", count: 0 },
                   { id: "users-migration", label: "User Data & Migration", count: users.length },
                   { id: "recycle-bin", label: "Recycle Bin (Deleted)", count: deletedApps.length },
                   { id: "asset-recovery", label: "R2 Asset Recovery", count: assetRecoveryList.filter(r => r.status === "orphaned_recoverable").length }
@@ -8818,7 +8949,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
                         </span>
                         <span className="text-[10px] font-extrabold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider">
-                          {r2Analytics?.realtimeActiveVisitors || 1} Active Sessions
+                          {r2Analytics?.realtimeActiveVisitors ?? 0} Active Sessions
                         </span>
                       </div>
                       <button
@@ -8840,42 +8971,42 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   {/* KPI Grid */}
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                     <div className="bg-slate-50 dark:bg-slate-800/40 p-5 rounded-2xl border border-slate-100 dark:border-slate-850 space-y-1">
-                      <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider block">Total Visitors</span>
+                      <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider block">Visitors ({r2Analytics?.periodLabel || "Last 30 Days"})</span>
                       <div className="text-xl font-black text-slate-900 dark:text-white">
-                        {r2Analytics?.totalVisitors ? r2Analytics.totalVisitors.toLocaleString() : "1,420"}
+                        {(r2Analytics?.totalVisitors ?? 0).toLocaleString()}
                       </div>
                       <span className="text-[10px] text-slate-400 font-bold block">
-                        {r2Analytics?.uniqueVisitors ? r2Analytics.uniqueVisitors.toLocaleString() : "1,180"} Unique Visitors
+                        {(r2Analytics?.uniqueVisitors ?? 0).toLocaleString()} Unique Visitors
                       </span>
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/40 p-5 rounded-2xl border border-slate-100 dark:border-slate-850 space-y-1">
                       <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider block">Page Views</span>
                       <div className="text-xl font-black text-slate-900 dark:text-white">
-                        {r2Analytics?.totalPageViews ? r2Analytics.totalPageViews.toLocaleString() : "8,450"}
+                        {(r2Analytics?.totalPageViews ?? 0).toLocaleString()}
                       </div>
                       <span className="text-[10px] text-slate-400 font-bold block">
-                        Average 5.9 views / visitor
+                        Average {r2Analytics?.totalVisitors ? ((r2Analytics.totalPageViews || 0) / r2Analytics.totalVisitors).toFixed(1) : "0.0"} views / visitor
                       </span>
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/40 p-5 rounded-2xl border border-slate-100 dark:border-slate-850 space-y-1">
                       <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider block">APK Downloads</span>
                       <div className="text-xl font-black text-slate-900 dark:text-white">
-                        {r2Analytics?.totalAppDownloads ? r2Analytics.totalAppDownloads.toLocaleString() : "3,680"}
+                        {(r2Analytics?.totalAppDownloads ?? 0).toLocaleString()}
                       </div>
                       <span className="text-[10px] text-slate-400 font-bold block">
-                        Conversion: {r2Analytics?.totalVisitors ? Math.round(((r2Analytics.totalAppDownloads || 0) / r2Analytics.totalVisitors) * 100) : "25"}%
+                        Conversion: {r2Analytics?.conversionRate ?? 0}%
                       </span>
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/40 p-5 rounded-2xl border border-slate-100 dark:border-slate-850 space-y-1">
                       <span className="text-[9px] font-black text-slate-400 uppercase tracking-wider block">Storage Used (R2)</span>
                       <div className="text-sm font-black text-slate-900 dark:text-white truncate">
-                        {r2Analytics?.storageStats?.totalSizeFormatted || "120.00 MB"}
+                        {r2Analytics?.r2StorageStats?.totalSizeFormatted || r2Analytics?.storageStats?.totalSizeFormatted || r2Status?.totalSizeFormatted || "0 B"}
                       </div>
                       <span className="text-[10px] text-indigo-500 font-bold block">
-                        {r2Analytics?.storageStats?.totalObjects || "18"} Total Files Stored
+                        {(r2Analytics?.r2StorageStats?.totalObjects ?? r2Analytics?.storageStats?.totalObjects ?? r2Status?.totalObjects ?? 0).toLocaleString()} Total Files Stored
                       </span>
                     </div>
                   </div>
@@ -8886,36 +9017,21 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4">
                       <h5 className="text-xs font-black text-slate-850 dark:text-slate-100 uppercase tracking-wider">Device & Platforms</h5>
                       <div className="space-y-3 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                        {/* Devices */}
-                        <div className="space-y-1">
-                          <div className="flex justify-between">
-                            <span>Mobile (Android / iOS)</span>
-                            <span className="font-extrabold text-slate-950 dark:text-white">72%</span>
-                          </div>
-                          <div className="h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-500 rounded-full" style={{ width: "72%" }} />
-                          </div>
-                        </div>
-                        {/* Desktop */}
-                        <div className="space-y-1">
-                          <div className="flex justify-between">
-                            <span>Desktop (Windows / Mac)</span>
-                            <span className="font-extrabold text-slate-950 dark:text-white">25%</span>
-                          </div>
-                          <div className="h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-500 rounded-full" style={{ width: "25%" }} />
-                          </div>
-                        </div>
-                        {/* Other */}
-                        <div className="space-y-1">
-                          <div className="flex justify-between">
-                            <span>Tablets / Other</span>
-                            <span className="font-extrabold text-slate-950 dark:text-white">3%</span>
-                          </div>
-                          <div className="h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-500 rounded-full" style={{ width: "3%" }} />
-                          </div>
-                        </div>
+                        {(r2Analytics?.deviceBreakdown && r2Analytics.deviceBreakdown.length > 0) ? (
+                          r2Analytics.deviceBreakdown.slice(0, 4).map((dev: any, idx: number) => (
+                            <div key={idx} className="space-y-1">
+                              <div className="flex justify-between">
+                                <span>{dev.device}</span>
+                                <span className="font-extrabold text-slate-950 dark:text-white">{dev.percentage}% ({dev.count})</span>
+                              </div>
+                              <div className="h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                                <div className="h-full bg-indigo-500 rounded-full" style={{ width: `${Math.min(dev.percentage || 0, 100)}%` }} />
+                              </div>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="py-6 text-center text-slate-400">No device telemetry recorded for this window yet.</div>
+                        )}
                       </div>
                     </div>
 
@@ -8923,18 +9039,16 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-4">
                       <h5 className="text-xs font-black text-slate-850 dark:text-slate-100 uppercase tracking-wider">Geographic Reach</h5>
                       <div className="space-y-2 text-xs">
-                        {[
-                          { country: "🇳🇬 Nigeria", percentage: 48 },
-                          { country: "🇺🇸 United States", percentage: 22 },
-                          { country: "🇬🇧 United Kingdom", percentage: 12 },
-                          { country: "🇨🇦 Canada", percentage: 8 },
-                          { country: "🌍 Other Regions", percentage: 10 }
-                        ].map((item, index) => (
-                          <div key={index} className="flex items-center justify-between border-b border-slate-50 dark:border-slate-850/50 pb-1.5 last:border-b-0">
-                            <span className="font-semibold text-slate-600 dark:text-slate-400">{item.country}</span>
-                            <span className="font-extrabold text-slate-950 dark:text-white">{item.percentage}%</span>
-                          </div>
-                        ))}
+                        {(r2Analytics?.topCountries && r2Analytics.topCountries.length > 0) ? (
+                          r2Analytics.topCountries.slice(0, 5).map((item: any, index: number) => (
+                            <div key={index} className="flex items-center justify-between border-b border-slate-50 dark:border-slate-850/50 pb-1.5 last:border-b-0">
+                              <span className="font-semibold text-slate-600 dark:text-slate-400">{item.country}</span>
+                              <span className="font-extrabold text-slate-950 dark:text-white">{item.percentage}% ({item.count})</span>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="py-6 text-center text-slate-400">No country traffic recorded yet.</div>
+                        )}
                       </div>
                     </div>
 
@@ -8945,20 +9059,20 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <div className="space-y-1">
                           <span className="text-[10px] text-slate-400 font-bold block uppercase">Estimated Outbound Bandwidth</span>
                           <span className="text-lg font-black text-slate-900 dark:text-white">
-                            {r2Analytics?.storageStats?.estimatedBandwidthFormatted || "500.00 MB"}
+                            {r2Analytics?.r2StorageStats?.estimatedBandwidthFormatted || r2Analytics?.storageStats?.estimatedBandwidthFormatted || "0 B"}
                           </span>
                         </div>
                         <div className="grid grid-cols-2 gap-2">
                           <div className="bg-slate-50 dark:bg-slate-800/30 p-3 rounded-xl border border-slate-100/50 dark:border-slate-800/50">
                             <span className="text-[9px] text-slate-400 block uppercase">APK Count</span>
                             <span className="text-sm font-extrabold text-slate-900 dark:text-white">
-                              {r2Analytics?.storageStats?.apksCount || "5"} Apps
+                              {(r2Analytics?.r2StorageStats?.apksCount ?? r2Analytics?.storageStats?.apksCount ?? r2Status?.totalApks ?? 0).toLocaleString()} APKs
                             </span>
                           </div>
                           <div className="bg-slate-50 dark:bg-slate-800/30 p-3 rounded-xl border border-slate-100/50 dark:border-slate-800/50">
                             <span className="text-[9px] text-slate-400 block uppercase">Media Assets</span>
                             <span className="text-sm font-extrabold text-slate-900 dark:text-white">
-                              {r2Analytics?.storageStats?.mediaCount || "13"} Assets
+                              {(r2Analytics?.r2StorageStats?.mediaCount ?? r2Analytics?.storageStats?.mediaCount ?? 0).toLocaleString()} Assets
                             </span>
                           </div>
                         </div>
@@ -8981,29 +9095,38 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-50 dark:divide-slate-800/50 font-medium">
-                          {apps.slice(0, 5).map((app, idx) => {
-                            const views = r2Analytics?.appPageViews?.[app.id] || (1240 - idx * 220);
-                            const dls = r2Analytics?.appDownloads?.[app.id] || app.downloadsCount || (820 - idx * 150);
-                            const ratio = views > 0 ? Math.round((dls / views) * 100) : 0;
-                            return (
-                              <tr key={app.id} className="text-slate-700 dark:text-slate-300">
-                                <td className="py-2.5 font-bold flex items-center gap-2">
-                                  <img
-                                    src={app.icon || app.iconUrl}
-                                    alt={app.name}
-                                    className="h-6 w-6 rounded-lg object-cover"
-                                  />
-                                  {app.name}
-                                </td>
-                                <td className="py-2.5 font-mono">{views.toLocaleString()} views</td>
-                                <td className="py-2.5 font-mono font-bold text-slate-900 dark:text-white">{dls.toLocaleString()} dls</td>
-                                <td className="py-2.5 text-slate-400">{app.apkFileSize || app.apkSize || "23 MB"}</td>
-                                <td className="py-2.5 text-right font-bold text-indigo-600 dark:text-indigo-400">
-                                  {ratio}%
-                                </td>
-                              </tr>
-                            );
-                          })}
+                          {(r2Analytics?.mostDownloadedApps && r2Analytics.mostDownloadedApps.length > 0) ? (
+                            r2Analytics.mostDownloadedApps.slice(0, 8).map((row: any) => {
+                              const matchedApp = apps.find((a) => a.id === row.appId);
+                              const dls = Number(row.downloads || 0);
+                              const views = Number(r2Analytics?.appPageViews?.[row.appId] || 0);
+                              const ratio = views > 0 ? Math.round((dls / views) * 100) : 0;
+                              return (
+                                <tr key={row.appId} className="text-slate-700 dark:text-slate-300">
+                                  <td className="py-2.5 font-bold flex items-center gap-2">
+                                    {matchedApp?.icon || matchedApp?.iconUrl ? (
+                                      <img src={matchedApp.icon || matchedApp.iconUrl} alt={row.appName} className="h-6 w-6 rounded-lg object-cover" />
+                                    ) : (
+                                      <div className="h-6 w-6 rounded-lg bg-slate-100 dark:bg-slate-800" />
+                                    )}
+                                    {row.appName || matchedApp?.name || row.appId}
+                                  </td>
+                                  <td className="py-2.5 font-mono">{views.toLocaleString()} views</td>
+                                  <td className="py-2.5 font-mono font-bold text-slate-900 dark:text-white">{dls.toLocaleString()} dls</td>
+                                  <td className="py-2.5 text-slate-400">{matchedApp?.apkFileSize || matchedApp?.apkSize || "—"}</td>
+                                  <td className="py-2.5 text-right font-bold text-indigo-600 dark:text-indigo-400">
+                                    {ratio}%
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          ) : (
+                            <tr>
+                              <td colSpan={5} className="py-8 text-center text-slate-400">
+                                No application download events recorded for this period yet.
+                              </td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>
@@ -9678,6 +9801,461 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       </table>
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* R2 SUB-TAB: EMAIL SERVICE DIAGNOSTICS */}
+              {r2SubTab === "email-diagnostics" && (
+                <div className="space-y-6 animate-fade-in" id="r2-email-diagnostics-view">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+                    <div>
+                      <h4 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-widest flex items-center gap-2">
+                        <Mail className="h-4 w-4 text-indigo-500" />
+                        Resend Email Infrastructure & Worker Secret Diagnostics
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        Inspect active Cloudflare Worker / Server secret bindings, sender domain verification, delivery telemetry, and send live test emails.
+                      </p>
+                    </div>
+                    <button
+                      onClick={fetchEmailDiagnostics}
+                      disabled={isLoadingEmailDiagnostics}
+                      className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isLoadingEmailDiagnostics ? "animate-spin" : ""}`} />
+                      Refresh Diagnostics
+                    </button>
+                  </div>
+
+                  {/* Status Summary Grid */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-1.5">
+                      <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">API Key Status</span>
+                      <div className="flex items-center gap-2">
+                        {emailDiagnostics?.resendApiKeyConfigured ? (
+                          <span className="px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-xs font-black">
+                            CONFIGURED
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-1 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-xs font-black">
+                            {emailDiagnostics ? "NOT CONFIGURED" : "CHECKING..."}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 font-mono">
+                        Binding: {emailDiagnostics?.bindingSource || "—"}
+                      </p>
+                    </div>
+
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-1.5">
+                      <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">Sender Address</span>
+                      <div className="text-xs font-mono font-bold text-slate-900 dark:text-white truncate">
+                        {emailDiagnostics?.resendFromEmail || "—"}
+                      </div>
+                      <p className={`text-[11px] font-bold ${emailDiagnostics?.senderDomainValid ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600"}`}>
+                        {emailDiagnostics?.senderDomainValid ? "✓ Verified custom sender domain" : "Check verified sender domain"}
+                      </p>
+                    </div>
+
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-1.5">
+                      <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">Runtime Environment</span>
+                      <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5">
+                        <Server className="h-3.5 w-3.5" />
+                        {emailDiagnostics?.workerEnvironment || "Cloudflare Worker / Express"}
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Secret values are strictly masked on server
+                      </p>
+                    </div>
+                  </div>
+
+                  {emailDiagnostics?.configError && (
+                    <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">Configuration Alert ({emailDiagnostics.errorCode || "CONFIG_ERROR"})</div>
+                        <div>{emailDiagnostics.configError}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Binding Presence Checks (Boolean flags only, no raw secrets) */}
+                  {emailDiagnostics?.bindingsPresent && (
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/30 border border-slate-100 dark:border-slate-800 space-y-2">
+                      <div className="text-[10px] font-black text-slate-400 uppercase tracking-wider">Detected Secret / Environment Bindings</div>
+                      <div className="flex flex-wrap gap-2">
+                        {Object.entries(emailDiagnostics.bindingsPresent).map(([keyName, present]) => (
+                          <span
+                            key={keyName}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold ${
+                              present
+                                ? "bg-emerald-100/80 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
+                                : "bg-slate-200/70 dark:bg-slate-800 text-slate-500"
+                            }`}
+                          >
+                            {keyName}: {present ? "Present" : "Missing"}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Last Success / Error + Send Test Email */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-3">
+                      <div className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">Recent Health Signals</div>
+                      <div className="space-y-2 text-xs">
+                        <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/40">
+                          <div className="font-bold text-emerald-700 dark:text-emerald-300">Last Successful Delivery</div>
+                          {emailDiagnostics?.lastSuccessfulEmail ? (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-1">
+                              To: <span className="font-mono">{emailDiagnostics.lastSuccessfulEmail.recipient}</span> •{" "}
+                              {new Date(emailDiagnostics.lastSuccessfulEmail.sentAt).toLocaleString()}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400 mt-1">No sent emails logged yet.</div>
+                          )}
+                        </div>
+                        <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/20 border border-rose-100 dark:border-rose-900/40">
+                          <div className="font-bold text-rose-700 dark:text-rose-300">Last Error</div>
+                          {emailDiagnostics?.lastEmailError ? (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-1">
+                              {emailDiagnostics.lastEmailError.error} ({new Date(emailDiagnostics.lastEmailError.sentAt).toLocaleString()})
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400 mt-1">No recent email errors.</div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleSendTestEmail} className="p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-3">
+                      <div className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">Send Live Test Email</div>
+                      <p className="text-[11px] text-slate-500">
+                        Verify live Resend delivery directly from the active Cloudflare Worker / server runtime.
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="email"
+                          value={testEmailRecipient || userEmail}
+                          onChange={(e) => setTestEmailRecipient(e.target.value)}
+                          placeholder="Enter recipient email..."
+                          className="flex-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isSendingTestEmail}
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {isSendingTestEmail ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                          Send Test Email
+                        </button>
+                      </div>
+                      {testEmailResult && (
+                        <div className={`p-2.5 rounded-xl text-xs font-semibold ${testEmailResult.ok ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300" : "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300"}`}>
+                          {testEmailResult.message}
+                        </div>
+                      )}
+                    </form>
+                  </div>
+
+                  {/* Recent Email Logs Table */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+                    <h5 className="text-xs font-black text-slate-900 dark:text-white uppercase tracking-wider">Recent Email Delivery Logs (D1 email_logs)</h5>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs min-w-[700px]">
+                        <thead>
+                          <tr className="border-b border-slate-100 dark:border-slate-800 text-slate-400 font-bold">
+                            <th className="py-2 px-2">Type</th>
+                            <th className="py-2 px-2">Recipient</th>
+                            <th className="py-2 px-2">Subject</th>
+                            <th className="py-2 px-2">Status</th>
+                            <th className="py-2 px-2">Runtime</th>
+                            <th className="py-2 px-2 text-right">Time</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-50 dark:divide-slate-800/50">
+                          {(emailDiagnostics?.recentLogs || []).map((log: any) => (
+                            <tr key={log.id} className="text-slate-700 dark:text-slate-300">
+                              <td className="py-2 px-2 font-mono text-[11px]">{log.email_type}</td>
+                              <td className="py-2 px-2 font-mono text-[11px]">{log.recipient_email}</td>
+                              <td className="py-2 px-2 truncate max-w-[220px]" title={log.subject}>{log.subject}</td>
+                              <td className="py-2 px-2">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${log.status === "Sent" ? "bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300" : "bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"}`}>
+                                  {log.status}
+                                </span>
+                                {log.error_message && (
+                                  <div className="text-[10px] text-rose-500 mt-0.5 truncate max-w-[200px]" title={log.error_message}>
+                                    {log.error_message}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-2 text-[11px] text-slate-500">{log.runtime || "worker"} ({log.binding_source || "env"})</td>
+                              <td className="py-2 px-2 text-right text-[10px] text-slate-400 whitespace-nowrap">
+                                {log.created_at ? new Date(log.created_at).toLocaleString() : "—"}
+                              </td>
+                            </tr>
+                          ))}
+                          {(!emailDiagnostics?.recentLogs || emailDiagnostics.recentLogs.length === 0) && (
+                            <tr>
+                              <td colSpan={6} className="py-8 text-center text-slate-400">
+                                No email logs recorded yet. Send a test email or trigger an OTP/fraud reply to inspect live logs.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* R2 SUB-TAB: ORPHAN APK CLEANUP & RETRY QUEUE */}
+              {r2SubTab === "orphan-apks" && (
+                <div className="space-y-6 animate-fade-in" id="r2-orphan-apks-view">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+                    <div>
+                      <h4 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-widest flex items-center gap-2">
+                        <Trash2 className="h-4 w-4 text-rose-500" />
+                        Cloudflare R2 Orphan APK Manager &amp; Cleanup Retry Queue
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        Safely audit R2 APK files. Active releases, version histories, backups, and ambiguous APKs are strictly protected from accidental deletion.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={fetchOrphanApks}
+                        disabled={isLoadingOrphanScan}
+                        className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${isLoadingOrphanScan ? "animate-spin" : ""}`} />
+                        Scan Orphan APKs
+                      </button>
+                      {(orphanApkScan?.pendingRetries?.length || 0) > 0 && (
+                        <button
+                          onClick={handleRetryCleanupQueue}
+                          disabled={isRetryingCleanup}
+                          className="px-3.5 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {isRetryingCleanup ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                          Retry Failed Deletes ({orphanApkScan.pendingRetries.length})
+                        </button>
+                      )}
+                      {selectedOrphanKeys.length > 0 && (
+                        <button
+                          onClick={() => setShowOrphanConfirmModal(true)}
+                          className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete Selected ({selectedOrphanKeys.length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {orphanActionMessage && (
+                    <div className={`p-3.5 rounded-2xl text-xs font-semibold flex items-center justify-between ${orphanActionMessage.ok ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/40" : "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900/40"}`}>
+                      <span>{orphanActionMessage.message}</span>
+                      <button onClick={() => setOrphanActionMessage(null)} className="cursor-pointer"><X className="h-4 w-4" /></button>
+                    </div>
+                  )}
+
+                  {/* Summary Metrics */}
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-800">
+                      <span className="text-[10px] font-black text-slate-400 uppercase block">Total APKs Scanned</span>
+                      <div className="text-xl font-black text-slate-900 dark:text-white mt-1">{orphanApkScan?.summary?.totalApksScanned ?? 0}</div>
+                      <span className="text-[10px] text-slate-500">{orphanApkScan?.summary?.totalSizeFormatted || "0 B"}</span>
+                    </div>
+                    <div className="bg-rose-50/70 dark:bg-rose-950/20 p-4 rounded-2xl border border-rose-100 dark:border-rose-900/40">
+                      <span className="text-[10px] font-black text-rose-600 dark:text-rose-400 uppercase block">Safe Orphan APKs</span>
+                      <div className="text-xl font-black text-rose-700 dark:text-rose-300 mt-1">{orphanApkScan?.summary?.orphanCount ?? 0}</div>
+                      <span className="text-[10px] text-rose-600/80">{orphanApkScan?.summary?.orphanSizeFormatted || "0 B"} reclaimable</span>
+                    </div>
+                    <div className="bg-emerald-50/70 dark:bg-emerald-950/20 p-4 rounded-2xl border border-emerald-100 dark:border-emerald-900/40">
+                      <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase block">Protected Active</span>
+                      <div className="text-xl font-black text-emerald-700 dark:text-emerald-300 mt-1">{orphanApkScan?.summary?.activeCount ?? 0}</div>
+                      <span className="text-[10px] text-emerald-600/80">Locked &amp; preserved</span>
+                    </div>
+                    <div className="bg-amber-50/70 dark:bg-amber-950/20 p-4 rounded-2xl border border-amber-100 dark:border-amber-900/40">
+                      <span className="text-[10px] font-black text-amber-600 dark:text-amber-400 uppercase block">Ambiguous (Protected)</span>
+                      <div className="text-xl font-black text-amber-700 dark:text-amber-300 mt-1">{orphanApkScan?.summary?.ambiguousCount ?? 0}</div>
+                      <span className="text-[10px] text-amber-600/80">Locked for safety</span>
+                    </div>
+                    <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-800">
+                      <span className="text-[10px] font-black text-slate-400 uppercase block">Retry Queue</span>
+                      <div className="text-xl font-black text-slate-900 dark:text-white mt-1">{orphanApkScan?.summary?.pendingRetryCount ?? 0}</div>
+                      <span className="text-[10px] text-slate-500">Pending R2 cleanup</span>
+                    </div>
+                  </div>
+
+                  {/* Filter & Select Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { id: "all", label: "All APKs" },
+                        { id: "orphan", label: "Safe Orphans Only" },
+                        { id: "active", label: "Protected Active" },
+                        { id: "ambiguous", label: "Ambiguous" },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          onClick={() => setOrphanFilter(f.id as any)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                            orphanFilter === f.id
+                              ? "bg-indigo-600 text-white"
+                              : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      onClick={() => {
+                        const safeKeys = (orphanApkScan?.items || [])
+                          .filter((item: any) => item.safeToDelete)
+                          .map((item: any) => item.key);
+                        setSelectedOrphanKeys(
+                          selectedOrphanKeys.length === safeKeys.length ? [] : safeKeys
+                        );
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      Toggle All Safe Orphans
+                    </button>
+                  </div>
+
+                  {/* Orphan APK Table */}
+                  <div className="overflow-x-auto border border-slate-100 dark:border-slate-800 rounded-2xl">
+                    <table className="w-full text-left border-collapse text-xs min-w-[820px]">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/50 text-slate-400 font-bold border-b border-slate-100 dark:border-slate-800">
+                          <th className="py-3 px-3 w-10">Select</th>
+                          <th className="py-3 px-3">R2 Object Key</th>
+                          <th className="py-3 px-3">App ID</th>
+                          <th className="py-3 px-3">Size</th>
+                          <th className="py-3 px-3">Status</th>
+                          <th className="py-3 px-3">Safety Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-50 dark:divide-slate-800/50">
+                        {(orphanApkScan?.items || [])
+                          .filter((item: any) => {
+                            if (orphanFilter === "orphan") return item.safeToDelete;
+                            if (orphanFilter === "active") return item.classification === "active";
+                            if (orphanFilter === "ambiguous") return item.classification === "ambiguous";
+                            return true;
+                          })
+                          .map((item: any) => {
+                            const checked = selectedOrphanKeys.includes(item.key);
+                            return (
+                              <tr key={item.key} className="text-slate-700 dark:text-slate-300">
+                                <td className="py-2.5 px-3">
+                                  {item.safeToDelete ? (
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setSelectedOrphanKeys((prev) =>
+                                          checked ? prev.filter((k) => k !== item.key) : [...prev, item.key]
+                                        )
+                                      }
+                                      className="h-4 w-4 accent-rose-600 cursor-pointer"
+                                    />
+                                  ) : (
+                                    <span title="Protected from deletion"><Lock className="h-3.5 w-3.5 text-emerald-500" /></span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-[11px] truncate max-w-[280px]" title={item.key}>
+                                  {item.key}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-[11px]">{item.appId || "—"}</td>
+                                <td className="py-2.5 px-3 whitespace-nowrap">{formatBytes(item.sizeBytes || 0)}</td>
+                                <td className="py-2.5 px-3">
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                      item.safeToDelete
+                                        ? "bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300"
+                                        : item.classification === "active"
+                                        ? "bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300"
+                                    }`}
+                                  >
+                                    {item.classification}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-[11px] text-slate-500">{item.reason}</td>
+                              </tr>
+                            );
+                          })}
+                        {(!orphanApkScan?.items || orphanApkScan.items.length === 0) && (
+                          <tr>
+                            <td colSpan={6} className="py-10 text-center text-slate-400">
+                              {isLoadingOrphanScan ? "Scanning Cloudflare R2 bucket..." : "Click 'Scan Orphan APKs' to audit R2 storage."}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Audit Logs */}
+                  {orphanApkScan?.auditLogs && orphanApkScan.auditLogs.length > 0 && (
+                    <div className="bg-slate-50 dark:bg-slate-800/30 border border-slate-100 dark:border-slate-800 rounded-2xl p-4 space-y-2">
+                      <div className="text-xs font-black text-slate-800 dark:text-slate-200 uppercase tracking-wider">Recent R2 Cleanup Audit Logs</div>
+                      <div className="space-y-1.5 max-h-52 overflow-y-auto text-[11px]">
+                        {orphanApkScan.auditLogs.slice(0, 15).map((log: any) => (
+                          <div key={log.id} className="flex items-center justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/60 last:border-b-0">
+                            <div className="truncate font-mono text-slate-700 dark:text-slate-300">
+                              <span className="font-bold text-indigo-600 dark:text-indigo-400">[{log.action}]</span> {log.r2_key}
+                            </div>
+                            <div className="text-slate-400 whitespace-nowrap shrink-0">
+                              {log.created_at ? new Date(log.created_at).toLocaleString() : "—"}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline React Confirmation Modal */}
+                  {showOrphanConfirmModal && (
+                    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+                      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+                        <div className="flex items-center gap-2 text-rose-600 font-black text-sm">
+                          <AlertTriangle className="h-5 w-5" />
+                          Confirm Permanent Orphan APK Deletion
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                          You are about to permanently delete <strong>{selectedOrphanKeys.length}</strong> unreferenced orphan APK object(s) from Cloudflare R2. Active apps, versions, and backups remain locked and untouched.
+                        </p>
+                        <div className="max-h-36 overflow-y-auto bg-slate-50 dark:bg-slate-800/50 rounded-xl p-2.5 text-[11px] font-mono text-slate-600 dark:text-slate-300 space-y-1">
+                          {selectedOrphanKeys.map((k) => (
+                            <div key={k} className="truncate">{k}</div>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-end gap-2 pt-2">
+                          <button
+                            onClick={() => setShowOrphanConfirmModal(false)}
+                            disabled={isDeletingOrphans}
+                            className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            onClick={handleDeleteSelectedOrphans}
+                            disabled={isDeletingOrphans}
+                            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {isDeletingOrphans ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                            Permanently Delete
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

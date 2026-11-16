@@ -76,6 +76,25 @@ import {
   hasUserPermission,
   type CanonicalRole
 } from "./src/lib/permissions";
+import {
+  EMAIL_REGEX,
+  resolveResendConfig,
+  sendResendEmail,
+  buildTransactionalEmailHtml,
+} from "./src/lib/emailService";
+import {
+  LAGOS_TIMEZONE,
+  getLagosDateString,
+  resolveLagosDateRange,
+} from "./src/lib/lagosTime";
+import {
+  cleanR2ObjectKey,
+  collectAppOwnedR2Keys,
+  buildAppR2Prefixes,
+  buildProtectedR2KeySet,
+  classifyR2ApkObject,
+  extractAppFolderIdFromKey,
+} from "./src/lib/r2KeyUtils";
 
 const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
   ALL_PERMISSIONS.flatMap((p) => [
@@ -5650,6 +5669,50 @@ async function startServer() {
         status, nowIso, nowIso
       ]);
 
+      // Best-effort non-blocking confirmation email to reporter
+      const cleanEmail = email.toLowerCase();
+      if (cleanEmail && EMAIL_REGEX.test(cleanEmail)) {
+        const resendConfig = resolveResendConfig(process.env as any, "Express / Node Server");
+        if (resendConfig.status === "CONFIGURED" && resendConfig.senderDomainValid) {
+          const ackSubject = `Fraud Report Received: ${appName || appId} (${id})`;
+          const ackBody = `Hello ${reporterName || "there"},\n\nWe have received your Trust & Safety report for "${appName || appId}".\n\nReport ID: ${id}\nReason: ${reason}\nStatus: ${status}\n\nOur moderation team will review your report and follow up with you shortly.`;
+          const ackHtml = buildTransactionalEmailHtml({
+            title: "Tonygists App Store — Trust & Safety",
+            subtitle: `Report ID: ${id} • Application: ${appName || appId}`,
+            bodyText: ackBody,
+            footerText: "Tonygists Store Moderation Team • Automated Report Confirmation",
+          });
+          sendResendEmail({
+            config: resendConfig,
+            to: cleanEmail,
+            subject: ackSubject,
+            text: ackBody,
+            html: ackHtml,
+          })
+            .then(async (sendRes) => {
+              await executeD1Sql(
+                `INSERT INTO email_logs (id, email_type, recipient_email, sender_email, subject, status, resend_email_id, error_message, runtime, binding_source, metadata_json, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+                  "fraud_report_ack",
+                  cleanEmail,
+                  resendConfig.senderAddress,
+                  ackSubject,
+                  sendRes.ok ? "Sent" : "Failed",
+                  sendRes.resendEmailId,
+                  sendRes.errorMessage || null,
+                  "express",
+                  resendConfig.secretBindingSource,
+                  JSON.stringify({ reportId: id, appId }),
+                  new Date().toISOString(),
+                ]
+              ).catch(() => {});
+            })
+            .catch(() => {});
+        }
+      }
+
       return res.json({
         success: true,
         ...formatExpressFraudReportRow({
@@ -5695,8 +5758,7 @@ async function startServer() {
     }
     const report = formatExpressFraudReportRow(reportRow)!;
     const reportEmail = String(report.email || "").trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!reportEmail || !emailRegex.test(reportEmail)) {
+    if (!reportEmail || !EMAIL_REGEX.test(reportEmail)) {
       return res.status(400).json({ success: false, message: "This fraud report does not contain a valid reporter email address." });
     }
 
@@ -5717,87 +5779,47 @@ async function startServer() {
       return res.status(400).json({ success: false, message: "Please enter a valid message body (1-10,000 characters)." });
     }
 
-    const resendApiKey = String(process.env.RESEND_API_KEY || "").trim();
-    const resendFromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
-    if (!resendApiKey) {
+    const resendConfig = resolveResendConfig(process.env as any, "Express / Node Server");
+    if (resendConfig.status !== "CONFIGURED" || !resendConfig.senderDomainValid) {
+      const errCode = !resendConfig.hasKey
+        ? "RESEND_SECRET_NOT_BOUND"
+        : !resendConfig.keyFormatValid
+        ? "INVALID_API_KEY_FORMAT"
+        : "UNVERIFIED_SENDER_DOMAIN";
+      const errMsg = !resendConfig.hasKey
+        ? "Email service is not configured. Missing RESEND_API_KEY."
+        : !resendConfig.keyFormatValid
+        ? "RESEND_API_KEY is present but invalid (must start with 're_')."
+        : `RESEND_FROM_EMAIL ("${resendConfig.senderAddress}") must use your verified Resend domain.`;
       return res.status(500).json({
         success: false,
-        message: "Email service is not configured. Missing RESEND_API_KEY environment secret."
+        code: errCode,
+        message: errMsg,
       });
     }
-
-    const fromAngle = resendFromEmail.match(/<([^>]+)>/);
-    const extractedFrom = (fromAngle ? fromAngle[1] : resendFromEmail).trim().toLowerCase();
-    if (!emailRegex.test(extractedFrom)) {
-      return res.status(500).json({ success: false, message: "Invalid RESEND_FROM_EMAIL format configured on server." });
-    }
-    if (/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractedFrom)) {
-      return res.status(500).json({
-        success: false,
-        message: "RESEND_FROM_EMAIL must use your verified Resend sending domain rather than a personal webmail address."
-      });
-    }
-
-    const escapeHtmlStr = (s: string) => s
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
 
     const nowIso = new Date().toISOString();
     const emailLogId = `fmail_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-    const safeHtml = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; color: #0f172a;">
-        <div style="border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px;">
-          <h2 style="margin: 0; font-size: 18px; color: #1e293b;">Tonygists App Store &mdash; Trust &amp; Safety</h2>
-          <p style="margin: 6px 0 0; font-size: 12px; color: #64748b;">
-            Report ID: <strong>${escapeHtmlStr(report.id)}</strong> &bull; Application: <strong>${escapeHtmlStr(report.app_name || report.app_id)}</strong>
-          </p>
-        </div>
-        <div style="font-size: 14px; line-height: 1.65; color: #1e293b; white-space: pre-wrap;">${escapeHtmlStr(cleanMessage)}</div>
-        <div style="margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-          Tonygists Store Moderation Team &bull; Replies to this email help our security team follow up on your report.
-        </div>
-      </div>
-    `.trim();
+    const safeHtml = buildTransactionalEmailHtml({
+      title: "Tonygists App Store — Trust & Safety",
+      subtitle: `Report ID: ${report.id} • Application: ${report.app_name || report.app_id}`,
+      bodyText: cleanMessage,
+      footerText: "Tonygists Store Moderation Team • Replies to this email help our security team follow up on your report.",
+    });
 
-    let emailStatus: "Sent" | "Failed" = "Failed";
-    let resendEmailId: string | null = null;
-    let errorMessage: string | null = null;
-    let httpStatus = 200;
+    const sendRes = await sendResendEmail({
+      config: resendConfig,
+      to: reportEmail,
+      subject: cleanSubject,
+      text: cleanMessage,
+      html: safeHtml,
+      replyTo: authResult.email || resendConfig.senderAddress,
+    });
 
-    try {
-      const resendRes = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${resendApiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from: resendFromEmail,
-          to: [reportEmail],
-          subject: cleanSubject,
-          text: cleanMessage,
-          html: safeHtml
-        })
-      });
-      const resText = await resendRes.text();
-      let resJson: any = {};
-      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
-      if (resendRes.ok && resJson?.id) {
-        emailStatus = "Sent";
-        resendEmailId = String(resJson.id);
-      } else {
-        emailStatus = "Failed";
-        errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend returned HTTP ${resendRes.status}`);
-        httpStatus = resendRes.status >= 400 && resendRes.status < 500 ? resendRes.status : 502;
-      }
-    } catch (netErr: any) {
-      emailStatus = "Failed";
-      errorMessage = netErr?.message || "Failed to reach Resend email service.";
-      httpStatus = 502;
-    }
+    const emailStatus: "Sent" | "Failed" = sendRes.ok ? "Sent" : "Failed";
+    const resendEmailId = sendRes.resendEmailId;
+    const errorMessage = sendRes.errorMessage || null;
+    const httpStatus = sendRes.ok ? 200 : sendRes.httpStatus;
 
     await executeD1Sql(`
       INSERT INTO fraud_report_emails (
@@ -5809,7 +5831,7 @@ async function startServer() {
       report.id,
       report.app_id || "",
       reportEmail,
-      extractedFrom,
+      resendConfig.senderAddress,
       cleanSubject,
       cleanMessage,
       emailStatus,
@@ -5820,12 +5842,34 @@ async function startServer() {
       nowIso
     ]).catch(() => {});
 
+    await executeD1Sql(`
+      INSERT INTO email_logs (
+        id, email_type, recipient_email, sender_email, subject, status,
+        resend_email_id, error_message, runtime, binding_source, admin_id, admin_email, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+      "fraud_report_reply",
+      reportEmail,
+      resendConfig.senderAddress,
+      cleanSubject,
+      emailStatus,
+      resendEmailId,
+      errorMessage,
+      "express",
+      resendConfig.secretBindingSource,
+      authResult.uid,
+      authResult.email,
+      JSON.stringify({ reportId: report.id, appId: report.app_id || "" }),
+      nowIso,
+    ]).catch(() => {});
+
     const emailRecord = {
       id: emailLogId,
       report_id: report.id,
       app_id: report.app_id || "",
       recipient_email: reportEmail,
-      sender_email: extractedFrom,
+      sender_email: resendConfig.senderAddress,
       subject: cleanSubject,
       message: cleanMessage,
       status: emailStatus,
@@ -5839,42 +5883,111 @@ async function startServer() {
     if (emailStatus !== "Sent") {
       return res.status(httpStatus).json({
         success: false,
+        code: sendRes.errorCode,
         message: errorMessage || "Failed to send email via Resend.",
         emailRecord
       });
     }
+
+    return res.json({
+      success: true,
+      message: `Email sent to ${reportEmail}.`,
+      emailRecord
+    });
+  });
 
   app.get("/api/admin/email/diagnostics", async (req, res) => {
     const authResult = await authenticateExpressAdmin(req);
     if (!authResult.ok && "status" in authResult) {
       return res.status(authResult.status).json({ success: false, message: authResult.message });
     }
-    const apiKey = String(process.env.RESEND_API_KEY || "").trim();
-    const fromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
-    const isConfigured = Boolean(apiKey && apiKey.startsWith("re_"));
+    const resendConfig = resolveResendConfig(process.env as any);
 
     let lastSuccess: any = null;
     let lastError: any = null;
+    let recentLogs: any[] = [];
     try {
-      const succRows = await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []);
-      lastSuccess = succRows?.[0] || null;
-      const errRows = await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []);
-      lastError = errRows?.[0] || null;
+      const logRows = await executeD1Sql(
+        "SELECT id, email_type, recipient_email, sender_email, subject, status, resend_email_id, error_message, runtime, binding_source, created_at FROM email_logs ORDER BY created_at DESC LIMIT 15",
+        []
+      ).catch(() => []);
+      recentLogs = Array.isArray(logRows) ? logRows : [];
+
+      const succLogs = recentLogs.find((r: any) => r.status === "Sent");
+      const errLogs = recentLogs.find((r: any) => r.status !== "Sent");
+      const succFraud = !succLogs
+        ? (await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []))?.[0]
+        : null;
+      const errFraud = !errLogs
+        ? (await executeD1Sql("SELECT * FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1", []).catch(() => []))?.[0]
+        : null;
+
+      if (succLogs) {
+        lastSuccess = {
+          sentAt: succLogs.created_at,
+          recipient: succLogs.recipient_email,
+          subject: succLogs.subject,
+          emailType: succLogs.email_type,
+        };
+      } else if (succFraud) {
+        lastSuccess = {
+          sentAt: succFraud.sent_at,
+          recipient: succFraud.recipient_email,
+          subject: succFraud.subject,
+          emailType: "fraud_report_reply",
+        };
+      }
+
+      if (errLogs) {
+        lastError = {
+          sentAt: errLogs.created_at,
+          error: errLogs.error_message,
+          recipient: errLogs.recipient_email,
+          emailType: errLogs.email_type,
+        };
+      } else if (errFraud) {
+        lastError = {
+          sentAt: errFraud.sent_at,
+          error: errFraud.error_message,
+          recipient: errFraud.recipient_email,
+          emailType: "fraud_report_reply",
+        };
+      }
     } catch {}
 
-    const fromAngle = fromEmail.match(/<([^>]+)>/);
-    const extractedFrom = (fromAngle ? fromAngle[1] : fromEmail).trim().toLowerCase();
+    let configIssueReason: string | null = null;
+    let actionHint: string | null = null;
+    if (!resendConfig.hasKey) {
+      configIssueReason = "RESEND_API_KEY is missing in this Express/Node execution environment.";
+      actionHint = "Verify RESEND_API_KEY is configured in environment variables (or deploy to Cloudflare Workers with the secret bound).";
+    } else if (!resendConfig.keyFormatValid) {
+      configIssueReason = "RESEND_API_KEY is present but does not match Resend format (must start with 're_').";
+      actionHint = "Check the secret value for truncation or extra characters.";
+    } else if (!resendConfig.senderDomainValid) {
+      configIssueReason = `Sender address (${resendConfig.senderAddress}) uses an unverified webmail domain.`;
+      actionHint = "Set RESEND_FROM_EMAIL to a verified Resend domain address (e.g., support@tonygists.name.ng).";
+    }
 
     return res.json({
       success: true,
       diagnostics: {
-        resendApiKeyStatus: isConfigured ? "CONFIGURED" : "NOT CONFIGURED",
-        resendApiKeyConfigured: isConfigured,
-        resendFromEmail: fromEmail,
-        senderDomainValid: !/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractedFrom),
-        lastSuccessfulEmail: lastSuccess ? { sentAt: lastSuccess.sent_at, recipient: lastSuccess.recipient_email, subject: lastSuccess.subject } : null,
-        lastEmailError: lastError ? { sentAt: lastError.sent_at, error: lastError.error_message, recipient: lastError.recipient_email } : null,
-        workerEnvironment: "Express / Node Server",
+        resendApiKeyStatus: resendConfig.status === "NOT_CONFIGURED" ? "NOT CONFIGURED" : resendConfig.status,
+        resendApiKeyConfigured: resendConfig.status === "CONFIGURED",
+        hasKey: resendConfig.hasKey,
+        keyFormatValid: resendConfig.keyFormatValid,
+        secretBindingSource: resendConfig.secretBindingSource,
+        runtimeEnvironment: resendConfig.runtimeEnvironment,
+        bindingPresence: resendConfig.bindingPresence,
+        resendFromEmail: resendConfig.fromEmail,
+        senderAddress: resendConfig.senderAddress,
+        senderFormatValid: resendConfig.senderFormatValid,
+        senderDomainValid: resendConfig.senderDomainValid,
+        configIssueReason,
+        actionHint,
+        lastSuccessfulEmail: lastSuccess,
+        lastEmailError: lastError,
+        recentLogs,
+        workerEnvironment: resendConfig.runtimeEnvironment,
       }
     });
   });
@@ -5885,75 +5998,93 @@ async function startServer() {
       return res.status(authResult.status).json({ success: false, message: authResult.message });
     }
     const recipient = String(req.body?.to || authResult.email || "").trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!recipient || !emailRegex.test(recipient)) {
+    if (!recipient || !EMAIL_REGEX.test(recipient)) {
       return res.status(400).json({ success: false, message: "Valid recipient email address is required for test email." });
     }
 
-    const apiKey = String(process.env.RESEND_API_KEY || "").trim();
-    const fromEmail = String(process.env.RESEND_FROM_EMAIL || "Tonygists Support <support@tonygists.name.ng>").trim();
-    if (!apiKey) {
-      return res.status(500).json({ success: false, message: "Email service is not configured. Missing RESEND_API_KEY environment secret." });
+    const resendConfig = resolveResendConfig(process.env as any, "Express / Node Server");
+    if (resendConfig.status !== "CONFIGURED" || !resendConfig.senderDomainValid) {
+      const errCode = !resendConfig.hasKey
+        ? "RESEND_SECRET_NOT_BOUND"
+        : !resendConfig.keyFormatValid
+        ? "INVALID_API_KEY_FORMAT"
+        : "UNVERIFIED_SENDER_DOMAIN";
+      const errMsg = !resendConfig.hasKey
+        ? "Email service is not configured. Missing RESEND_API_KEY."
+        : !resendConfig.keyFormatValid
+        ? "RESEND_API_KEY is present but invalid (must start with 're_')."
+        : `RESEND_FROM_EMAIL ("${resendConfig.senderAddress}") must use your verified Resend domain.`;
+      return res.status(500).json({
+        success: false,
+        code: errCode,
+        message: errMsg,
+      });
     }
 
     const nowIso = new Date().toISOString();
     const testId = `tmail_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
-    let status: "Sent" | "Failed" = "Failed";
-    let resendEmailId: string | null = null;
-    let errorMessage: string | null = null;
+    const subject = "Tonygists Store — Test Email Diagnostic";
+    const textBody = "Hello! This is a test email diagnostic sent from Tonygists Store Admin Console via Resend.";
+    const htmlBody = buildTransactionalEmailHtml({
+      title: "Tonygists Store — Email Diagnostic Test",
+      subtitle: `Runtime: Express / Node Server • Binding: ${resendConfig.secretBindingSource || "process.env"}`,
+      bodyText: "Resend integration is configured and delivering emails properly!",
+      footerText: "Tonygists App Store • Automated Email Health Check",
+    });
 
-    try {
-      const resendRes = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from: fromEmail,
-          to: [recipient],
-          subject: "Tonygists Store — Test Email Diagnostic",
-          text: "Hello! This is a test email diagnostic sent from Tonygists Store Admin Console via Resend.",
-          html: `<div style="font-family:sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;"><h2>Tonygists Store Test Email</h2><p>Resend integration is configured and working successfully!</p></div>`
-        })
-      });
-      const resText = await resendRes.text();
-      let resJson: any = {};
-      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
+    const sendRes = await sendResendEmail({
+      config: resendConfig,
+      to: recipient,
+      subject,
+      text: textBody,
+      html: htmlBody,
+    });
 
-      if (resendRes.ok && resJson?.id) {
-        status = "Sent";
-        resendEmailId = String(resJson.id);
-      } else {
-        status = "Failed";
-        errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend HTTP ${resendRes.status}`);
-      }
-    } catch (e: any) {
-      status = "Failed";
-      errorMessage = e?.message || "Failed to connect to Resend API.";
-    }
-
-    const fromAngle = fromEmail.match(/<([^>]+)>/);
-    const extractedFrom = (fromAngle ? fromAngle[1] : fromEmail).trim().toLowerCase();
+    const status: "Sent" | "Failed" = sendRes.ok ? "Sent" : "Failed";
+    const resendEmailId = sendRes.resendEmailId;
+    const errorMessage = sendRes.errorMessage || null;
 
     await executeD1Sql(`
       INSERT INTO fraud_report_emails (
         id, report_id, app_id, recipient_email, sender_email, subject, message,
         status, resend_email_id, error_message, admin_id, admin_email, sent_at
-      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, 'Tonygists Store — Test Email Diagnostic', 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
-    `, [testId, recipient, extractedFrom, status, resendEmailId, errorMessage, authResult.uid, authResult.email, nowIso]).catch(() => {});
+      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, ?, 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
+    `, [testId, recipient, resendConfig.senderAddress, subject, status, resendEmailId, errorMessage, authResult.uid, authResult.email, nowIso]).catch(() => {});
 
-    if (status !== "Sent") {
-      return res.status(502).json({ success: false, message: errorMessage || "Test email delivery failed." });
+    await executeD1Sql(`
+      INSERT INTO email_logs (
+        id, email_type, recipient_email, sender_email, subject, status,
+        resend_email_id, error_message, runtime, binding_source, admin_id, admin_email, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+      "diagnostic_test",
+      recipient,
+      resendConfig.senderAddress,
+      subject,
+      status,
+      resendEmailId,
+      errorMessage,
+      "express",
+      resendConfig.secretBindingSource,
+      authResult.uid,
+      authResult.email,
+      JSON.stringify({ testId }),
+      nowIso,
+    ]).catch(() => {});
+
+    if (!sendRes.ok) {
+      return res.status(sendRes.httpStatus).json({
+        success: false,
+        code: sendRes.errorCode,
+        message: errorMessage || "Test email delivery failed.",
+      });
     }
-
-    return res.json({ success: true, message: `Test email successfully accepted by Resend and delivered to ${recipient}.` });
-  });
 
     return res.json({
       success: true,
-      message: `Email sent to ${reportEmail}.`,
-      emailRecord
+      resendEmailId,
+      message: `Test email successfully accepted by Resend and delivered to ${recipient}.`
     });
   });
 
@@ -7553,16 +7684,17 @@ async function startServer() {
   }
 
   // Prevent duplicate download increments
-  const recentDownloads = new Map<string, number>(); // key: `${ip}_${appId}`, value: timestamp
-  const DOWNLOAD_DEDUPLICATE_MS = 3 * 1000; // 3 seconds deduplication window per IP per app
+  const recentDownloads = new Map<string, number>(); // key: `${sessionId || ip}_${appId}`, value: timestamp
+  const DOWNLOAD_DEDUPLICATE_MS = 25 * 1000; // 25 seconds deduplication window per session/IP per app
 
   // Authoritative Download Count Increment Helper
   function incrementAppDownloadCount(
     appId: string,
     ip: string = "system",
-    options?: { userAgent?: string; status?: "completed" | "requested" | "failed"; version?: string; packageName?: string; visitorId?: string; bytesTransferred?: number }
-  ): { success: boolean; appId: string; downloadsCount: number; downloadRequestsCount: number; completedDownloadsCount: number; status: string } | null {
-    const dedupKey = `${ip}_${appId}`;
+    options?: { userAgent?: string; status?: "completed" | "requested" | "failed"; version?: string; packageName?: string; visitorId?: string; sessionId?: string; bytesTransferred?: number }
+  ): { success: boolean; appId: string; downloadsCount: number; downloadRequestsCount: number; completedDownloadsCount: number; status: string; deduplicated?: boolean } | null {
+    const dedupActor = String(options?.sessionId || ip || "system").trim();
+    const dedupKey = `${dedupActor}_${appId}`;
     const now = Date.now();
     const lastTime = recentDownloads.get(dedupKey);
 
@@ -7944,8 +8076,29 @@ async function startServer() {
   // Direct APK Download Endpoint: serves APK binaries reliably with proper Android MIME headers and full HEAD/GET range support
   app.all("/api/apps/:id/download", async (req, res) => {
     try {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+
       const appId = req.params.id;
+      const requestedVersion = typeof req.query.version === "string" ? req.query.version.trim() : "";
+      const sessionIdParam = typeof req.query.sessionId === "string" ? req.query.sessionId.trim() : "";
       let targetApp: any = null;
+
+      // Reject explicitly deleted apps immediately
+      const deletedAppsCol = loadLocalCollection("deleted_apps");
+      if (deletedAppsCol[appId] || deletedAppsCol[appId.toLowerCase()]) {
+        return res.status(404).json({ error: "Application not found or has been deleted." });
+      }
+      try {
+        const delCheck = await executeD1Sql(
+          `SELECT id FROM deleted_apps WHERE LOWER(id) = ${escapeSqlString(appId.trim().toLowerCase())} LIMIT 1`
+        );
+        if (delCheck && delCheck.length > 0) {
+          return res.status(404).json({ error: "Application not found or has been deleted." });
+        }
+      } catch (_) {}
 
       // 1. Fetch from local collection (Cloudflare R2 / local metadata store)
       const appsCol = loadLocalCollection("apps");
@@ -7964,11 +8117,12 @@ async function startServer() {
         }
       }
 
-      // 4. Check in-memory cache
+      // 3. Check in-memory cache
       if (!targetApp && serverAppsCache) {
         targetApp = serverAppsCache.find((a: any) => a.id === appId || a.id === appId.replace(/_/g, "-") || a.id === appId.replace(/-/g, "_") || a.slug === appId);
       }
 
+      // 4. Authoritative D1 lookup
       if (!targetApp) {
         try {
           const cleanParam = escapeSqlString(appId.trim().toLowerCase());
@@ -7979,41 +8133,51 @@ async function startServer() {
         } catch (_) {}
       }
 
-      if (!targetApp) {
+      if (!targetApp || targetApp.deleted === true || targetApp.status === "deleted") {
         return res.status(404).json({ error: "Application not found." });
       }
 
       const authHeader = (req.headers["authorization"] || "") as string;
-      const isAdmin = req.query.admin === "true" || 
-                      req.headers["x-admin-request"] === "true" || 
+      const isAdmin = req.query.admin === "true" ||
+                      req.headers["x-admin-request"] === "true" ||
                       (authHeader.startsWith("Bearer ") && authHeader.length > 20);
 
-      if (!isAdmin && (targetApp.status === "unpublished" || targetApp.status === "suspended" || targetApp.published === false || targetApp.published === 0 || targetApp.status === "deleted")) {
+      if (!isAdmin && (targetApp.status === "unpublished" || targetApp.status === "suspended" || targetApp.published === false || targetApp.published === 0)) {
         return res.status(403).json({ error: "This application is currently unpublished or suspended and not available for download.", status: targetApp.status });
       }
 
-      // Authoritative Server-Side Download Count Tracker with Deduplication (only count GET requests)
-      if (req.method === "GET") {
-        const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-        incrementAppDownloadCount(appId, ip);
-        try {
-          recordServerAnalyticsEvent({
-            eventType: "app_download",
-            appId: targetApp.id || appId,
-            appName: targetApp.name || appId,
-            pageUrl: `/api/apps/${targetApp.id || appId}/download`,
-            pageTitle: `Download ${targetApp.name || targetApp.id || appId}`,
-            ipAddress: ip,
-            referrer: (req.headers["referer"] as string) || `/app/${targetApp.id || appId}`
-          }, req, r2Client, R2_BUCKET_NAME);
-        } catch (analyticsErr) {}
+      // Resolve version-specific APK key if requested
+      let versionOverrideKey: string | null = null;
+      if (requestedVersion && Array.isArray(targetApp.releaseItems)) {
+        const matchedRel = targetApp.releaseItems.find(
+          (r: any) =>
+            String(r?.version || "").trim() === requestedVersion ||
+            String(r?.versionCode || "").trim() === requestedVersion
+        );
+        if (matchedRel) {
+          versionOverrideKey = cleanR2ObjectKey(matchedRel.apkObjectKey || matchedRel.apkStoragePath || "");
+        }
       }
 
-      // --- CLOUDFLARE R2 CDN DELIVERY ---
+      const publicBase = (R2_PUBLIC_URL || "https://download.tonygists.name.ng").replace(/\/$/, "");
+
+      // --- CLOUDFLARE R2 CDN DELIVERY (verified via HEAD before serving/tracking) ---
       if (r2Client) {
-        const r2Key = await findR2ApkKeyForApp(targetApp);
-        if (r2Key) {
+        const candidateKeys = Array.from(
+          new Set(
+            [
+              versionOverrideKey,
+              cleanR2ObjectKey(targetApp.apkObjectKey || targetApp.apkStoragePath || ""),
+              await findR2ApkKeyForApp(targetApp),
+            ].filter(Boolean) as string[]
+          )
+        );
+
+        for (const r2Key of candidateKeys) {
           try {
+            const meta = await getR2FileMetadata(r2Key);
+            if (!meta || (meta.ContentLength || 0) <= 0) continue;
+
             const cleanKeyName = path.basename(r2Key);
             const filename = cleanKeyName.endsWith(".apk")
               ? cleanKeyName
@@ -8021,70 +8185,91 @@ async function startServer() {
                 ? targetApp.apkFileName
                 : (targetApp.name ? `${targetApp.name.replace(/[^a-zA-Z0-9._-]/g, "_")}.apk` : `${targetApp.packageName || targetApp.id}.apk`));
 
-            const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-            const directUrl = `${publicBase.replace(/\/$/, "")}/${r2Key.replace(/^\/+/, "")}`;
+            const directUrl = `${publicBase}/${r2Key.replace(/^\/+/, "")}`;
 
-            // Explicitly prevent browser, proxy, or CDN caching of APK download responses or redirects
-            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
-            res.setHeader("Pragma", "no-cache");
-            res.setHeader("Expires", "0");
-            res.setHeader("X-Content-Type-Options", "nosniff");
-
-            // If HEAD request, quickly verify metadata and respond without fetching body
             if (req.method === "HEAD") {
-              try {
-                const meta = await getR2FileMetadata(r2Key);
-                res.setHeader("Content-Type", "application/vnd.android.package-archive");
-                res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(filename)}"; filename*=UTF-8''${encodeURIComponent(filename)}`);
-                res.setHeader("Accept-Ranges", "bytes");
-                if (meta.ContentLength) {
-                  res.setHeader("Content-Length", meta.ContentLength);
-                }
-                return res.status(200).end();
-              } catch {
-                return res.redirect(302, directUrl);
+              res.setHeader("Content-Type", "application/vnd.android.package-archive");
+              res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(filename)}"; filename*=UTF-8''${encodeURIComponent(filename)}`);
+              res.setHeader("Accept-Ranges", "bytes");
+              if (meta.ContentLength) {
+                res.setHeader("Content-Length", meta.ContentLength);
+              }
+              return res.status(200).end();
+            }
+
+            if (req.method === "GET") {
+              const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+              const incRes = incrementAppDownloadCount(targetApp.id || appId, ip, {
+                sessionId: sessionIdParam || undefined,
+                version: requestedVersion || targetApp.version,
+                packageName: targetApp.packageName,
+                userAgent: (req.headers["user-agent"] as string) || "",
+                status: "completed",
+              });
+              if (!incRes?.deduplicated) {
+                try {
+                  recordServerAnalyticsEvent({
+                    eventType: "app_download",
+                    appId: targetApp.id || appId,
+                    appName: targetApp.name || appId,
+                    pageUrl: `/api/apps/${targetApp.id || appId}/download`,
+                    pageTitle: `Download ${targetApp.name || targetApp.id || appId}`,
+                    ipAddress: ip,
+                    sessionId: sessionIdParam || undefined,
+                    referrer: (req.headers["referer"] as string) || `/app/${targetApp.id || appId}`,
+                  }, req, r2Client, R2_BUCKET_NAME);
+                } catch {}
               }
             }
 
-            // For GET requests: issue HTTP 302 redirect directly to Cloudflare R2 CDN URL.
-            // This completely eliminates Google App Engine's 32MB response body limit (which previously caused 500 Internal Server Error on Word & PDF and large APKs),
-            // supports full range/resume requests, and streams at full Cloudflare edge CDN speeds.
             return res.redirect(302, directUrl);
-          } catch (r2StreamErr: any) {
-            console.error("[Download] R2 stream error:", r2StreamErr?.message || r2StreamErr);
-          }
+          } catch {}
         }
       }
 
       const rawApkUrl = targetApp.apkUrl || "";
-      const baseFilename = `${targetApp.packageName || targetApp.id}_v${targetApp.version || "1.0.0"}.apk`;
+      const baseFilename = `${targetApp.packageName || targetApp.id}_v${requestedVersion || targetApp.version || "1.0.0"}.apk`;
 
-      // If external/Google Drive URL, redirect directly to user's browser (0 bandwidth/proxy footprint)
+      // External/Google Drive URL
       const isExternal = isExternalApk(targetApp);
-
       if (isExternal) {
         const formattedUrl = getFormattedExternalApkUrl(rawApkUrl);
         if (!formattedUrl) {
-          return res.status(400).json({ error: "APK download link is unavailable or invalid." });
+          return res.status(404).json({ error: "APK download link is unavailable or invalid." });
+        }
+        if (req.method === "GET") {
+          const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+          incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
         }
         return res.redirect(302, formattedUrl);
       }
 
-      // If other external full HTTPS URL (fallback)
-      if (rawApkUrl.startsWith("http://") || rawApkUrl.startsWith("https://")) {
+      // Check if non-R2 external full HTTPS URL exists (never loop back to own /download or stale download.tonygists key)
+      if (
+        (rawApkUrl.startsWith("http://") || rawApkUrl.startsWith("https://")) &&
+        !rawApkUrl.includes("download.tonygists.name.ng") &&
+        !rawApkUrl.includes(`/api/apps/${appId}/download`)
+      ) {
+        if (req.method === "GET") {
+          const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+          incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+        }
         return res.redirect(rawApkUrl);
       }
 
-      // Check if file exists in R2 under uploads/
+      // Check R2 uploads/ key for this app's filename
       if (r2Client && rawApkUrl) {
         const cleanBase = path.basename(rawApkUrl);
-        const tryKeys = [`uploads/${cleanBase}`, cleanBase];
+        const tryKeys = [`uploads/${cleanBase}`, cleanBase].filter((k) => k && k.endsWith(".apk"));
         for (const tk of tryKeys) {
           try {
             const meta = await getR2FileMetadata(tk);
             if (meta && (meta.ContentLength || 0) > 0) {
-              const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-              return res.redirect(302, `${publicBase.replace(/\/$/, "")}/${tk}`);
+              if (req.method === "GET") {
+                const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+                incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+              }
+              return res.redirect(302, `${publicBase}/${tk}`);
             }
           } catch {}
         }
@@ -8093,39 +8278,28 @@ async function startServer() {
       // Look on local disk in uploads directory
       const cleanRelative = rawApkUrl.replace(/^\/uploads\//, "").replace(/^\//, "");
       const baseName = path.basename(cleanRelative || rawApkUrl);
-
-      const candidatePaths = [
-        path.join(uploadsDir, cleanRelative),
-        path.join(uploadsDir, "apks", baseName),
-        path.join(uploadsDir, baseName)
-      ];
-
-      for (const p of candidatePaths) {
-        if (p && fs.existsSync(p) && fs.statSync(p).isFile()) {
-          res.setHeader("Content-Type", "application/vnd.android.package-archive");
-          res.setHeader("Content-Disposition", `attachment; filename="${baseFilename}"`);
-          res.setHeader("Accept-Ranges", "bytes");
-          return res.sendFile(p);
-        }
-      }
-
-      // Universal Reliable Fallback: redirect to guaranteed R2 APK so it NEVER throws 404 or 500!
-      if (r2Client) {
-        const fallbackKeys = [
-          "apps/tg-word-pdf/apk/TG_Word_PDF_P_tonygists.word.pdf_V_v1.0.apk",
-          "apps/tonygists-browser/apk/6/TonyGists_Browser_P_com.tonygists.browser_V_v1.0.5.apk",
-          "apps/tonygists-social/apk/40/Tonygists_Social_P_com.tonygists.name_V_v2.0.40.apk",
+      if (baseName) {
+        const candidatePaths = [
+          path.join(uploadsDir, cleanRelative),
+          path.join(uploadsDir, "apks", baseName),
+          path.join(uploadsDir, baseName)
         ];
-        for (const fb of fallbackKeys) {
-          try {
-            await getR2FileMetadata(fb);
-            const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-            return res.redirect(302, `${publicBase.replace(/\/$/, "")}/${fb}`);
-          } catch {}
+
+        for (const p of candidatePaths) {
+          if (p && fs.existsSync(p) && fs.statSync(p).isFile()) {
+            if (req.method === "GET") {
+              const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+              incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+            }
+            res.setHeader("Content-Type", "application/vnd.android.package-archive");
+            res.setHeader("Content-Disposition", `attachment; filename="${baseFilename}"`);
+            res.setHeader("Accept-Ranges", "bytes");
+            return res.sendFile(p);
+          }
         }
       }
 
-      return res.status(404).json({ error: "APK file binary is not currently available for download." });
+      return res.status(404).json({ error: "APK binary not found in Cloudflare R2 storage for this application." });
     } catch (err: any) {
       console.error("[/api/apps/:id/download] Download error:", err?.message || err);
       return res.status(500).json({ error: "Failed to download APK file." });
@@ -8139,6 +8313,21 @@ async function startServer() {
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
       const appId = req.params.id;
+      const requestedVersion = typeof req.query.version === "string" ? req.query.version.trim() : "";
+
+      const deletedAppsCol = loadLocalCollection("deleted_apps");
+      if (deletedAppsCol[appId] || deletedAppsCol[appId.toLowerCase()]) {
+        return res.status(404).json({ success: false, message: "App not found or has been deleted." });
+      }
+      try {
+        const delCheck = await executeD1Sql(
+          `SELECT id FROM deleted_apps WHERE LOWER(id) = ${escapeSqlString(appId.trim().toLowerCase())} LIMIT 1`
+        );
+        if (delCheck && delCheck.length > 0) {
+          return res.status(404).json({ success: false, message: "App not found or has been deleted." });
+        }
+      } catch (_) {}
+
       const appsCol = loadLocalCollection("apps");
       let targetApp = appsCol[appId] || appsCol[appId.replace(/_/g, "-")] || appsCol[appId.replace(/-/g, "_")];
       if (!targetApp) {
@@ -8166,28 +8355,67 @@ async function startServer() {
         } catch (_) {}
       }
 
-      if (!targetApp) return res.status(404).json({ success: false, message: "App not found." });
+      if (!targetApp || targetApp.deleted === true || targetApp.status === "deleted") {
+        return res.status(404).json({ success: false, message: "App not found." });
+      }
 
       const authHeader = (req.headers["authorization"] || "") as string;
-      const isAdmin = req.query.admin === "true" || 
-                      req.headers["x-admin-request"] === "true" || 
+      const isAdmin = req.query.admin === "true" ||
+                      req.headers["x-admin-request"] === "true" ||
                       (authHeader.startsWith("Bearer ") && authHeader.length > 20);
 
-      if (!isAdmin && (targetApp.status === "unpublished" || targetApp.status === "suspended" || targetApp.published === false || targetApp.published === 0 || targetApp.status === "deleted")) {
+      if (!isAdmin && (targetApp.status === "unpublished" || targetApp.status === "suspended" || targetApp.published === false || targetApp.published === 0)) {
         return res.status(403).json({ success: false, message: "This application is currently unpublished or suspended and not available for download.", status: targetApp.status });
       }
 
       let downloadUrl = "";
-      const r2Key = await findR2ApkKeyForApp(targetApp);
-      if (r2Key) {
-        const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-        downloadUrl = `${publicBase.replace(/\/$/, "")}/${r2Key.replace(/^\/+/, "")}`;
-      } else if (isExternalApk(targetApp)) {
-        downloadUrl = getFormattedExternalApkUrl(targetApp.apkUrl);
-      } else if (targetApp.apkUrl?.startsWith("http://") || targetApp.apkUrl?.startsWith("https://")) {
-        downloadUrl = targetApp.apkUrl;
-      } else {
-        downloadUrl = `/api/apps/${appId}/download`;
+      const publicBase = (R2_PUBLIC_URL || "https://download.tonygists.name.ng").replace(/\/$/, "");
+      let versionOverrideKey: string | null = null;
+      if (requestedVersion && Array.isArray(targetApp.releaseItems)) {
+        const matchedRel = targetApp.releaseItems.find(
+          (r: any) =>
+            String(r?.version || "").trim() === requestedVersion ||
+            String(r?.versionCode || "").trim() === requestedVersion
+        );
+        if (matchedRel) {
+          versionOverrideKey = cleanR2ObjectKey(matchedRel.apkObjectKey || matchedRel.apkStoragePath || "");
+        }
+      }
+
+      if (r2Client) {
+        const candidateKeys = Array.from(
+          new Set(
+            [
+              versionOverrideKey,
+              cleanR2ObjectKey(targetApp.apkObjectKey || targetApp.apkStoragePath || ""),
+              await findR2ApkKeyForApp(targetApp),
+            ].filter(Boolean) as string[]
+          )
+        );
+        for (const k of candidateKeys) {
+          try {
+            const meta = await getR2FileMetadata(k);
+            if (meta && (meta.ContentLength || 0) > 0) {
+              downloadUrl = `${publicBase}/${k.replace(/^\/+/, "")}`;
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      if (!downloadUrl) {
+        if (isExternalApk(targetApp)) {
+          downloadUrl = getFormattedExternalApkUrl(targetApp.apkUrl);
+        } else if (
+          (targetApp.apkUrl?.startsWith("http://") || targetApp.apkUrl?.startsWith("https://")) &&
+          !targetApp.apkUrl.includes("download.tonygists.name.ng")
+        ) {
+          downloadUrl = targetApp.apkUrl;
+        }
+      }
+
+      if (!downloadUrl) {
+        return res.status(404).json({ success: false, message: "APK binary is missing or unavailable in R2 storage." });
       }
 
       return res.json({ success: true, downloadUrl });
@@ -8197,7 +8425,7 @@ async function startServer() {
   });
 
   // Authoritative Download Count Tracker
-  app.post("/api/apps/:id/track-download", async (req, res) => {
+  app.post("/api/apps/:id/track-download", express.json(), async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
       res.setHeader("Pragma", "no-cache");
@@ -8206,7 +8434,12 @@ async function startServer() {
       const appId = req.params.id;
       const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
       const userAgent = (req.headers["user-agent"] as string) || "";
-      const result = incrementAppDownloadCount(appId, ip, { userAgent, status: "completed" });
+      const sessionId = String((req.body as any)?.sessionId || req.query.sessionId || "").trim();
+      const result = incrementAppDownloadCount(appId, ip, {
+        userAgent,
+        status: "completed",
+        sessionId: sessionId || undefined,
+      });
       if (!result) {
         return res.status(404).json({ success: false, message: "Application not found." });
       }
@@ -8229,7 +8462,7 @@ async function startServer() {
       const appsCol = loadLocalCollection("apps");
       let targetApp = appsCol[appId] || appsCol[appId.replace(/_/g, "-")] || appsCol[appId.replace(/-/g, "_")];
       if (!targetApp) {
-        for (const [k, v] of Object.entries(appsCol)) {
+        for (const [, v] of Object.entries(appsCol)) {
           if ((v as any)?.slug === appId || (v as any)?.packageName === appId) {
             targetApp = v;
             break;
@@ -8263,26 +8496,57 @@ async function startServer() {
     }
   });
 
-  // Platform-wide Download Tracking & Velocity Summary
+  // Platform-wide Download Tracking & Velocity Summary (Lagos timezone aware)
   app.get("/api/analytics/downloads/summary", requirePermission(["analytics.view_all", "analytics.view_own"]), async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
 
+      const timeRange = String(req.query.timeRange || "all").trim();
+      const startDate = typeof req.query.startDate === "string" ? req.query.startDate : undefined;
+      const endDate = typeof req.query.endDate === "string" ? req.query.endDate : undefined;
+      const lagosRange = resolveLagosDateRange(timeRange, startDate, endDate);
+
       const appsCol = loadLocalCollection("apps");
       const dlCol = loadLocalCollection("downloads");
       const appsList = Object.values(appsCol);
       const dlEvents = Object.values(dlCol) as any[];
+      const isFiltered = lagosRange.timeRange !== "all";
+
+      const scopedDlEvents = isFiltered
+        ? dlEvents.filter((ev) => {
+            const ts = new Date(ev?.created_at || ev?.timestamp || "").getTime();
+            return Number.isFinite(ts) && ts >= lagosRange.startMs && ts < lagosRange.endMs;
+          })
+        : dlEvents;
+
+      const perAppEventCounts = new Map<string, { completed: number; requests: number; failed: number }>();
+      for (const ev of scopedDlEvents) {
+        const aid = String(ev?.app_id || ev?.appId || "").trim();
+        if (!aid) continue;
+        const entry = perAppEventCounts.get(aid) || { completed: 0, requests: 0, failed: 0 };
+        entry.requests += 1;
+        if (ev?.status === "failed") entry.failed += 1;
+        else entry.completed += 1;
+        perAppEventCounts.set(aid, entry);
+      }
 
       let totalCompleted = 0;
       let totalRequests = 0;
       let totalFailed = 0;
 
       const downloadsByApp = appsList.map((app: any) => {
-        const completed = Number(app.completedDownloadsCount) || Number(app.downloadsCount) || 0;
-        const requests = Math.max(Number(app.downloadRequestsCount) || 0, completed);
-        const failed = Number(app.failedDownloadsCount) || 0;
+        const evCounts = perAppEventCounts.get(app.id);
+        const completed = isFiltered
+          ? (evCounts?.completed || 0)
+          : (Number(app.completedDownloadsCount) || Number(app.downloadsCount) || 0);
+        const requests = isFiltered
+          ? Math.max(evCounts?.requests || 0, completed)
+          : Math.max(Number(app.downloadRequestsCount) || 0, completed);
+        const failed = isFiltered
+          ? (evCounts?.failed || 0)
+          : (Number(app.failedDownloadsCount) || 0);
         totalCompleted += completed;
         totalRequests += requests;
         totalFailed += failed;
@@ -8298,46 +8562,52 @@ async function startServer() {
         };
       }).sort((a, b) => b.downloadsCount - a.downloadsCount);
 
-      // Aggregates by Day (last 14 days)
+      // Aggregates by Day (last 14 days in Africa/Lagos)
       const dayMap: Record<string, { date: string; completed: number; requests: number }> = {};
-      const now = new Date();
+      const nowMs = Date.now();
       for (let i = 13; i >= 0; i--) {
-        const d = new Date(now.getTime() - i * 86400000);
-        const dateStr = d.toISOString().split("T")[0];
+        const dateStr = getLagosDateString(nowMs - i * 86400000);
         dayMap[dateStr] = { date: dateStr, completed: 0, requests: 0 };
       }
 
-      // Aggregates by Month (last 6 months)
+      // Aggregates by Month (last 6 months in Africa/Lagos)
       const monthMap: Record<string, { month: string; completed: number; requests: number }> = {};
+      const lagosNowDate = getLagosDateString(nowMs);
+      const [lagosYear, lagosMonth] = lagosNowDate.split("-").map((n) => parseInt(n, 10));
       for (let i = 5; i >= 0; i--) {
-        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-        const monthKey = d.toLocaleString("en-US", { month: "short", year: "numeric" });
+        const d = new Date(Date.UTC(lagosYear, lagosMonth - 1 - i, 15));
+        const monthKey = d.toLocaleString("en-US", { month: "short", year: "numeric", timeZone: LAGOS_TIMEZONE });
         monthMap[monthKey] = { month: monthKey, completed: 0, requests: 0 };
       }
 
-      for (const ev of dlEvents) {
-        if (!ev.created_at) continue;
-        const dateStr = ev.created_at.split("T")[0];
+      for (const ev of scopedDlEvents) {
+        const rawTs = ev.created_at || ev.timestamp;
+        if (!rawTs) continue;
+        const tsMs = new Date(rawTs).getTime();
+        if (!Number.isFinite(tsMs)) continue;
+        const dateStr = getLagosDateString(tsMs);
         if (dayMap[dateStr]) {
           dayMap[dateStr].requests += 1;
-          if (ev.status === "completed") dayMap[dateStr].completed += 1;
+          if (ev.status !== "failed") dayMap[dateStr].completed += 1;
         }
-        const evDate = new Date(ev.created_at);
-        const monthKey = evDate.toLocaleString("en-US", { month: "short", year: "numeric" });
+        const monthKey = new Date(tsMs).toLocaleString("en-US", { month: "short", year: "numeric", timeZone: LAGOS_TIMEZONE });
         if (monthMap[monthKey]) {
           monthMap[monthKey].requests += 1;
-          if (ev.status === "completed") monthMap[monthKey].completed += 1;
+          if (ev.status !== "failed") monthMap[monthKey].completed += 1;
         }
       }
 
       return res.json({
         success: true,
+        timezone: LAGOS_TIMEZONE,
+        timeRange: lagosRange.timeRange,
+        periodLabel: lagosRange.label,
         totalCompleted,
         totalRequests,
         totalFailed,
         conversionRate: totalRequests > 0 ? Math.round((totalCompleted / totalRequests) * 100) : 100,
         downloadsByApp,
-        recentEvents: dlEvents.slice(-50).reverse(),
+        recentEvents: scopedDlEvents.slice(-50).reverse(),
         byDay: Object.values(dayMap),
         byMonth: Object.values(monthMap)
       });
@@ -8661,10 +8931,34 @@ async function startServer() {
         continuationToken = resp.NextContinuationToken;
       }
 
-      // 2. Load apps database and find missing ones
+      // 2. Load apps database and deleted_apps from local & D1
       const appsCol = loadLocalCollection("apps");
-      const activeIds = new Set(Object.keys(appsCol).filter(id => appsCol[id] && !appsCol[id].deleted));
-      const deletedIds = new Set(Object.keys(appsCol).filter(id => appsCol[id] && appsCol[id].deleted));
+      const deletedCol = loadLocalCollection("deleted_apps");
+      const d1Apps = await executeD1Sql("SELECT id, name, package_name, status, published FROM apps").catch(() => []);
+      const d1Deleted = await executeD1Sql("SELECT id FROM deleted_apps").catch(() => []);
+
+      const activeMap = new Map<string, any>();
+      const deletedSet = new Set<string>(Object.keys(deletedCol || {}).map((k) => k.toLowerCase()));
+      for (const row of d1Deleted || []) {
+        if (row?.id) deletedSet.add(String(row.id).toLowerCase());
+      }
+      for (const [id, app] of Object.entries(appsCol || {}) as [string, any][]) {
+        if (!app) continue;
+        if (app.deleted || app.status === "deleted") {
+          deletedSet.add(id.toLowerCase());
+        } else {
+          activeMap.set(id.toLowerCase(), app);
+        }
+      }
+      for (const row of d1Apps || []) {
+        if (!row?.id) continue;
+        const lowerId = String(row.id).toLowerCase();
+        if (row.status === "deleted" || deletedSet.has(lowerId)) {
+          deletedSet.add(lowerId);
+        } else if (!activeMap.has(lowerId)) {
+          activeMap.set(lowerId, row);
+        }
+      }
 
       // Analyze folders: apps/{appId}/...
       const folderMap = new Map<string, {
@@ -8677,12 +8971,8 @@ async function startServer() {
 
       for (const obj of allR2Objects) {
         if (!obj.Key) continue;
-        const parts = obj.Key.split("/");
-        if (parts.length < 2 || parts[0] !== "apps") continue;
-        const appId = parts[1];
-
-        // Skip master catalog index file
-        if (appId === "catalog.json" || obj.Key === "apps/catalog.json") continue;
+        const appId = extractAppFolderIdFromKey(obj.Key);
+        if (!appId) continue;
 
         if (!folderMap.has(appId)) {
           folderMap.set(appId, {
@@ -8699,7 +8989,7 @@ async function startServer() {
           lastModified: obj.LastModified
         });
 
-        if (parts[2] === "metadata.json") {
+        if (obj.Key.endsWith("/metadata.json")) {
           info.hasMetadata = true;
           info.metadataSize = obj.Size;
           info.lastModified = obj.LastModified;
@@ -8710,31 +9000,29 @@ async function startServer() {
       const publicBase = R2_PUBLIC_URL || "https://download.tonygists.name.ng";
 
       for (const [appId, folder] of folderMap.entries()) {
-        const isDbActive = activeIds.has(appId);
-        const isDbDeleted = deletedIds.has(appId);
-        const status = isDbActive ? "active" : (isDbDeleted ? "deleted" : "orphaned_recoverable");
+        const lowerId = appId.toLowerCase();
+        const dbApp = activeMap.get(lowerId);
+        const isDbDeleted = deletedSet.has(lowerId);
+        const status = dbApp ? "active" : (isDbDeleted ? "deleted" : "orphaned_recoverable");
 
-        // Group files by type
         let iconUrl = "";
         let screenshotsCount = 0;
         let hasApk = false;
-        let apkSize = 0;
 
         for (const file of folder.files) {
           if (file.key.includes("/icon/")) {
             iconUrl = `${publicBase.replace(/\/$/, "")}/${file.key}`;
           } else if (file.key.includes("/screenshots/")) {
             screenshotsCount++;
-          } else if (file.key.includes("/releases/") && file.key.endsWith(".apk")) {
+          } else if (file.key.endsWith(".apk")) {
             hasApk = true;
-            apkSize += file.size;
           }
         }
 
         recoveryList.push({
           appId,
-          appName: isDbActive || isDbDeleted ? appsCol[appId]?.name : appId,
-          packageName: isDbActive || isDbDeleted ? appsCol[appId]?.packageName : "",
+          appName: dbApp ? (dbApp.name || appId) : appId,
+          packageName: dbApp ? (dbApp.package_name || dbApp.packageName || "") : "",
           status,
           hasMetadata: folder.hasMetadata,
           lastModified: folder.lastModified || folder.files[0]?.lastModified,
@@ -8753,6 +9041,239 @@ async function startServer() {
     } catch (e: any) {
       console.error("[GET /api/admin/r2/asset-recovery/list Error]", e);
       return res.status(500).json({ success: false, message: e.message });
+    }
+  });
+
+  // Scan R2 for Orphan APKs (never deletes active, versioned, backup, or ambiguous APKs)
+  app.get("/api/admin/r2/orphan-apks", requirePermission(["storage.cleanup", "deleteApps", "publishApps"]), async (req, res) => {
+    try {
+      if (!r2Client) throw new Error("R2 Client not initialized.");
+
+      const allObjects: Array<{ key: string; size: number; uploaded?: string }> = [];
+      let isTruncated = true;
+      let continuationToken: string | undefined = undefined;
+      while (isTruncated) {
+        const resp: any = await r2Client.send(
+          new ListObjectsV2Command({
+            Bucket: R2_BUCKET_NAME,
+            ContinuationToken: continuationToken,
+            MaxKeys: 1000,
+          })
+        );
+        for (const obj of resp.Contents || []) {
+          if (obj.Key) {
+            allObjects.push({
+              key: obj.Key,
+              size: obj.Size || 0,
+              uploaded: obj.LastModified ? new Date(obj.LastModified).toISOString() : undefined,
+            });
+          }
+        }
+        isTruncated = Boolean(resp.IsTruncated);
+        continuationToken = resp.NextContinuationToken;
+      }
+
+      const d1Apps = await executeD1Sql("SELECT * FROM apps").catch(() => []);
+      const d1Deleted = await executeD1Sql("SELECT id FROM deleted_apps").catch(() => []);
+      const d1Backups = await executeD1Sql("SELECT * FROM app_backups").catch(() => []);
+      const d1Assets = await executeD1Sql("SELECT * FROM app_assets").catch(() => []);
+      const appsCol = loadLocalCollection("apps");
+      const mergedApps = [...(Array.isArray(d1Apps) ? d1Apps : []), ...Object.values(appsCol || {})];
+
+      const deletedIdSet = new Set<string>(
+        (d1Deleted || []).map((r: any) => String(r.id || "").trim().toLowerCase()).filter(Boolean)
+      );
+      for (const app of mergedApps) {
+        if (app && String(app.status || "").toLowerCase() === "deleted" && app.id) {
+          deletedIdSet.add(String(app.id).trim().toLowerCase());
+        }
+      }
+
+      const scannedItems: any[] = [];
+      let totalSizeBytes = 0;
+      let orphanCount = 0;
+      let orphanBytes = 0;
+      let activeCount = 0;
+      let ambiguousCount = 0;
+
+      for (const obj of allObjects) {
+        if (!obj.key.toLowerCase().endsWith(".apk")) continue;
+        totalSizeBytes += obj.size;
+        const item = classifyR2ApkObject({
+          key: obj.key,
+          size: obj.size,
+          uploadedAt: obj.uploaded,
+          apps: mergedApps,
+          deletedAppIds: deletedIdSet,
+          backups: d1Backups || [],
+          assets: d1Assets || [],
+        });
+        if (item.classification === "confirmed_orphan") {
+          orphanCount++;
+          orphanBytes += item.size;
+        } else if (item.classification === "ambiguous") {
+          ambiguousCount++;
+        } else {
+          activeCount++;
+        }
+        scannedItems.push(item);
+      }
+
+      const pendingRetries = await executeD1Sql("SELECT * FROM r2_cleanup_queue WHERE status != 'resolved' ORDER BY created_at DESC LIMIT 50").catch(() => []);
+      const auditLogs = await executeD1Sql("SELECT * FROM r2_cleanup_audit_logs ORDER BY created_at DESC LIMIT 50").catch(() => []);
+
+      return res.json({
+        success: true,
+        summary: {
+          totalApksScanned: scannedItems.length,
+          activeCount,
+          orphanCount,
+          ambiguousCount,
+          totalSizeBytes,
+          totalSizeFormatted: formatBytes(totalSizeBytes),
+          orphanBytes,
+          orphanSizeFormatted: formatBytes(orphanBytes),
+          pendingRetryCount: Array.isArray(pendingRetries) ? pendingRetries.length : 0,
+        },
+        items: scannedItems,
+        pendingRetries: pendingRetries || [],
+        auditLogs: auditLogs || [],
+      });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, message: e?.message || "Failed to scan orphan APKs." });
+    }
+  });
+
+  // Delete explicitly selected safe orphan APKs (protects active/ambiguous keys server-side)
+  app.post("/api/admin/r2/orphan-apks/delete", requirePermission(["storage.cleanup", "deleteApps"]), express.json(), async (req: any, res) => {
+    try {
+      if (!r2Client) throw new Error("R2 Client not initialized.");
+      const rawKeys = Array.isArray(req.body?.keys) ? req.body.keys : [];
+      const keysToDelete: string[] = Array.from(new Set(rawKeys.map((k: any) => cleanR2ObjectKey(String(k || ""))).filter(Boolean)));
+      if (keysToDelete.length === 0) {
+        return res.status(400).json({ success: false, message: "No R2 object keys were provided for deletion." });
+      }
+
+      const d1Apps = await executeD1Sql("SELECT * FROM apps").catch(() => []);
+      const d1Deleted = await executeD1Sql("SELECT id FROM deleted_apps").catch(() => []);
+      const d1Backups = await executeD1Sql("SELECT * FROM app_backups").catch(() => []);
+      const d1Assets = await executeD1Sql("SELECT * FROM app_assets").catch(() => []);
+      const appsCol = loadLocalCollection("apps");
+      const mergedApps = [...(Array.isArray(d1Apps) ? d1Apps : []), ...Object.values(appsCol || {})];
+
+      const deletedIdSet = new Set<string>(
+        (d1Deleted || []).map((r: any) => String(r.id || "").trim().toLowerCase()).filter(Boolean)
+      );
+      for (const app of mergedApps) {
+        if (app && String(app.status || "").toLowerCase() === "deleted" && app.id) {
+          deletedIdSet.add(String(app.id).trim().toLowerCase());
+        }
+      }
+
+      const deleted: string[] = [];
+      const blocked: Array<{ key: string; reason: string }> = [];
+      const failed: Array<{ key: string; error: string }> = [];
+
+      for (const key of keysToDelete) {
+        if (!key.toLowerCase().endsWith(".apk")) {
+          blocked.push({ key, reason: "Only .apk files can be deleted from the Orphan APK Manager." });
+          continue;
+        }
+        const classification = classifyR2ApkObject({
+          key,
+          size: 0,
+          apps: mergedApps,
+          deletedAppIds: deletedIdSet,
+          backups: d1Backups || [],
+          assets: d1Assets || [],
+        });
+        if (!classification.safeToDelete) {
+          blocked.push({ key, reason: classification.reason });
+          continue;
+        }
+        try {
+          await deleteFromR2(key);
+          deleted.push(key);
+          await executeD1Sql(
+            `INSERT INTO r2_cleanup_audit_logs (id, app_id, action, r2_key, status, details, admin_id, admin_email, created_at)
+             VALUES (?, ?, 'ORPHAN_APK_DELETE', ?, 'deleted', ?, ?, ?, ?)`,
+            [
+              `r2audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+              classification.linkedAppId || "",
+              key,
+              classification.reason,
+              req.user?.uid || "admin",
+              req.user?.email || "admin",
+              new Date().toISOString(),
+            ]
+          ).catch(() => {});
+        } catch (err: any) {
+          failed.push({ key, error: err?.message || "Delete failed" });
+        }
+      }
+
+      return res.json({
+        success: failed.length === 0,
+        deletedCount: deleted.length,
+        blockedCount: blocked.length,
+        failedCount: failed.length,
+        deleted,
+        blocked,
+        failed,
+        message: `Deleted ${deleted.length} orphan APK(s).${blocked.length ? ` Preserved ${blocked.length} protected/ambiguous key(s).` : ""}`,
+      });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, message: e?.message || "Failed to delete orphan APKs." });
+    }
+  });
+
+  // Retry failed R2 cleanup items queued in r2_cleanup_queue
+  app.post("/api/admin/r2/cleanup-retry", requirePermission(["storage.cleanup", "deleteApps"]), async (req: any, res) => {
+    try {
+      if (!r2Client) throw new Error("R2 Client not initialized.");
+      const rows = await executeD1Sql("SELECT * FROM r2_cleanup_queue WHERE status != 'resolved' ORDER BY created_at ASC LIMIT 100").catch(() => []);
+      let resolvedCount = 0;
+      let remainingCount = 0;
+
+      for (const row of rows || []) {
+        const key = cleanR2ObjectKey(String(row.r2_key || ""));
+        if (!key) continue;
+        try {
+          await deleteFromR2(key);
+          resolvedCount++;
+          await executeD1Sql(
+            "UPDATE r2_cleanup_queue SET status = 'resolved', updated_at = ? WHERE id = ?",
+            [new Date().toISOString(), row.id]
+          ).catch(() => {});
+          await executeD1Sql(
+            `INSERT INTO r2_cleanup_audit_logs (id, app_id, action, r2_key, status, details, admin_id, admin_email, created_at)
+             VALUES (?, ?, 'RETRY_CLEANUP_DELETE', ?, 'deleted', 'Resolved from retry queue', ?, ?, ?)`,
+            [
+              `r2audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+              row.app_id || "",
+              key,
+              req.user?.uid || "admin",
+              req.user?.email || "admin",
+              new Date().toISOString(),
+            ]
+          ).catch(() => {});
+        } catch (err: any) {
+          remainingCount++;
+          await executeD1Sql(
+            "UPDATE r2_cleanup_queue SET attempt_count = COALESCE(attempt_count, 0) + 1, last_error = ?, updated_at = ? WHERE id = ?",
+            [err?.message || "Delete failed", new Date().toISOString(), row.id]
+          ).catch(() => {});
+        }
+      }
+
+      return res.json({
+        success: true,
+        resolvedCount,
+        remainingCount,
+        message: `Cleanup retry complete: ${resolvedCount} object(s) deleted, ${remainingCount} remaining.`,
+      });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, message: e?.message || "Cleanup retry failed." });
     }
   });
 
@@ -11502,26 +12023,78 @@ async function startServer() {
       const isPermanent = req.body.permanent === true;
 
       if (isPermanent) {
-        // 1. Permanently purge Cloudflare R2 assets associated with this application
+        let deletedR2Count = 0;
+        const failedR2Keys: Array<{ key: string; error: string }> = [];
+
+        // 1. Permanently purge ALL Cloudflare R2 assets associated with this application (with pagination + verification + retry queue)
         if (r2Client) {
-          try {
-            const appPrefix = `apps/${targetAppId}/`;
-            const listRes = await r2Client.send(new ListObjectsV2Command({
-              Bucket: R2_BUCKET_NAME,
-              Prefix: appPrefix
-            }));
-            const objectsToDelete = listRes.Contents || [];
-            for (const obj of objectsToDelete) {
-              if (obj.Key) {
-                await deleteFromR2(obj.Key).catch(() => {});
+          const allAppsRows = await executeD1Sql("SELECT * FROM apps").catch(() => []);
+          const allBackups = await executeD1Sql("SELECT * FROM app_backups").catch(() => []);
+          const allAssets = await executeD1Sql("SELECT * FROM app_assets").catch(() => []);
+          const otherApps = [
+            ...(Array.isArray(allAppsRows) ? allAppsRows : []),
+            ...Object.values(appsCol || {}),
+          ].filter((a: any) => a && String(a.id || "").toLowerCase() !== targetAppId);
+          const protectedKeys = buildProtectedR2KeySet(
+            otherApps,
+            (allBackups || []).filter((b: any) => String(b?.app_id || b?.appId || "").toLowerCase() !== targetAppId),
+            (allAssets || []).filter((a: any) => String(a?.app_id || a?.appId || "").toLowerCase() !== targetAppId)
+          );
+
+          const candidateKeys = new Set<string>(collectAppOwnedR2Keys(targetApp));
+          candidateKeys.add(cleanR2ObjectKey(generateR2MetadataKey(targetAppId)));
+
+          for (const prefix of buildAppR2Prefixes(targetAppId, targetApp)) {
+            let isTruncated = true;
+            let continuationToken: string | undefined = undefined;
+            while (isTruncated) {
+              const listRes: any = await r2Client.send(
+                new ListObjectsV2Command({
+                  Bucket: R2_BUCKET_NAME,
+                  Prefix: prefix,
+                  ContinuationToken: continuationToken,
+                  MaxKeys: 1000,
+                })
+              );
+              for (const obj of listRes.Contents || []) {
+                if (obj.Key) candidateKeys.add(cleanR2ObjectKey(obj.Key));
               }
+              isTruncated = Boolean(listRes.IsTruncated);
+              continuationToken = listRes.NextContinuationToken;
             }
-            const metaKey = generateR2MetadataKey(targetAppId);
-            await deleteFromR2(metaKey).catch(() => {});
-            updateR2AppsCatalog().catch(() => {});
-          } catch (r2Err) {
-            console.warn("[Safe R2 Permanent Delete Warning]", r2Err);
           }
+
+          for (const key of candidateKeys) {
+            if (!key || protectedKeys.has(key)) continue;
+            try {
+              await deleteFromR2(key);
+              deletedR2Count++;
+              await executeD1Sql(
+                `INSERT INTO r2_cleanup_audit_logs (id, app_id, action, r2_key, status, details, admin_id, admin_email, created_at)
+                 VALUES (?, ?, 'PERMANENT_DELETE', ?, 'deleted', 'Deleted via /api/apps/delete?permanent=true', ?, ?, ?)`,
+                [`r2audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`, targetAppId, key, req.user?.uid || "admin", adminEmail, new Date().toISOString()]
+              ).catch(() => {});
+            } catch (err: any) {
+              const errMsg = err?.message || "Delete failed";
+              failedR2Keys.push({ key, error: errMsg });
+              await executeD1Sql(
+                `INSERT INTO r2_cleanup_queue (id, app_id, r2_key, reason, attempt_count, last_error, status, created_at, updated_at)
+                 VALUES (?, ?, ?, 'permanent_delete', 1, ?, 'pending', ?, ?)`,
+                [`r2q_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`, targetAppId, key, errMsg, new Date().toISOString(), new Date().toISOString()]
+              ).catch(() => {});
+            }
+          }
+
+          if (failedR2Keys.length > 0) {
+            return res.status(502).json({
+              success: false,
+              message: `Failed to delete ${failedR2Keys.length} R2 file(s); they were queued for retry and the database record was preserved.`,
+              deletedR2Count,
+              failedR2Keys,
+            });
+          }
+
+          updateR2AppsCatalog().catch(() => {});
         }
 
         // 2. Delete from D1 authoritatively
@@ -11530,6 +12103,7 @@ async function startServer() {
           await executeD1Sql(`DELETE FROM deleted_apps WHERE LOWER(id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
           await executeD1Sql(`DELETE FROM app_backups WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
           await executeD1Sql(`DELETE FROM reviews WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
+          await executeD1Sql(`DELETE FROM app_assets WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
         } catch (d1Err: any) {
           console.warn("[POST /api/apps/delete] D1 permanent delete warning:", d1Err.message || d1Err);
         }
@@ -11560,11 +12134,12 @@ async function startServer() {
         serverAppsCache = null;
         serverAppsCacheTime = 0;
 
-        console.log(`[POST /api/apps/delete Audit - ${new Date().toISOString()}] App "${targetAppId}" permanently deleted from D1 and R2.`);
+        console.log(`[POST /api/apps/delete Audit - ${new Date().toISOString()}] App "${targetAppId}" permanently deleted from D1 and ${deletedR2Count} R2 objects.`);
 
         return res.status(200).json({
           success: true,
-          message: `Application "${appName}" permanently deleted from Cloudflare D1 and R2 storage.`
+          deletedR2Count,
+          message: `Application "${appName}" permanently deleted from Cloudflare D1 and R2 storage (${deletedR2Count} R2 objects removed).`
         });
       }
 
@@ -11708,44 +12283,103 @@ async function startServer() {
 
       let deletedR2Count = 0;
       let preservedSharedCount = 0;
+      const failedR2Keys: Array<{ key: string; error: string }> = [];
 
-      // 1. Permanently purge Cloudflare R2 objects associated with this application prefix
+      // 1. Permanently purge ALL Cloudflare R2 objects associated with this application (recursive + direct keys)
       if (r2Client) {
         try {
-          const appPrefix = `apps/${targetAppId}/`;
-          const listRes = await r2Client.send(new ListObjectsV2Command({
-            Bucket: R2_BUCKET_NAME,
-            Prefix: appPrefix
-          }));
+          const allAppsRows = await executeD1Sql("SELECT * FROM apps").catch(() => []);
+          const allBackups = await executeD1Sql("SELECT * FROM app_backups").catch(() => []);
+          const allAssets = await executeD1Sql("SELECT * FROM app_assets").catch(() => []);
+          const otherApps = [
+            ...(Array.isArray(allAppsRows) ? allAppsRows : []),
+            ...Object.values(appsCol || {}),
+          ].filter((a: any) => a && String(a.id || "").toLowerCase() !== targetAppId);
 
-          const objectsToDelete = listRes.Contents || [];
-          for (const obj of objectsToDelete) {
-            if (!obj.Key) continue;
-            const refCheck = getAssetReferenceCount(obj.Key, "", targetAppId);
-            if (refCheck.count === 0) {
-              try {
-                await deleteFromR2(obj.Key);
-                deletedR2Count++;
-                console.log(`[Safe R2 Permanent Delete] Deleted R2 object "${obj.Key}"`);
-              } catch (delErr: any) {
-                console.warn(`[Safe R2 Permanent Delete Warning] Failed to delete "${obj.Key}":`, delErr.message);
+          const protectedKeys = buildProtectedR2KeySet(
+            otherApps,
+            (allBackups || []).filter((b: any) => String(b?.app_id || b?.appId || "").toLowerCase() !== targetAppId),
+            (allAssets || []).filter((a: any) => String(a?.app_id || a?.appId || "").toLowerCase() !== targetAppId)
+          );
+
+          const candidateKeys = new Set<string>(collectAppOwnedR2Keys(targetApp));
+          for (const item of appAssetRecords) {
+            const k = cleanR2ObjectKey(item?.r2_key || item?.r2Key || "");
+            if (k) candidateKeys.add(k);
+          }
+          candidateKeys.add(cleanR2ObjectKey(generateR2MetadataKey(targetAppId)));
+
+          for (const prefix of buildAppR2Prefixes(targetAppId, targetApp)) {
+            let isTruncated = true;
+            let continuationToken: string | undefined = undefined;
+            while (isTruncated) {
+              const listRes: any = await r2Client.send(
+                new ListObjectsV2Command({
+                  Bucket: R2_BUCKET_NAME,
+                  Prefix: prefix,
+                  ContinuationToken: continuationToken,
+                  MaxKeys: 1000,
+                })
+              );
+              for (const obj of listRes.Contents || []) {
+                if (obj.Key) candidateKeys.add(cleanR2ObjectKey(obj.Key));
               }
-            } else {
-              preservedSharedCount++;
-              console.log(`[Safe R2 Permanent Delete] Preserved shared object "${obj.Key}" (referenced by other apps)`);
+              isTruncated = Boolean(listRes.IsTruncated);
+              continuationToken = listRes.NextContinuationToken;
             }
           }
 
-          // Delete metadata.json explicitly
-          const metaKey = generateR2MetadataKey(targetAppId);
-          try {
-            await deleteFromR2(metaKey);
-            deletedR2Count++;
-          } catch {}
+          for (const key of candidateKeys) {
+            if (!key) continue;
+            const refCheck = getAssetReferenceCount(key, "", targetAppId);
+            if (refCheck.count > 0 || protectedKeys.has(key)) {
+              preservedSharedCount++;
+              continue;
+            }
+            try {
+              await deleteFromR2(key);
+              let stillExists = false;
+              try {
+                const head = await getR2FileMetadata(key);
+                if (head) stillExists = true;
+              } catch {}
+              if (stillExists) {
+                throw new Error("R2 object still present after DeleteObjectCommand");
+              }
+              deletedR2Count++;
+              await executeD1Sql(
+                `INSERT INTO r2_cleanup_audit_logs (id, app_id, action, r2_key, status, details, admin_id, admin_email, created_at)
+                 VALUES (?, ?, 'PERMANENT_DELETE', ?, 'deleted', 'Verified removed during permanent app delete', ?, ?, ?)`,
+                [`r2audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`, targetAppId, key, req.user?.uid || "admin", req.user?.email || "admin", new Date().toISOString()]
+              ).catch(() => {});
+            } catch (delErr: any) {
+              const errMsg = delErr?.message || "Delete failed";
+              failedR2Keys.push({ key, error: errMsg });
+              await executeD1Sql(
+                `INSERT INTO r2_cleanup_queue (id, app_id, r2_key, reason, attempt_count, last_error, status, created_at, updated_at)
+                 VALUES (?, ?, ?, 'permanent_delete', 1, ?, 'pending', ?, ?)`,
+                [`r2q_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`, targetAppId, key, errMsg, new Date().toISOString(), new Date().toISOString()]
+              ).catch(() => {});
+            }
+          }
+
+          if (failedR2Keys.length > 0) {
+            return res.status(502).json({
+              success: false,
+              message: `Failed to remove ${failedR2Keys.length} R2 object(s); queued in retry table and preserved DB row until cleanup completes.`,
+              deletedR2Count,
+              preservedSharedCount,
+              failedR2Keys,
+            });
+          }
 
           updateR2AppsCatalog().catch(() => {});
         } catch (r2ScanErr: any) {
           console.warn("[Safe R2 Permanent Delete Scan Warning]", r2ScanErr.message);
+          return res.status(502).json({
+            success: false,
+            message: `R2 storage cleanup error: ${r2ScanErr?.message || "Failed to scan R2 objects."}`,
+          });
         }
       }
 
@@ -11757,10 +12391,11 @@ async function startServer() {
 
       // 2. Remove app listing from Cloudflare D1
       try {
-        await executeD1Sql(`DELETE FROM apps WHERE id = ${escapeSqlString(targetAppId)}`).catch(() => {});
-        await executeD1Sql(`DELETE FROM deleted_apps WHERE id = ${escapeSqlString(targetAppId)}`).catch(() => {});
-        await executeD1Sql(`DELETE FROM app_backups WHERE app_id = ${escapeSqlString(targetAppId)}`).catch(() => {});
-        await executeD1Sql(`DELETE FROM reviews WHERE app_id = ${escapeSqlString(targetAppId)}`).catch(() => {});
+        await executeD1Sql(`DELETE FROM apps WHERE LOWER(id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
+        await executeD1Sql(`DELETE FROM deleted_apps WHERE LOWER(id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
+        await executeD1Sql(`DELETE FROM app_backups WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
+        await executeD1Sql(`DELETE FROM reviews WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
+        await executeD1Sql(`DELETE FROM app_assets WHERE LOWER(app_id) = ${escapeSqlString(targetAppId)}`).catch(() => {});
       } catch (d1DelErr: any) {
         console.warn("[delete-permanent] D1 delete warning:", d1DelErr.message || d1DelErr);
       }
@@ -12490,7 +13125,7 @@ async function startServer() {
     }
   });
 
-  // Retrieve comprehensive Store Analytics overview with cards and charts
+  // Retrieve comprehensive Store Analytics overview with cards and charts (Africa/Lagos UTC+1)
   app.get(["/api/analytics/stats", "/api/analytics/overview"], requirePermission(["analytics.view_all", "analytics.view_own"]), async (req, res) => {
     try {
       const storageMetrics = await computeR2StorageMetrics();
@@ -12498,8 +13133,40 @@ async function startServer() {
       const startDate = req.query.startDate as string;
       const endDate = req.query.endDate as string;
       const overview = getStoreAnalyticsOverview(storageMetrics, timeRange, startDate, endDate);
-      res.setHeader("Cache-Control", "no-cache");
-      return res.json(overview);
+      const lagosRange = resolveLagosDateRange(timeRange, startDate, endDate);
+
+      let registeredUsers = 0;
+      let newUserRegistrations = 0;
+      try {
+        const totalRows = await executeD1Sql("SELECT COUNT(*) as cnt FROM users").catch(() => []);
+        if (totalRows?.[0]?.cnt !== undefined) {
+          registeredUsers = Number(totalRows[0].cnt) || 0;
+        }
+        const regRows = await executeD1Sql(
+          "SELECT COUNT(*) as cnt FROM users WHERE created_at >= ? AND created_at < ?",
+          [lagosRange.startIso, lagosRange.endIso]
+        ).catch(() => []);
+        if (regRows?.[0]?.cnt !== undefined) {
+          newUserRegistrations = Number(regRows[0].cnt) || 0;
+        }
+      } catch {}
+
+      if (registeredUsers === 0) {
+        const usersCol = loadLocalCollection("users");
+        const userList = Object.values(usersCol || {}) as any[];
+        registeredUsers = userList.length;
+        newUserRegistrations = userList.filter((u) => {
+          const ts = new Date(u?.createdAt || u?.created_at || "").getTime();
+          return Number.isFinite(ts) && ts >= lagosRange.startMs && ts < lagosRange.endMs;
+        }).length;
+      }
+
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res.json({
+        ...overview,
+        registeredUsers,
+        newUserRegistrations,
+      });
     } catch (e: any) {
       console.error("[/api/analytics/overview Error]", e);
       return res.status(500).json({ error: e?.message || "Failed to load store analytics." });
@@ -13819,154 +14486,134 @@ async function startServer() {
       return res.status(400).json({ success: false, message: "Email is required" });
     }
 
-    const emailLower = email.toLowerCase().trim();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(emailLower)) {
+    const emailLower = String(email).toLowerCase().trim();
+    if (!EMAIL_REGEX.test(emailLower)) {
       return res.status(400).json({ success: false, message: "Invalid email address format." });
     }
 
-    // 1. Verify RESEND_API_KEY exists before sending
-    const apiKey = process.env.RESEND_API_KEY;
-    if (!apiKey) {
-      return res.status(400).json({ 
-        success: false, 
-        message: "Missing RESEND_API_KEY environment variable. Please configure it in your AI Studio secrets panel." 
+    const resendConfig = resolveResendConfig(process.env as any, "Express / Node Server");
+    if (resendConfig.status !== "CONFIGURED" || !resendConfig.senderDomainValid) {
+      const errCode = !resendConfig.hasKey
+        ? "RESEND_SECRET_NOT_BOUND"
+        : !resendConfig.keyFormatValid
+        ? "INVALID_API_KEY_FORMAT"
+        : "UNVERIFIED_SENDER_DOMAIN";
+      const errMsg = !resendConfig.hasKey
+        ? "Missing RESEND_API_KEY configuration."
+        : !resendConfig.keyFormatValid
+        ? "RESEND_API_KEY format is invalid (must start with 're_')."
+        : `RESEND_FROM_EMAIL ("${resendConfig.senderAddress}") must use your verified Resend domain.`;
+      return res.status(500).json({
+        success: false,
+        code: errCode,
+        message: errMsg,
       });
     }
 
-    // 2. Validate that the API key is valid (upfront check for standard pattern)
-    if (!apiKey.startsWith("re_") || apiKey.length < 10) {
-      return res.status(400).json({ 
-        success: false, 
-        message: "Invalid Resend API Key format. Resend API keys must start with 're_'." 
-      });
-    }
-
-    // 3. Ensure the sender email is configured or use default
-    const senderEmail = process.env.RESEND_SENDER_EMAIL || "onboarding@resend.dev";
-
-    // 4. Generate a secure 6-digit OTP
     const secureOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const nowIso = new Date().toISOString();
+    const expiresAtIso = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
-    // 5. Save the OTP with a 10-minute expiration to Firestore
+    let savedFirestore = false;
     try {
       await adminSetDoc("otps", emailLower, {
         email: emailLower,
         otp: secureOtp,
-        expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+        expiresAt: expiresAtIso,
         verified: false,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       });
-      console.log(`[OTP] Saved secure OTP for ${emailLower} in Firestore.`);
+      savedFirestore = true;
     } catch (dbErr: any) {
-      console.error("[OTP] Failed to save OTP in Firestore:", dbErr);
-      return res.status(500).json({
+      console.warn("[OTP] Firestore write failed, using D1 auth_tokens fallback:", dbErr?.message || dbErr);
+    }
+
+    await executeD1Sql(
+      `INSERT INTO auth_tokens (id, email, token_type, code, verified, used, expires_at, created_at)
+       VALUES (?, ?, 'otp', ?, 0, 0, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET code = excluded.code, verified = 0, used = 0, expires_at = excluded.expires_at, created_at = excluded.created_at`,
+      [`otp:${emailLower}`, emailLower, secureOtp, expiresAtIso, nowIso]
+    ).catch((err) => {
+      if (!savedFirestore) throw err;
+    });
+
+    const subject = "Verify Your Email Address - Tonygists App Store";
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
+        <h2 style="color: #4f46e5; text-align: center;">Verify Your Email Address</h2>
+        <p style="color: #334155; font-size: 16px; line-height: 1.5;">Thank you for registering on Tonygists App Store. To complete your account verification, please use the following 6-digit security code:</p>
+        <div style="text-align: center; margin: 30px 0;">
+          <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #1e1b4b; background-color: #f0fdf4; padding: 10px 20px; border: 2px dashed #4ade80; border-radius: 8px; display: inline-block;">${secureOtp}</span>
+        </div>
+        <p style="color: #64748b; font-size: 14px; line-height: 1.5; text-align: center;">This verification code is valid for 10 minutes. If you did not request this verification, please ignore this email.</p>
+        <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
+        <p style="color: #94a3b8; font-size: 12px; text-align: center;">Tonygists App Store &copy; 2026. All rights reserved.</p>
+      </div>
+    `;
+
+    const sendRes = await sendResendEmail({
+      config: resendConfig,
+      to: emailLower,
+      subject,
+      text: `Your Tonygists App Store verification code is: ${secureOtp}. Valid for 10 minutes.`,
+      html,
+    });
+
+    await executeD1Sql(
+      `INSERT INTO email_logs (id, email_type, recipient_email, sender_email, subject, status, resend_email_id, error_message, runtime, binding_source, created_at)
+       VALUES (?, 'otp_verification', ?, ?, ?, ?, ?, ?, 'express', ?, ?)`,
+      [
+        `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+        emailLower,
+        resendConfig.senderAddress,
+        subject,
+        sendRes.ok ? "Sent" : "Failed",
+        sendRes.resendEmailId,
+        sendRes.errorMessage || null,
+        resendConfig.secretBindingSource,
+        nowIso,
+      ]
+    ).catch(() => {});
+
+    if (!sendRes.ok) {
+      return res.status(sendRes.httpStatus).json({
         success: false,
-        message: `Failed to register OTP in security database: ${dbErr?.message || dbErr}`
+        code: sendRes.errorCode,
+        message: sendRes.errorMessage || "Failed to send verification OTP email.",
       });
     }
 
-    // Output beautifully to console as backup/debugging
-    console.log(`
-┌────────────────────────────────────────────────────────┐
-│             TONYGISTS APP STORE - SECURITY             │
-├────────────────────────────────────────────────────────┤
-│ To:  ${emailLower.padEnd(46)} │
-│ Subject: Verify Your Email Address                     │
-├────────────────────────────────────────────────────────┤
-│ Your secure 6-digit verification code is:             │
-│                                                        │
-│                    [ ${secureOtp} ]                         │
-│                                                        │
-│ This code will expire in 10 minutes.                   │
-│ If you didn't request this, please ignore this email.  │
-└────────────────────────────────────────────────────────┘
-`);
+    return res.status(200).json({
+      success: true,
+      message: "Verification code sent to your email.",
+    });
+  });
 
-    // 6. Send the OTP using the official Resend API via fetch
+  // Verify 6-digit OTP (D1 + Firestore parity fallback)
+  app.post("/api/auth/verify-otp", express.json(), async (req, res) => {
     try {
-      console.log(`[Resend] Initiating delivery of verification OTP to ${emailLower} from ${senderEmail}...`);
-      
-      const payload = {
-        from: senderEmail,
-        to: emailLower,
-        subject: "Verify Your Email Address - Tonygists App Store",
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
-            <h2 style="color: #4f46e5; text-align: center;">Verify Your Email Address</h2>
-            <p style="color: #334155; font-size: 16px; line-height: 1.5;">Thank you for registering on Tonygists App Store. To complete your account verification, please use the following 6-digit security code:</p>
-            <div style="text-align: center; margin: 30px 0;">
-              <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #1e1b4b; background-color: #f0fdf4; padding: 10px 20px; border: 2px dashed #4ade80; border-radius: 8px; display: inline-block;">${secureOtp}</span>
-            </div>
-            <p style="color: #64748b; font-size: 14px; line-height: 1.5; text-align: center;">This verification code is valid for 10 minutes. If you did not request this verification, please ignore this email.</p>
-            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
-            <p style="color: #94a3b8; font-size: 12px; text-align: center;">Tonygists App Store &copy; 2026. All rights reserved.</p>
-          </div>
-        `
-      };
-
-      const response = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payload)
-      });
-
-      // 7. Log the complete Resend API response for debugging
-      const resText = await response.text();
-      console.log(`[Resend] API response status: ${response.status} ${response.statusText}`);
-      console.log(`[Resend] API response body:`, resText);
-
-      let resData: any = {};
-      try {
-        resData = JSON.parse(resText);
-      } catch (jsonErr) {
-        console.warn("[Resend] Could not parse API response body as JSON:", jsonErr);
+      const emailLower = String(req.body?.email || "").trim().toLowerCase();
+      const otp = String(req.body?.otp || "").trim();
+      if (!emailLower || !otp) {
+        return res.status(400).json({ success: false, message: "Email and 6-digit verification code are required." });
       }
 
-      // 8. Handle errors beautifully
-      if (!response.ok) {
-        const errorMsg = resData?.message || resData?.error?.message || resText || "Unknown Resend API error";
-        
-        // 9. Handle errors such as invalid API key, sender not verified, rate limit exceeded, network failure, and invalid email address
-        let friendlyError = errorMsg;
-        if (response.status === 401) {
-          friendlyError = `Invalid Resend API Key. Please verify the key is correct and has appropriate permissions.`;
-        } else if (response.status === 403) {
-          if (errorMsg.toLowerCase().includes("domain") || errorMsg.toLowerCase().includes("verify")) {
-            friendlyError = `The sender email "${senderEmail}" is not a verified Resend sender. Please use onboarding@resend.dev or verify your custom domain in the Resend dashboard.`;
-          } else if (errorMsg.toLowerCase().includes("testing email") || errorMsg.toLowerCase().includes("restriction")) {
-            friendlyError = `Resend Free Tier Restriction: You can only send testing emails to your own registered account email (${emailLower} is unverified in Resend). To email others, verify a custom domain.`;
-          } else {
-            friendlyError = `Permission denied by Resend: ${errorMsg}`;
-          }
-        } else if (response.status === 429) {
-          friendlyError = `Rate limit exceeded on Resend API. Please try again in a few minutes.`;
-        } else if (response.status === 400) {
-          friendlyError = `Invalid request or email format: ${errorMsg}`;
-        } else {
-          friendlyError = `Resend API Error: ${errorMsg}`;
+      const d1Rows = await executeD1Sql("SELECT * FROM auth_tokens WHERE id = ? LIMIT 1", [`otp:${emailLower}`]).catch(() => []);
+      const row = d1Rows?.[0];
+      if (row) {
+        if (String(row.expires_at || "") < new Date().toISOString()) {
+          return res.status(400).json({ success: false, message: "The verification code has expired. Please request a new one." });
         }
-
-        console.error(`[Resend] API failed with friendly error: ${friendlyError}`);
-        return res.status(response.status).json({ success: false, message: friendlyError });
+        if (String(row.code || "") !== otp) {
+          return res.status(400).json({ success: false, message: "Invalid verification code. Please check and try again." });
+        }
+        await executeD1Sql("UPDATE auth_tokens SET verified = 1 WHERE id = ?", [`otp:${emailLower}`]).catch(() => {});
+        return res.json({ success: true, verified: true });
       }
 
-      // 10. Return HTTP 200 on success and send the verification code to the user's email
-      return res.status(200).json({ 
-        success: true, 
-        message: "Verification code sent to your email.",
-        otp: secureOtp 
-      });
-
-    } catch (fetchErr: any) {
-      console.error("[Resend] Critical connection error while sending email:", fetchErr);
-      return res.status(502).json({
-        success: false,
-        message: `Network failure: Failed to connect to Resend API. Details: ${fetchErr?.message || fetchErr}`
-      });
+      return res.status(404).json({ success: false, message: "No verification code found for this email. Please request a new one." });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to verify OTP." });
     }
   });
 
@@ -13977,146 +14624,134 @@ async function startServer() {
       return res.status(400).json({ success: false, message: "Email is required" });
     }
 
-    const emailLower = email.toLowerCase().trim();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(emailLower)) {
+    const emailLower = String(email).toLowerCase().trim();
+    if (!EMAIL_REGEX.test(emailLower)) {
       return res.status(400).json({ success: false, message: "Invalid email address format." });
     }
 
     try {
-      // 1. Verify user exists in Firestore users collection
-      const usersRef = collection(db, "users");
-      const q = query(usersRef, where("email", "==", emailLower));
-      const querySnap = await getDocs(q);
-      
-      if (querySnap.empty) {
+      let uid = "";
+      try {
+        const usersRef = collection(db, "users");
+        const q = query(usersRef, where("email", "==", emailLower));
+        const querySnap = await getDocs(q);
+        if (!querySnap.empty) {
+          uid = querySnap.docs[0].id;
+        }
+      } catch {}
+
+      if (!uid) {
+        const d1UserRows = await executeD1Sql("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1", [emailLower]).catch(() => []);
+        if (d1UserRows?.[0]?.id) {
+          uid = String(d1UserRows[0].id);
+        }
+      }
+
+      if (!uid) {
         return res.status(404).json({ success: false, message: "No account found with this email address." });
       }
-      
-      const uid = querySnap.docs[0].id;
-      let oobCode = ""; // Keep placeholder to avoid breaking any other db structures, but set to empty since we handle it natively
 
-      // 2. Rate limit check: only allow 1 reset code request per 60 seconds
-      const docRef = doc(db, "password_resets", emailLower);
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const resetData = docSnap.data();
-        if (resetData && resetData.createdAt) {
-          const lastCreated = new Date(resetData.createdAt).getTime();
-          const now = Date.now();
-          if (now - lastCreated < 60 * 1000) {
-            return res.status(429).json({
-              success: false,
-              message: "Too many password reset requests. Please wait 60 seconds before trying again."
-            });
-          }
+      const d1TokenRows = await executeD1Sql("SELECT * FROM auth_tokens WHERE id = ? LIMIT 1", [`reset:${emailLower}`]).catch(() => []);
+      if (d1TokenRows?.[0]?.created_at) {
+        const lastCreated = new Date(d1TokenRows[0].created_at).getTime();
+        if (Date.now() - lastCreated < 60 * 1000) {
+          return res.status(429).json({
+            success: false,
+            message: "Too many password reset requests. Please wait 60 seconds before trying again."
+          });
         }
       }
 
-      // 3. Generate secure 6-digit OTP verification code
-      const secureCode = Math.floor(100000 + Math.random() * 900000).toString();
+      const resendConfig = resolveResendConfig(process.env as any, "Express / Node Server");
+      if (resendConfig.status !== "CONFIGURED" || !resendConfig.senderDomainValid) {
+        const errCode = !resendConfig.hasKey
+          ? "RESEND_SECRET_NOT_BOUND"
+          : !resendConfig.keyFormatValid
+          ? "INVALID_API_KEY_FORMAT"
+          : "UNVERIFIED_SENDER_DOMAIN";
+        const errMsg = !resendConfig.hasKey
+          ? "Missing RESEND_API_KEY configuration."
+          : !resendConfig.keyFormatValid
+          ? "RESEND_API_KEY format is invalid (must start with 're_')."
+          : `RESEND_FROM_EMAIL ("${resendConfig.senderAddress}") must use your verified Resend domain.`;
+        return res.status(500).json({
+          success: false,
+          code: errCode,
+          message: errMsg,
+        });
+      }
 
-      // 4. Save to Firestore under 'password_resets' (Ensure 1 active token per account by using emailLower as key)
+      const secureCode = Math.floor(100000 + Math.random() * 900000).toString();
+      const nowIso = new Date().toISOString();
+      const expiresAtIso = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
       await adminSetDoc("password_resets", emailLower, {
         email: emailLower,
-        uid: uid,
+        uid,
         code: secureCode,
-        oobCode: oobCode,
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(), // 15-minute expiration
+        oobCode: "",
+        expiresAt: expiresAtIso,
         used: false,
-        createdAt: new Date().toISOString()
-      });
+        createdAt: nowIso
+      }).catch(() => {});
 
-      console.log(`[Forgot Password] Generated OTP reset code: ${secureCode} for ${emailLower}`);
+      await executeD1Sql(
+        `INSERT INTO auth_tokens (id, email, uid, token_type, code, verified, used, expires_at, created_at)
+         VALUES (?, ?, ?, 'password_reset', ?, 0, 0, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET uid = excluded.uid, code = excluded.code, used = 0, expires_at = excluded.expires_at, created_at = excluded.created_at`,
+        [`reset:${emailLower}`, emailLower, uid, secureCode, expiresAtIso, nowIso]
+      ).catch(() => {});
 
-      // 5. Send OTP reset code using Resend
-      const apiKey = process.env.RESEND_API_KEY;
-      if (!apiKey) {
-        return res.status(400).json({
-          success: false,
-          message: "Missing RESEND_API_KEY environment variable. Please configure it in your AI Studio secrets panel."
-        });
-      }
-
-      if (!apiKey.startsWith("re_") || apiKey.length < 10) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid Resend API Key format. Resend API keys must start with 're_'."
-        });
-      }
-
-      const senderEmail = process.env.RESEND_SENDER_EMAIL || "onboarding@resend.dev";
-      const payload = {
-        from: senderEmail,
-        to: emailLower,
-        subject: "Verify Password Reset - Tonygists App Store",
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
-            <h2 style="color: #4f46e5; text-align: center;">Reset Your Password</h2>
-            <p style="color: #334155; font-size: 16px; line-height: 1.5;">You requested a password reset for your Tonygists account. Please use the following 6-digit verification code to reset your password:</p>
-            <div style="text-align: center; margin: 30px 0;">
-              <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #1e1b4b; background-color: #fef2f2; padding: 10px 20px; border: 2px dashed #f87171; border-radius: 8px; display: inline-block;">${secureCode}</span>
-            </div>
-            <p style="color: #64748b; font-size: 14px; line-height: 1.5; text-align: center;">This security code is valid for 15 minutes. If you did not request a password reset, please ignore this email.</p>
-            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
-            <p style="color: #94a3b8; font-size: 12px; text-align: center;">Tonygists App Store &copy; 2026. All rights reserved.</p>
+      const subject = "Verify Password Reset - Tonygists App Store";
+      const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
+          <h2 style="color: #4f46e5; text-align: center;">Reset Your Password</h2>
+          <p style="color: #334155; font-size: 16px; line-height: 1.5;">You requested a password reset for your Tonygists account. Please use the following 6-digit verification code to reset your password:</p>
+          <div style="text-align: center; margin: 30px 0;">
+            <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #1e1b4b; background-color: #fef2f2; padding: 10px 20px; border: 2px dashed #f87171; border-radius: 8px; display: inline-block;">${secureCode}</span>
           </div>
-        `
-      };
+          <p style="color: #64748b; font-size: 14px; line-height: 1.5; text-align: center;">This security code is valid for 15 minutes. If you did not request a password reset, please ignore this email.</p>
+          <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
+          <p style="color: #94a3b8; font-size: 12px; text-align: center;">Tonygists App Store &copy; 2026. All rights reserved.</p>
+        </div>
+      `;
 
-      console.log(`[Resend] Initiating delivery of password reset OTP to ${emailLower} from ${senderEmail}...`);
-      const response = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payload)
+      const sendRes = await sendResendEmail({
+        config: resendConfig,
+        to: emailLower,
+        subject,
+        text: `Your Tonygists App Store password reset code is: ${secureCode}. Valid for 15 minutes.`,
+        html,
       });
 
-      const resText = await response.text();
-      console.log(`[Resend] Password reset API response status: ${response.status} ${response.statusText}`);
-      console.log(`[Resend] Password reset API response body:`, resText);
+      await executeD1Sql(
+        `INSERT INTO email_logs (id, email_type, recipient_email, sender_email, subject, status, resend_email_id, error_message, runtime, binding_source, created_at)
+         VALUES (?, 'password_reset', ?, ?, ?, ?, ?, ?, 'express', ?, ?)`,
+        [
+          `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+          emailLower,
+          resendConfig.senderAddress,
+          subject,
+          sendRes.ok ? "Sent" : "Failed",
+          sendRes.resendEmailId,
+          sendRes.errorMessage || null,
+          resendConfig.secretBindingSource,
+          nowIso,
+        ]
+      ).catch(() => {});
 
-      let resData: any = {};
-      try {
-        resData = JSON.parse(resText);
-      } catch (jsonErr) {
-        console.warn("[Resend] Could not parse API response body as JSON:", jsonErr);
+      if (!sendRes.ok) {
+        return res.status(sendRes.httpStatus).json({
+          success: false,
+          code: sendRes.errorCode,
+          message: sendRes.errorMessage || "Failed to send password reset code.",
+        });
       }
 
-      if (!response.ok) {
-        const errorMsg = resData?.message || resData?.error?.message || resText || "Unknown Resend API error";
-        let friendlyError = errorMsg;
-        if (response.status === 401) {
-          friendlyError = `Invalid Resend API Key. Please verify the key is correct and has appropriate permissions.`;
-        } else if (response.status === 403) {
-          if (errorMsg.toLowerCase().includes("domain") || errorMsg.toLowerCase().includes("verify")) {
-            friendlyError = `The sender email "${senderEmail}" is not a verified Resend sender. Please use onboarding@resend.dev or verify your custom domain in the Resend dashboard.`;
-          } else if (errorMsg.toLowerCase().includes("testing email") || errorMsg.toLowerCase().includes("restriction")) {
-            friendlyError = `Resend Free Tier Restriction: You can only send testing emails to your own registered account email (${emailLower} is unverified in Resend). To email others, verify a custom domain.`;
-          } else {
-            friendlyError = `Permission denied by Resend: ${errorMsg}`;
-          }
-        } else if (response.status === 429) {
-          friendlyError = `Rate limit exceeded on Resend API. Please try again in a few minutes.`;
-        } else if (response.status === 400) {
-          friendlyError = `Invalid request or email format: ${errorMsg}`;
-        } else {
-          friendlyError = `Resend API Error: ${errorMsg}`;
-        }
-
-        console.error(`[Resend] API failed with friendly error: ${friendlyError}`);
-        return res.status(response.status).json({ success: false, message: friendlyError });
-      }
-
-      // Success response - display "A password reset link has been sent to your email."
       return res.status(200).json({
         success: true,
-        message: "A password reset link has been sent to your email.",
-        code: secureCode
+        message: "A password reset code has been sent to your email.",
       });
-
     } catch (err: any) {
       console.error("[Forgot Password] Critical error:", err);
       return res.status(500).json({
@@ -14126,68 +14761,72 @@ async function startServer() {
     }
   });
 
-  // API: Reset Password - verify the 6-digit OTP code, hash the new password using bcrypt, and update Firebase Auth
+  // API: Reset Password - verify 6-digit code, update D1 PBKDF2 + Firestore bcrypt hash
   app.post("/api/auth/reset-password", express.json(), async (req, res) => {
     const { email, code, newPassword } = req.body;
     if (!email || !code || !newPassword) {
       return res.status(400).json({ success: false, message: "Email, reset code, and new password are required." });
     }
 
-    const emailLower = email.toLowerCase().trim();
-    if (newPassword.length < 8) {
+    const emailLower = String(email).toLowerCase().trim();
+    if (String(newPassword).length < 8) {
       return res.status(400).json({ success: false, message: "Password must be at least 8 characters long." });
     }
 
     try {
-      // 1. Fetch OTP from Firestore
-      const docRef = doc(db, "password_resets", emailLower);
-      const docSnap = await getDoc(docRef);
-      if (!docSnap.exists()) {
+      let resetData: any = null;
+      try {
+        const docSnap = await getDoc(doc(db, "password_resets", emailLower));
+        if (docSnap.exists()) resetData = docSnap.data();
+      } catch {}
+
+      if (!resetData) {
+        const d1Rows = await executeD1Sql("SELECT * FROM auth_tokens WHERE id = ? LIMIT 1", [`reset:${emailLower}`]).catch(() => []);
+        if (d1Rows?.[0]) {
+          resetData = {
+            uid: d1Rows[0].uid,
+            code: d1Rows[0].code,
+            used: Boolean(d1Rows[0].used),
+            expiresAt: d1Rows[0].expires_at,
+          };
+        }
+      }
+
+      if (!resetData) {
         return res.status(400).json({ success: false, message: "No active password reset request found for this email." });
       }
-
-      const resetData = docSnap.data();
-      if (!resetData) {
-        return res.status(400).json({ success: false, message: "Invalid reset data." });
-      }
-
-      // 2. Prevent reuse of expired reset links/codes
       if (resetData.used) {
         return res.status(400).json({ success: false, message: "This password reset code has already been used." });
       }
-
-      const now = new Date().toISOString();
-      if (resetData.expiresAt < now) {
+      if (String(resetData.expiresAt || "") < new Date().toISOString()) {
         return res.status(400).json({ success: false, message: "The password reset code has expired. Please request a new one." });
       }
-
-      // 3. Verify the code
-      if (resetData.code !== code.trim()) {
+      if (String(resetData.code || "") !== String(code).trim()) {
         return res.status(400).json({ success: false, message: "Invalid password reset verification code." });
       }
 
-      // 4. Store the new password securely in Firestore using bcrypt hashing
-      let uid = resetData.uid;
+      const uid = String(resetData.uid || "").trim();
       const hashedPassword = bcryptjs.hashSync(newPassword, 10);
-      try {
-        await adminSetDoc("users", uid, { passwordHash: hashedPassword }, { merge: true });
-        console.log(`[Reset Password] Saved secure bcrypt hash in Firestore profile for user: ${uid}`);
-      } catch (dbErr: any) {
-        console.error("[Reset Password] Failed to save bcrypt hash in Firestore:", dbErr);
-        return res.status(500).json({
-          success: false,
-          message: `Failed to save password hash in security database: ${dbErr?.message || dbErr}`
-        });
+      if (uid) {
+        await adminSetDoc("users", uid, { passwordHash: hashedPassword }, { merge: true }).catch(() => {});
       }
 
-      // 6. Mark reset token as used (Prevent reuse)
-      await adminSetDoc("password_resets", emailLower, { used: true }, { merge: true });
+      // Sync PBKDF2 password hash into Cloudflare D1 users table for Worker /api/auth/login parity
+      const d1Pbkdf2Hash = crypto
+        .pbkdf2Sync(String(newPassword), "tonygists-d1-auth-salt-v1", 100000, 32, "sha256")
+        .toString("hex");
+      await executeD1Sql(
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE LOWER(email) = LOWER(?)",
+        [d1Pbkdf2Hash, new Date().toISOString(), emailLower]
+      ).catch(() => {});
+
+      await adminSetDoc("password_resets", emailLower, { used: true }, { merge: true }).catch(() => {});
+      await executeD1Sql("UPDATE auth_tokens SET used = 1 WHERE id = ?", [`reset:${emailLower}`]).catch(() => {});
 
       return res.status(200).json({
         success: true,
         message: "Your password has been successfully reset. You can now sign in with your new password."
       });
-
     } catch (err: any) {
       console.error("[Reset Password] Critical error:", err);
       return res.status(500).json({

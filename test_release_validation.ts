@@ -23,6 +23,23 @@ import {
   hydrateUserPermissions,
   hasUserPermission,
 } from "./src/lib/permissions";
+import {
+  resolveResendConfig,
+  sendResendEmail,
+  buildTransactionalEmailHtml,
+} from "./src/lib/emailService";
+import {
+  getLagosDateString,
+  getLagosMidnightUtc,
+  resolveLagosDateRange,
+  getBucketKeyForTimestamp,
+} from "./src/lib/lagosTime";
+import {
+  collectAppOwnedR2Keys,
+  buildAppR2Prefixes,
+  buildProtectedR2KeySet,
+  classifyR2ApkObject,
+} from "./src/lib/r2KeyUtils";
 
 // Test 1: Filename Version Extraction Helper
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
@@ -252,7 +269,7 @@ async function runTests() {
         },
         async first() {
           if (sql.includes("SELECT 1 as ok")) return { ok: 1 };
-          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 10 };
+          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 14 };
           if (sql.includes("FROM users WHERE id = ?")) return memUsers.get(bound[0]) || null;
           if (sql.includes("FROM fraud_reports WHERE id = ?")) return memReports.get(bound[0]) || null;
           return null;
@@ -265,7 +282,8 @@ async function runTests() {
                 "reviews", "notifications", "fcm_tokens", "coupons", "sales", "downloads",
                 "pending_payments", "premium_requests", "audit_logs", "app_assets", "html_blocks",
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
-                "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents"
+                "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
+                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs"
               ].map((name) => ({ name })),
             };
           }
@@ -556,7 +574,8 @@ async function runTests() {
                 "reviews", "notifications", "fcm_tokens", "coupons", "sales", "downloads",
                 "pending_payments", "premium_requests", "audit_logs", "app_assets", "html_blocks",
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
-                "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents"
+                "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
+                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs"
               ].map((name) => ({ name })),
             };
           }
@@ -947,6 +966,214 @@ async function runTests() {
     if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
     if (prevDocument === undefined) delete (globalThis as any).document;
   }
+
+  // Test 16: Resend Secret Normalization, Aliases, Error Mapping & Secret-Free Diagnostics
+  console.log("\n[Test 16] Resend Email Service & Worker Secret Diagnostics:");
+  const quotedCfg = resolveResendConfig(
+    { RESEND_API_KEY: '  "re_test_quoted_123456"  ', RESEND_FROM_EMAIL: "Tonygists <support@tonygists.name.ng>", DB: {} },
+    "Cloudflare Worker"
+  );
+  assert.equal(quotedCfg.hasKey, true);
+  assert.equal(quotedCfg.keyFormatValid, true);
+  assert.equal(quotedCfg.status, "CONFIGURED");
+  assert.equal(quotedCfg.apiKey, "re_test_quoted_123456");
+  assert.equal(quotedCfg.secretBindingSource, "env.RESEND_API_KEY");
+  assert.equal(quotedCfg.senderDomainValid, true);
+
+  const aliasCfg = resolveResendConfig({ RESEND_SECRET: "re_alias_987654321", DB: {} });
+  assert.equal(aliasCfg.status, "CONFIGURED");
+  assert.equal(aliasCfg.secretBindingSource, "env.RESEND_SECRET");
+
+  const badKeyCfg = resolveResendConfig({ RESEND_API_KEY: "not_a_resend_key", DB: {} });
+  assert.equal(badKeyCfg.status, "INVALID_FORMAT");
+  const badKeySend = await sendResendEmail({
+    config: badKeyCfg,
+    to: "user@example.com",
+    subject: "Test",
+    text: "Hello",
+  });
+  assert.equal(badKeySend.ok, false);
+  assert.equal(badKeySend.errorCode, "INVALID_API_KEY_FORMAT");
+
+  const personalFromCfg = resolveResendConfig({
+    RESEND_API_KEY: "re_valid_1234567890",
+    RESEND_FROM_EMAIL: "owner@gmail.com",
+  });
+  assert.equal(personalFromCfg.senderDomainValid, false);
+  const personalFromSend = await sendResendEmail({
+    config: personalFromCfg,
+    to: "user@example.com",
+    subject: "Test",
+    text: "Hello",
+  });
+  assert.equal(personalFromSend.errorCode, "UNVERIFIED_SENDER_DOMAIN");
+
+  const prevEmailFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ message: "API key is invalid" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    })) as any;
+  try {
+    const res401 = await sendResendEmail({
+      config: quotedCfg,
+      to: "user@example.com",
+      subject: "Test",
+      text: "Hello world",
+    });
+    assert.equal(res401.ok, false);
+    assert.equal(res401.httpStatus, 401);
+    assert.equal(res401.errorCode, "RESEND_UNAUTHORIZED");
+    assert(!res401.errorMessage?.includes("re_test_quoted_123456"), "Error message must never echo secret");
+  } finally {
+    globalThis.fetch = prevEmailFetch;
+  }
+
+  const diagHtml = buildTransactionalEmailHtml({
+    title: "Verification",
+    bodyText: "Code attached",
+    highlightCode: "123456",
+  });
+  assert(diagHtml.includes("123456"));
+
+  const diagRes = await handleExtendedWorkerRoutes(
+    new Request("https://tonygists.test/api/admin/email/diagnostics", {
+      method: "GET",
+      headers: { Authorization: "Bearer user_super_owner" },
+    }),
+    { ...rbacEnv, RESEND_API_KEY: "re_super_secret_should_never_leak" },
+    new URL("https://tonygists.test/api/admin/email/diagnostics"),
+    "/api/admin/email/diagnostics",
+    "GET",
+    {},
+    (r) => r
+  );
+  assert.equal(diagRes?.status, 200);
+  const diagText = await diagRes!.text();
+  assert(!diagText.includes("re_super_secret_should_never_leak"), "Diagnostics response must never leak raw secret");
+  const diagJson = JSON.parse(diagText);
+  assert.equal(diagJson.success, true);
+  assert.equal(diagJson.diagnostics?.resendApiKeyConfigured, true);
+  assert.equal(diagJson.diagnostics?.resendApiKeyStatus, "CONFIGURED");
+  console.log("  ✓ Resend secret normalization, aliases, error mapping, and zero-leak diagnostics verified.");
+
+  // Test 17: Africa/Lagos (UTC+1) Midnight Boundaries & Analytics Period Resolution
+  console.log("\n[Test 17] Africa/Lagos (UTC+1) Date Filtering & Chronological Buckets:");
+  // 2026-11-15T23:30:00Z == 2026-11-16T00:30:00+01:00 in Africa/Lagos
+  const lagosNextDayUtcMs = Date.parse("2026-11-15T23:30:00.000Z");
+  assert.equal(getLagosDateString(lagosNextDayUtcMs), "2026-11-16");
+  assert.equal(getLagosMidnightUtc("2026-11-16"), Date.parse("2026-11-15T23:00:00.000Z"));
+
+  const nowSampleMs = Date.parse("2026-11-16T12:00:00.000Z");
+  const todayRange = resolveLagosDateRange("today", null, null, nowSampleMs);
+  const yesterdayRange = resolveLagosDateRange("yesterday", null, null, nowSampleMs);
+  const sevenDayRange = resolveLagosDateRange("7days", null, null, nowSampleMs);
+  const thirtyDayRange = resolveLagosDateRange("30days", null, null, nowSampleMs);
+  const ninetyDayRange = resolveLagosDateRange("90days", null, null, nowSampleMs);
+  const thisMonthRange = resolveLagosDateRange("this_month", null, null, nowSampleMs);
+  const lastMonthRange = resolveLagosDateRange("last_month_calendar", null, null, nowSampleMs);
+  const thisYearRange = resolveLagosDateRange("this_year", null, null, nowSampleMs);
+  const customRange = resolveLagosDateRange("custom", "2026-11-01", "2026-11-05", nowSampleMs);
+
+  assert.equal(todayRange.buckets.length, 24, "Today range should generate 24 hourly buckets");
+  assert.equal(yesterdayRange.buckets.length, 24, "Yesterday range should generate 24 hourly buckets");
+  assert.equal(sevenDayRange.buckets.length, 7, "7days range should generate 7 daily buckets");
+  assert.equal(thirtyDayRange.buckets.length, 30, "30days range should generate 30 daily buckets");
+  assert.equal(ninetyDayRange.buckets.length, 90, "90days range should generate 90 daily buckets");
+  assert.equal(thisMonthRange.startDateStr, "2026-11-01");
+  assert.equal(lastMonthRange.startDateStr, "2026-10-01");
+  assert.equal(lastMonthRange.endDateStr, "2026-10-31");
+  assert.equal(thisYearRange.granularity, "month");
+  assert.equal(thisYearRange.buckets.length, 11);
+  assert.equal(customRange.buckets.length, 5);
+  assert.notEqual(todayRange.startMs, yesterdayRange.startMs);
+  assert.equal(todayRange.startMs, yesterdayRange.endMs, "Today must start immediately where Yesterday ends");
+  assert.equal(getBucketKeyForTimestamp(lagosNextDayUtcMs, todayRange), "2026-11-16 00:00");
+  console.log("  ✓ Africa/Lagos midnight boundary and all date ranges/buckets verified.");
+
+  // Test 18: R2 Asset Collection, Shared-Key Protection & Safe Orphan APK Classification
+  console.log("\n[Test 18] R2 Shared-Key Protection & Safe Orphan APK Classification:");
+  const appBeingDeleted = {
+    id: "app-old-1",
+    slug: "old-app",
+    name: "Old App",
+    apk_object_key: "apps/app-old-1/v1.apk",
+    icon: "https://download.tonygists.name.ng/apps/shared/common-icon.png",
+    release_items: JSON.stringify([{ version: "1.0", apkObjectKey: "apps/app-old-1/v1.apk" }]),
+  };
+  const survivingApp = {
+    id: "app-live-2",
+    slug: "live-app",
+    name: "Live App",
+    apk_object_key: "apps/app-live-2/v2.apk",
+    icon: "https://download.tonygists.name.ng/apps/shared/common-icon.png",
+    release_items: JSON.stringify([{ version: "2.0", apkObjectKey: "apps/app-live-2/v2.apk" }]),
+  };
+
+  const ownedKeys = collectAppOwnedR2Keys(appBeingDeleted);
+  assert(ownedKeys.includes("apps/app-old-1/v1.apk"));
+  assert(ownedKeys.includes("apps/shared/common-icon.png"));
+  assert(buildAppR2Prefixes("app-old-1", appBeingDeleted).includes("apps/app-old-1/"));
+
+  const protectedSet = buildProtectedR2KeySet([survivingApp], [], []);
+  assert(protectedSet.has("apps/shared/common-icon.png"), "Shared asset must be protected");
+  assert(!protectedSet.has("apps/app-old-1/v1.apk"), "Deleted app unique APK must not be blocked");
+
+  const activeClass = classifyR2ApkObject({
+    key: "apps/app-live-2/v2.apk",
+    size: 1024,
+    apps: [survivingApp],
+    deletedAppIds: new Set(["soft-del-3"]),
+    backups: [{ app_id: "app-live-2", version: "1.0", apk_object_key: "apps/app-live-2/backup-v1.apk" }],
+    assets: [],
+  });
+  assert.equal(activeClass.classification, "active_current");
+  assert.equal(activeClass.safeToDelete, false);
+
+  const backupClass = classifyR2ApkObject({
+    key: "apps/app-live-2/backup-v1.apk",
+    size: 1024,
+    apps: [survivingApp],
+    deletedAppIds: new Set(["soft-del-3"]),
+    backups: [{ app_id: "app-live-2", version: "1.0", apk_object_key: "apps/app-live-2/backup-v1.apk" }],
+    assets: [],
+  });
+  assert.equal(backupClass.classification, "backup_version");
+  assert.equal(backupClass.safeToDelete, false);
+
+  const softDelClass = classifyR2ApkObject({
+    key: "apps/soft-del-3/app.apk",
+    size: 1024,
+    apps: [survivingApp],
+    deletedAppIds: new Set(["soft-del-3"]),
+    backups: [],
+    assets: [],
+  });
+  assert.equal(softDelClass.classification, "soft_deleted_app");
+  assert.equal(softDelClass.safeToDelete, false);
+
+  const ambiguousClass = classifyR2ApkObject({
+    key: "random-root-upload.apk",
+    size: 1024,
+    apps: [survivingApp],
+    deletedAppIds: new Set(["soft-del-3"]),
+    backups: [],
+    assets: [],
+  });
+  assert.equal(ambiguousClass.classification, "ambiguous");
+  assert.equal(ambiguousClass.safeToDelete, false);
+
+  const orphanClass = classifyR2ApkObject({
+    key: "apps/permanently-gone-app/old.apk",
+    size: 2048,
+    apps: [survivingApp],
+    deletedAppIds: new Set(["soft-del-3"]),
+    backups: [],
+    assets: [],
+  });
+  assert.equal(orphanClass.classification, "confirmed_orphan");
+  assert.equal(orphanClass.safeToDelete, true);
+  console.log("  ✓ R2 key collection, shared protection, and safe orphan APK classification verified.");
 
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");
