@@ -191,14 +191,9 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   };
 
-  const trackAndDispatchDownload = async (appId: string, sessionId?: string) => {
+  const trackAndDispatchDownload = async (appId: string) => {
     try {
-      const res = await fetch(`/api/apps/${appId}/track-download`, {
-        method: "POST",
-        headers: sessionId ? { "Content-Type": "application/json" } : undefined,
-        body: sessionId ? JSON.stringify({ sessionId }) : undefined,
-        cache: "no-store"
-      });
+      const res = await fetch(`/api/apps/${appId}/track-download`, { method: "POST", cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         if (data && data.success && typeof data.downloadsCount === "number") {
@@ -211,55 +206,36 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   // Core download logic
-  const executeDownload = async (app: AppDetails, _isResume = false) => {
+  const executeDownload = async (app: AppDetails, isResume = false) => {
     const appId = app.id;
     const apkFileName = getApkFileName(app);
-    const downloadSessionId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const downloadEndpoint = `/api/apps/${appId}/download?sessionId=${encodeURIComponent(downloadSessionId)}`;
+    const downloadEndpoint = `/api/apps/${appId}/download`;
 
-    // 1. Verify direct R2 download link before initiating download & analytics increment
-    let directR2Url = "";
-    let blockedReason = "";
-    try {
-      const versionParam = app.version ? `&version=${encodeURIComponent(app.version)}` : "";
-      const linkRes = await fetch(`/api/apps/${appId}/download-link?t=${Date.now()}${versionParam}`, { cache: "no-store" });
-      if (linkRes.ok) {
-        const linkData = await linkRes.json();
-        if (linkData?.success && linkData.downloadUrl && (linkData.downloadUrl.startsWith("https://") || linkData.downloadUrl.startsWith("http://"))) {
-          directR2Url = linkData.downloadUrl;
-        }
-      } else if (linkRes.status === 403 || linkRes.status === 404) {
-        const errData = await linkRes.json().catch(() => ({}));
-        blockedReason = errData?.message || "This application's APK is currently unavailable or unpublished.";
-      }
-    } catch {}
+    // 1. Trigger server-side lightweight download event tracker and update authoritative count
+    trackAndDispatchDownload(appId);
 
-    const isExt = isExternalApk(app);
-    if (blockedReason && !isExt) {
-      updateStatus(appId, {
-        status: "error",
-        progress: 0,
-        speed: "Unavailable",
-        timeRemaining: blockedReason,
-      });
-      return;
-    }
-
-    // 2. Trigger server-side lightweight download event tracker with shared sessionId deduplication
-    trackAndDispatchDownload(appId, downloadSessionId);
-
-    // 3. Fire local download log record in Firebase
+    // 2. Fire local download log record in Firebase
     try {
       recordDownload(undefined, app.id, app.name);
     } catch (dbErr) {
       console.warn("Database download log failed:", dbErr);
     }
 
-    const directFromMeta =
-      !blockedReason && app.apkUrl && (app.apkUrl.includes("download.tonygists.name.ng") || app.apkUrl.startsWith("https://"))
-        ? app.apkUrl
-        : "";
-    const targetHref = directR2Url || (isExt ? (getFormattedExternalApkUrl(app.apkUrl || "") || downloadEndpoint) : (directFromMeta || downloadEndpoint));
+    // 3. Immediately trigger native browser file download directly from Cloudflare R2
+    let directR2Url = "";
+    try {
+      const linkRes = await fetch(`/api/apps/${appId}/download-link?t=${Date.now()}`, { cache: "no-store" });
+      if (linkRes.ok) {
+        const linkData = await linkRes.json();
+        if (linkData?.success && linkData.downloadUrl && linkData.downloadUrl.startsWith("https://")) {
+          directR2Url = linkData.downloadUrl;
+        }
+      }
+    } catch {}
+
+    const isExt = isExternalApk(app);
+    const directFromMeta = app.apkUrl && (app.apkUrl.includes("download.tonygists.name.ng") || app.apkUrl.startsWith("https://")) ? app.apkUrl : "";
+    const targetHref = directR2Url || directFromMeta || (isExt ? (getFormattedExternalApkUrl(app.apkUrl || "") || downloadEndpoint) : downloadEndpoint);
     const nativeLink = document.createElement("a");
     nativeLink.href = targetHref;
     nativeLink.download = apkFileName;
@@ -441,49 +417,12 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setShowInstallerModal(false);
     setActiveInstallerAppId(null);
 
-    try {
-      fetch("/api/analytics/track", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          eventType: "app_install",
-          appId,
-          appName: dlItem.name,
-          pageTitle: `Installed ${dlItem.name}`,
-        }),
-        keepalive: true,
-      }).catch(() => {});
-    } catch {}
-
     console.log(`[Android App Launcher] Installation completed and registered for package: "${pkgName}". State refreshed.`);
   };
 
   const downloadApkDirectly = async (app: AppDetails) => {
-    const downloadSessionId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-    // Resolve direct R2 download link first
-    let directR2Url = "";
-    let blockedReason = "";
-    try {
-      const versionParam = app.version ? `&version=${encodeURIComponent(app.version)}` : "";
-      const linkRes = await fetch(`/api/apps/${app.id}/download-link?t=${Date.now()}${versionParam}`, { cache: "no-store" });
-      if (linkRes.ok) {
-        const linkData = await linkRes.json();
-        if (linkData?.success && linkData.downloadUrl && (linkData.downloadUrl.startsWith("https://") || linkData.downloadUrl.startsWith("http://"))) {
-          directR2Url = linkData.downloadUrl;
-        }
-      } else if (linkRes.status === 403 || linkRes.status === 404) {
-        const errData = await linkRes.json().catch(() => ({}));
-        blockedReason = errData?.message || "APK binary unavailable.";
-      }
-    } catch {}
-
-    if (blockedReason && !isExternalApk(app)) {
-      return;
-    }
-
-    // 1. Trigger server-side lightweight download event tracker with shared sessionId deduplication
-    trackAndDispatchDownload(app.id, downloadSessionId);
+    // 1. Trigger server-side lightweight download event tracker and update authoritative count
+    trackAndDispatchDownload(app.id);
 
     // 2. Local database/IDB counting and status
     try {
@@ -493,6 +432,18 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     const apkFileName = getApkFileName(app);
+
+    // Resolve direct R2 download link
+    let directR2Url = "";
+    try {
+      const linkRes = await fetch(`/api/apps/${app.id}/download-link?t=${Date.now()}`, { cache: "no-store" });
+      if (linkRes.ok) {
+        const linkData = await linkRes.json();
+        if (linkData?.success && linkData.downloadUrl && linkData.downloadUrl.startsWith("https://")) {
+          directR2Url = linkData.downloadUrl;
+        }
+      }
+    } catch {}
 
     if (isExternalApk(app) && !directR2Url) {
       const directUrl = getFormattedExternalApkUrl(app.apkUrl || "");
@@ -515,7 +466,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     const directFromMeta = app.apkUrl && (app.apkUrl.includes("download.tonygists.name.ng") || app.apkUrl.startsWith("https://")) ? app.apkUrl : "";
-    const apkUrl = directR2Url || directFromMeta || `/api/apps/${app.id}/download?sessionId=${encodeURIComponent(downloadSessionId)}&t=${Date.now()}`;
+    const apkUrl = directR2Url || directFromMeta || `/api/apps/${app.id}/download?t=${Date.now()}`;
     const testLink = document.createElement("a");
     testLink.href = apkUrl;
     testLink.download = apkFileName;

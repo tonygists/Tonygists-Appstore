@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 11;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -37,10 +37,6 @@ export const REQUIRED_TABLES = [
   "publishing_audit_logs",
   "fraud_reports",
   "fraud_report_emails",
-  "email_logs",
-  "auth_tokens",
-  "r2_cleanup_queue",
-  "r2_cleanup_audit_logs",
   "kv_documents",
 ] as const;
 
@@ -428,61 +424,6 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     sent_at TEXT NOT NULL
   )`,
 
-  email_logs: `CREATE TABLE IF NOT EXISTS email_logs (
-    id TEXT PRIMARY KEY,
-    category TEXT NOT NULL,
-    reference_id TEXT,
-    recipient_email TEXT NOT NULL,
-    sender_email TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    status TEXT NOT NULL,
-    resend_email_id TEXT,
-    error_code TEXT,
-    error_message TEXT,
-    actor_id TEXT,
-    actor_email TEXT,
-    created_at TEXT NOT NULL
-  )`,
-
-  auth_tokens: `CREATE TABLE IF NOT EXISTS auth_tokens (
-    id TEXT PRIMARY KEY,
-    purpose TEXT NOT NULL,
-    email TEXT NOT NULL,
-    uid TEXT,
-    code TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    used INTEGER DEFAULT 0,
-    created_at TEXT NOT NULL
-  )`,
-
-  r2_cleanup_queue: `CREATE TABLE IF NOT EXISTS r2_cleanup_queue (
-    id TEXT PRIMARY KEY,
-    app_id TEXT,
-    app_name TEXT,
-    object_key TEXT NOT NULL,
-    asset_type TEXT DEFAULT 'apk',
-    status TEXT DEFAULT 'pending',
-    attempts INTEGER DEFAULT 0,
-    last_error TEXT,
-    requested_by TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    completed_at TEXT
-  )`,
-
-  r2_cleanup_audit_logs: `CREATE TABLE IF NOT EXISTS r2_cleanup_audit_logs (
-    id TEXT PRIMARY KEY,
-    action TEXT NOT NULL,
-    app_id TEXT,
-    object_key TEXT,
-    size_bytes INTEGER DEFAULT 0,
-    status TEXT NOT NULL,
-    details TEXT,
-    actor_id TEXT,
-    actor_email TEXT,
-    created_at TEXT NOT NULL
-  )`,
-
   kv_documents: `CREATE TABLE IF NOT EXISTS kv_documents (
     collection TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -710,12 +651,6 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_fraud_reports_created_at ON fraud_reports(created_at)",
   "CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_report ON fraud_report_emails(report_id)",
   "CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_sent_at ON fraud_report_emails(sent_at)",
-  "CREATE INDEX IF NOT EXISTS idx_email_logs_category ON email_logs(category)",
-  "CREATE INDEX IF NOT EXISTS idx_email_logs_created_at ON email_logs(created_at)",
-  "CREATE INDEX IF NOT EXISTS idx_auth_tokens_email_purpose ON auth_tokens(email, purpose)",
-  "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_queue_status ON r2_cleanup_queue(status)",
-  "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_queue_app ON r2_cleanup_queue(app_id)",
-  "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_audit_created ON r2_cleanup_audit_logs(created_at)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
