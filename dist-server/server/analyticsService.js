@@ -16,8 +16,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getLagosEndOfDayUtc = exports.getLagosMidnightUtc = exports.getLagosDateComponents = exports.getLagosDateString = exports.LAGOS_OFFSET_MS = void 0;
+exports.LAGOS_OFFSET_MS = void 0;
 exports.setAnalyticsD1QueryHandler = setAnalyticsD1QueryHandler;
+exports.getLagosDateString = getLagosDateString;
+exports.getLagosDateComponents = getLagosDateComponents;
+exports.getLagosMidnightUtc = getLagosMidnightUtc;
+exports.getLagosEndOfDayUtc = getLagosEndOfDayUtc;
 exports.maskIpAddress = maskIpAddress;
 exports.initAnalyticsService = initAnalyticsService;
 exports.extractClientIp = extractClientIp;
@@ -36,12 +40,6 @@ exports.pruneOldEvents = pruneOldEvents;
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const client_s3_1 = require("@aws-sdk/client-s3");
-const lagosTime_1 = require("../src/lib/lagosTime");
-Object.defineProperty(exports, "LAGOS_OFFSET_MS", { enumerable: true, get: function () { return lagosTime_1.LAGOS_OFFSET_MS; } });
-Object.defineProperty(exports, "getLagosDateString", { enumerable: true, get: function () { return lagosTime_1.getLagosDateString; } });
-Object.defineProperty(exports, "getLagosDateComponents", { enumerable: true, get: function () { return lagosTime_1.getLagosDateComponents; } });
-Object.defineProperty(exports, "getLagosMidnightUtc", { enumerable: true, get: function () { return lagosTime_1.getLagosMidnightUtc; } });
-Object.defineProperty(exports, "getLagosEndOfDayUtc", { enumerable: true, get: function () { return lagosTime_1.getLagosEndOfDayInclusiveUtc; } });
 let d1QueryHandler = null;
 function setAnalyticsD1QueryHandler(handler) {
     d1QueryHandler = handler;
@@ -55,12 +53,48 @@ if (!fs_1.default.existsSync(DATA_DIR)) {
 // In-memory cache of events for lightning-fast reads & filtering
 let eventsCache = [];
 const liveVisitorsMap = new Map();
-// Download deduplication tracker: `${sessionIdOrVisitorId}_${appId}` -> timestamp
+// Download deduplication tracker: `${ipOrVisitorId}_${appId}` -> timestamp
 const downloadDeduplicationCache = new Map();
 const DOWNLOAD_DEDUP_WINDOW_MS = 25 * 1000; // 25s window
 // Periodic sync timer for batch writing to disk & Cloudflare R2
 let isDirty = false;
 let flushTimer = null;
+/**
+ * Africa/Lagos Timezone Helpers (West Africa Time, WAT = UTC+1 year-round, no DST)
+ */
+exports.LAGOS_OFFSET_MS = 1 * 60 * 60 * 1000; // +1 hour
+function getLagosDateString(ms = Date.now()) {
+    const lagosMs = ms + exports.LAGOS_OFFSET_MS;
+    const d = new Date(lagosMs);
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+}
+function getLagosDateComponents(ms = Date.now()) {
+    const lagosMs = ms + exports.LAGOS_OFFSET_MS;
+    const d = new Date(lagosMs);
+    return {
+        year: d.getUTCFullYear(),
+        month: d.getUTCMonth() + 1,
+        day: d.getUTCDate(),
+        hour: d.getUTCHours()
+    };
+}
+function getLagosMidnightUtc(dateStr) {
+    const parts = dateStr.split("-").map(Number);
+    const year = parts[0];
+    const month = parts[1] - 1;
+    const day = parts[2];
+    return Date.UTC(year, month, day, 0, 0, 0, 0) - exports.LAGOS_OFFSET_MS;
+}
+function getLagosEndOfDayUtc(dateStr) {
+    const parts = dateStr.split("-").map(Number);
+    const year = parts[0];
+    const month = parts[1] - 1;
+    const day = parts[2];
+    return Date.UTC(year, month, day, 23, 59, 59, 999) - exports.LAGOS_OFFSET_MS;
+}
 /**
  * IP masking helper for privacy compliance
  */
@@ -143,7 +177,7 @@ async function flushToDiskAndR2(r2Client, bucketName) {
     // 2. Save daily event log to Cloudflare R2
     if (r2Client && bucketName) {
         try {
-            const todayLagosKey = (0, lagosTime_1.getLagosDateString)();
+            const todayLagosKey = getLagosDateString();
             const todayEvents = eventsCache.filter((e) => (e.reportingDate && e.reportingDate === todayLagosKey) || (e.timestamp && e.timestamp.startsWith(todayLagosKey)));
             if (todayEvents.length > 0) {
                 const jsonl = todayEvents.map((e) => JSON.stringify(e)).join("\n");
@@ -300,19 +334,15 @@ function recordEventToD1(event, reportingDate) {
 function recordAnalyticsEvent(rawEvent, req, r2Client, bucketName) {
     const now = new Date();
     const nowMs = now.getTime();
-    const reportingDate = (0, lagosTime_1.getLagosDateString)(nowMs);
-    // Deduplication for downloads within 25 seconds window (supports shared per-download sessionId)
+    const reportingDate = getLagosDateString(nowMs);
+    // Deduplication for downloads within 25 seconds window
     if ((rawEvent.eventType === "app_download" || rawEvent.eventType === "download_served") && rawEvent.appId) {
-        const dedupSessionKey = rawEvent.sessionId ? `session_${rawEvent.sessionId}_${rawEvent.appId}` : null;
-        const dedupVisitorKey = `${rawEvent.visitorId || "anon"}_${rawEvent.appId}`;
-        const lastSessTime = dedupSessionKey ? downloadDeduplicationCache.get(dedupSessionKey) : undefined;
-        const lastVisTime = downloadDeduplicationCache.get(dedupVisitorKey);
-        if ((lastSessTime && nowMs - lastSessTime < DOWNLOAD_DEDUP_WINDOW_MS) || (lastVisTime && nowMs - lastVisTime < DOWNLOAD_DEDUP_WINDOW_MS)) {
+        const dedupKey = `${rawEvent.visitorId || "anon"}_${rawEvent.appId}`;
+        const lastTime = downloadDeduplicationCache.get(dedupKey);
+        if (lastTime && nowMs - lastTime < DOWNLOAD_DEDUP_WINDOW_MS) {
             return { success: true, event: rawEvent, isDuplicate: true };
         }
-        if (dedupSessionKey)
-            downloadDeduplicationCache.set(dedupSessionKey, nowMs);
-        downloadDeduplicationCache.set(dedupVisitorKey, nowMs);
+        downloadDeduplicationCache.set(dedupKey, nowMs);
     }
     const clientIp = rawEvent.ipAddress || extractClientIp(req);
     const geo = resolveGeoAndNetwork(req, rawEvent.country);
@@ -396,7 +426,7 @@ function recordDownloadDelivery(params) {
     try {
         const dlId = `dlev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const nowIso = new Date().toISOString();
-        const reportingDate = (0, lagosTime_1.getLagosDateString)();
+        const reportingDate = getLagosDateString();
         const safe = (s) => (s || "").replace(/'/g, "''");
         const sql = `
       INSERT INTO analytics_download_events (
@@ -452,40 +482,109 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
     pruneInactiveLiveVisitors();
     const now = new Date();
     const nowMs = now.getTime();
-    const range = (0, lagosTime_1.resolveLagosDateRange)(timeRange, startDate, endDate, nowMs);
-    const quick = (0, lagosTime_1.getLagosQuickBoundaries)(nowMs);
-    // Filter events cache strictly by the resolved Lagos [startMs, endMs) window
+    const todayLagosStr = getLagosDateString(nowMs);
+    const todayMidnightLagosUtc = getLagosMidnightUtc(todayLagosStr);
+    let startMs = 0;
+    let endMs = Infinity;
+    let isSingleDay = false;
+    let singleDayDateStr = "";
+    if (timeRange === "today" || timeRange === "24hrs") {
+        startMs = todayMidnightLagosUtc;
+        endMs = nowMs;
+        isSingleDay = true;
+        singleDayDateStr = todayLagosStr;
+    }
+    else if (timeRange === "yesterday") {
+        const yesterdayLagosStr = getLagosDateString(nowMs - 24 * 60 * 60 * 1000);
+        startMs = getLagosMidnightUtc(yesterdayLagosStr);
+        endMs = getLagosEndOfDayUtc(yesterdayLagosStr);
+        isSingleDay = true;
+        singleDayDateStr = yesterdayLagosStr;
+    }
+    else if (timeRange === "7days") {
+        const sixDaysAgoStr = getLagosDateString(nowMs - 6 * 24 * 60 * 60 * 1000);
+        startMs = getLagosMidnightUtc(sixDaysAgoStr);
+        endMs = nowMs;
+    }
+    else if (timeRange === "30days") {
+        const twentyNineDaysAgoStr = getLagosDateString(nowMs - 29 * 24 * 60 * 60 * 1000);
+        startMs = getLagosMidnightUtc(twentyNineDaysAgoStr);
+        endMs = nowMs;
+    }
+    else if (timeRange === "90days" || timeRange === "last_90_days") {
+        const eightyNineDaysAgoStr = getLagosDateString(nowMs - 89 * 24 * 60 * 60 * 1000);
+        startMs = getLagosMidnightUtc(eightyNineDaysAgoStr);
+        endMs = nowMs;
+    }
+    else if (timeRange === "this_month") {
+        const lagosComp = getLagosDateComponents(nowMs);
+        const monthStartStr = `${lagosComp.year}-${String(lagosComp.month).padStart(2, "0")}-01`;
+        startMs = getLagosMidnightUtc(monthStartStr);
+        endMs = nowMs;
+    }
+    else if (timeRange === "last_month" || timeRange === "last_month_calendar") {
+        const lagosComp = getLagosDateComponents(nowMs);
+        let prevYear = lagosComp.year;
+        let prevMonth = lagosComp.month - 1;
+        if (prevMonth < 1) {
+            prevMonth = 12;
+            prevYear--;
+        }
+        const prevMonthStartStr = `${prevYear}-${String(prevMonth).padStart(2, "0")}-01`;
+        const lastDayOfMonth = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
+        const prevMonthEndStr = `${prevYear}-${String(prevMonth).padStart(2, "0")}-${String(lastDayOfMonth).padStart(2, "0")}`;
+        startMs = getLagosMidnightUtc(prevMonthStartStr);
+        endMs = getLagosEndOfDayUtc(prevMonthEndStr);
+    }
+    else if (timeRange === "this_year") {
+        const lagosComp = getLagosDateComponents(nowMs);
+        startMs = getLagosMidnightUtc(`${lagosComp.year}-01-01`);
+        endMs = nowMs;
+    }
+    else if (timeRange === "custom") {
+        if (startDate) {
+            startMs = getLagosMidnightUtc(startDate);
+        }
+        if (endDate) {
+            endMs = getLagosEndOfDayUtc(endDate);
+        }
+        if (startDate && endDate && startDate === endDate) {
+            isSingleDay = true;
+            singleDayDateStr = startDate;
+        }
+    }
+    // Filter events cache strictly by the target date range
     const filteredEvents = eventsCache.filter((e) => {
         const t = new Date(e.timestamp).getTime();
-        return Number.isFinite(t) && t >= range.startMs && t < range.endMs;
+        return t >= startMs && t <= endMs;
     });
     const uniqueVisitorsSet = new Set();
-    const activeUsersSet = new Set();
     let totalPageViews = 0;
     let totalAppDownloads = 0;
-    let appInstallations = 0;
+    // Real today metrics (strictly today in Lagos)
     let visitorsToday = 0;
     let downloadsToday = 0;
     let visitorsThisWeek = 0;
     let downloadsThisWeek = 0;
     let visitorsThisMonth = 0;
     let downloadsThisMonth = 0;
+    const sevenDaysAgoUtc = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const thirtyDaysAgoUtc = nowMs - 30 * 24 * 60 * 60 * 1000;
+    // Compute today metrics across full cache
     for (const ev of eventsCache) {
         const evTime = new Date(ev.timestamp).getTime();
-        if (!Number.isFinite(evTime))
-            continue;
         const isDl = ev.eventType === "app_download" || ev.eventType === "download_served";
-        if (evTime >= quick.todayStartMs && evTime < quick.todayEndMs) {
+        if (evTime >= todayMidnightLagosUtc) {
             visitorsToday++;
             if (isDl)
                 downloadsToday++;
         }
-        if (evTime >= quick.weekStartMs && evTime < quick.todayEndMs) {
+        if (evTime >= sevenDaysAgoUtc) {
             visitorsThisWeek++;
             if (isDl)
                 downloadsThisWeek++;
         }
-        if (evTime >= quick.monthStartMs && evTime < quick.todayEndMs) {
+        if (evTime >= thirtyDaysAgoUtc) {
             visitorsThisMonth++;
             if (isDl)
                 downloadsThisMonth++;
@@ -498,59 +597,99 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
     const pageCounts = {};
     const appDownloadCounts = {};
     const networkCounts = {};
-    const bucketsMap = new Map();
-    for (const b of range.buckets) {
-        bucketsMap.set(b.key, { date: b.key, label: b.label, visitors: new Set(), pageViews: 0, downloads: 0 });
+    const bucketsMap = {};
+    if (isSingleDay) {
+        for (let h = 0; h < 24; h++) {
+            const hourStr = String(h).padStart(2, "0");
+            const key = `${singleDayDateStr} ${hourStr}:00`;
+            const label = `${hourStr}:00`;
+            bucketsMap[key] = { date: key, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+        }
     }
+    else if (timeRange === "7days") {
+        for (let i = 6; i >= 0; i--) {
+            const dKey = getLagosDateString(nowMs - i * 24 * 60 * 60 * 1000);
+            const parts = dKey.split("-");
+            const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+            const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+            bucketsMap[dKey] = { date: dKey, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+        }
+    }
+    else {
+        // Default 14-day or multi-day breakdown
+        const dayCount = timeRange === "30days" ? 30 : 14;
+        for (let i = dayCount - 1; i >= 0; i--) {
+            const dKey = getLagosDateString(nowMs - i * 24 * 60 * 60 * 1000);
+            const parts = dKey.split("-");
+            const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+            const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+            bucketsMap[dKey] = { date: dKey, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+        }
+    }
+    // Iterate strictly through filtered events for overview aggregations
     for (const ev of filteredEvents) {
         const evTime = new Date(ev.timestamp).getTime();
+        const evLagosDateStr = getLagosDateString(evTime);
         const isDownload = ev.eventType === "app_download" || ev.eventType === "download_served";
         const isPageView = ev.eventType === "page_view" || ev.eventType === "app_view";
         uniqueVisitorsSet.add(ev.visitorId);
-        if (ev.userId)
-            activeUsersSet.add(ev.userId);
         if (isPageView)
             totalPageViews++;
         if (isDownload)
             totalAppDownloads++;
-        if (ev.eventType === "app_install")
-            appInstallations++;
-        const bucketKey = (0, lagosTime_1.getBucketKeyForTimestamp)(evTime, range);
-        const bucket = bucketsMap.get(bucketKey);
-        if (bucket) {
-            bucket.visitors.add(ev.visitorId);
-            if (isPageView)
-                bucket.pageViews++;
-            if (isDownload)
-                bucket.downloads++;
+        // Assign to time series bucket
+        if (isSingleDay) {
+            const comp = getLagosDateComponents(evTime);
+            const hourKey = `${singleDayDateStr} ${String(comp.hour).padStart(2, "0")}:00`;
+            if (bucketsMap[hourKey]) {
+                bucketsMap[hourKey].visitors.add(ev.visitorId);
+                if (isPageView)
+                    bucketsMap[hourKey].pageViews++;
+                if (isDownload)
+                    bucketsMap[hourKey].downloads++;
+            }
         }
+        else {
+            if (!bucketsMap[evLagosDateStr]) {
+                const parts = evLagosDateStr.split("-");
+                const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+                const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+                bucketsMap[evLagosDateStr] = { date: evLagosDateStr, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+            }
+            bucketsMap[evLagosDateStr].visitors.add(ev.visitorId);
+            if (isPageView)
+                bucketsMap[evLagosDateStr].pageViews++;
+            if (isDownload)
+                bucketsMap[evLagosDateStr].downloads++;
+        }
+        // Country Breakdown
         const cName = ev.country || "Nigeria";
         const cCode = ev.countryCode || "NG";
         if (!countryCounts[cName])
             countryCounts[cName] = { country: cName, code: cCode, count: 0 };
         countryCounts[cName].count++;
+        // Device breakdown
         const dev = ev.deviceType || "Mobile";
         deviceCounts[dev] = (deviceCounts[dev] || 0) + 1;
+        // OS breakdown
         const os = ev.operatingSystem || "Android";
         osCounts[os] = (osCounts[os] || 0) + 1;
+        // Browser breakdown
         const br = ev.browser || "Chrome";
         browserCounts[br] = (browserCounts[br] || 0) + 1;
+        // Network breakdown
         const net = ev.network || "Broadband / Mobile";
         networkCounts[net] = (networkCounts[net] || 0) + 1;
+        // Page views
         if (ev.pageUrl) {
-            let cleanPath = ev.pageUrl;
-            if (ev.pageUrl.startsWith("http")) {
-                try {
-                    cleanPath = new URL(ev.pageUrl).pathname;
-                }
-                catch { }
-            }
+            const cleanPath = ev.pageUrl.startsWith("http") ? new URL(ev.pageUrl).pathname : ev.pageUrl;
             if (!pageCounts[cleanPath]) {
                 pageCounts[cleanPath] = { title: ev.pageTitle || cleanPath, views: 0, visitors: new Set() };
             }
             pageCounts[cleanPath].views++;
             pageCounts[cleanPath].visitors.add(ev.visitorId);
         }
+        // App downloads
         if (isDownload && ev.appId) {
             const aId = ev.appId;
             if (!appDownloadCounts[aId]) {
@@ -559,14 +698,20 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
             appDownloadCounts[aId].count++;
         }
     }
-    const timeSeries = Array.from(bucketsMap.values()).map((val) => ({
-        date: val.date,
-        label: val.label,
-        visitors: val.visitors.size,
-        pageViews: val.pageViews,
-        downloads: val.downloads
-    }));
+    // Build sorted chronological time series
+    const sortedBucketKeys = Object.keys(bucketsMap).sort();
+    const timeSeries = sortedBucketKeys.map((k) => {
+        const val = bucketsMap[k];
+        return {
+            date: val.date,
+            label: val.label,
+            visitors: val.visitors.size,
+            pageViews: val.pageViews,
+            downloads: val.downloads
+        };
+    });
     const totalEv = Math.max(filteredEvents.length, 1);
+    // Top Countries
     const topCountries = Object.values(countryCounts)
         .sort((a, b) => b.count - a.count)
         .slice(0, 8)
@@ -576,6 +721,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         count: c.count,
         percentage: Math.round((c.count / totalEv) * 100)
     }));
+    // Top Devices
     const topDevices = Object.entries(deviceCounts)
         .sort((a, b) => b[1] - a[1])
         .map(([device, count]) => ({
@@ -583,6 +729,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         count,
         percentage: Math.round((count / totalEv) * 100)
     }));
+    // Top Operating Systems
     const topOperatingSystems = Object.entries(osCounts)
         .sort((a, b) => b[1] - a[1])
         .map(([os, count]) => ({
@@ -590,6 +737,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         count,
         percentage: Math.round((count / totalEv) * 100)
     }));
+    // Top Browsers
     const topBrowsers = Object.entries(browserCounts)
         .sort((a, b) => b[1] - a[1])
         .map(([browser, count]) => ({
@@ -597,6 +745,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         count,
         percentage: Math.round((count / totalEv) * 100)
     }));
+    // Most Visited Pages
     const mostVisitedPages = Object.entries(pageCounts)
         .sort((a, b) => b[1].views - a[1].views)
         .slice(0, 10)
@@ -606,6 +755,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         views: info.views,
         uniqueVisitors: info.visitors.size
     }));
+    // Most Downloaded Apps
     const mostDownloadedApps = Object.entries(appDownloadCounts)
         .sort((a, b) => b[1].count - a[1].count)
         .slice(0, 10)
@@ -614,10 +764,12 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         appName: info.name,
         downloads: info.count
     }));
+    // Network Breakdown
     const networkBreakdown = Object.entries(networkCounts)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 8)
         .map(([network, count]) => ({ network, count }));
+    // Filter-specific totals
     const totalVisitors = filteredEvents.length;
     const uniqueVisitors = uniqueVisitorsSet.size;
     const conversionRate = uniqueVisitors > 0 ? Math.round((totalAppDownloads / uniqueVisitors) * 100) : 0;
@@ -626,8 +778,6 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         uniqueVisitors,
         totalPageViews,
         totalAppDownloads,
-        activeUsers: activeUsersSet.size || uniqueVisitors,
-        appInstallations,
         visitorsToday,
         downloadsToday,
         visitorsThisWeek,
@@ -636,13 +786,7 @@ function getStoreAnalyticsOverview(r2StorageStats, timeRange = "all", startDate,
         downloadsThisMonth,
         conversionRate,
         realtimeActiveVisitors: liveVisitorsMap.size,
-        periodLabel: range.label,
-        timeRange: range.timeRange,
-        startDate: range.startDateStr,
-        endDate: range.endDateStr,
-        timezone: `${lagosTime_1.LAGOS_TIMEZONE} (WAT, UTC+1)`,
         timeSeries,
-        chartData: timeSeries,
         topCountries,
         topDevices,
         topOperatingSystems,
@@ -685,23 +829,12 @@ function getVisitorEvents(query, isSuperAdmin = false) {
             (e.appName && e.appName.toLowerCase().includes(s)) ||
             (e.browser && e.browser.toLowerCase().includes(s)));
     }
-    // Filter by Date (Africa/Lagos)
-    if (query.timeRange && query.timeRange !== "all") {
-        const range = (0, lagosTime_1.resolveLagosDateRange)(query.timeRange, query.startDate, query.endDate);
-        filtered = filtered.filter((e) => {
-            const ms = new Date(e.timestamp).getTime();
-            return Number.isFinite(ms) && ms >= range.startMs && ms < range.endMs;
-        });
+    // Filter by Date
+    if (query.startDate) {
+        filtered = filtered.filter((e) => e.timestamp >= query.startDate);
     }
-    else {
-        if (query.startDate) {
-            const sMs = (0, lagosTime_1.getLagosMidnightUtc)(query.startDate);
-            filtered = filtered.filter((e) => new Date(e.timestamp).getTime() >= sMs);
-        }
-        if (query.endDate) {
-            const eMs = (0, lagosTime_1.getLagosEndOfDayInclusiveUtc)(query.endDate);
-            filtered = filtered.filter((e) => new Date(e.timestamp).getTime() <= eMs);
-        }
+    if (query.endDate) {
+        filtered = filtered.filter((e) => e.timestamp <= query.endDate);
     }
     // Sort
     if (query.sort === "oldest") {
@@ -875,22 +1008,11 @@ function getDownloadHistory(query, isSuperAdmin = false) {
             (e.ipAddress && e.ipAddress.toLowerCase().includes(s)) ||
             (e.country && e.country.toLowerCase().includes(s)));
     }
-    if (query.timeRange && query.timeRange !== "all") {
-        const range = (0, lagosTime_1.resolveLagosDateRange)(query.timeRange, query.startDate, query.endDate);
-        downloads = downloads.filter((e) => {
-            const ms = new Date(e.timestamp).getTime();
-            return Number.isFinite(ms) && ms >= range.startMs && ms < range.endMs;
-        });
+    if (query.startDate) {
+        downloads = downloads.filter((e) => e.timestamp >= query.startDate);
     }
-    else {
-        if (query.startDate) {
-            const sMs = (0, lagosTime_1.getLagosMidnightUtc)(query.startDate);
-            downloads = downloads.filter((e) => new Date(e.timestamp).getTime() >= sMs);
-        }
-        if (query.endDate) {
-            const eMs = (0, lagosTime_1.getLagosEndOfDayInclusiveUtc)(query.endDate);
-            downloads = downloads.filter((e) => new Date(e.timestamp).getTime() <= eMs);
-        }
+    if (query.endDate) {
+        downloads = downloads.filter((e) => e.timestamp <= query.endDate);
     }
     // Sort newest first
     downloads.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -925,7 +1047,7 @@ async function exportAnalyticsData(format, filters, r2Client, bucketName, isSupe
         pageNum: 1
     }, isSuperAdmin);
     const events = result.events;
-    const dateStr = (0, lagosTime_1.getLagosDateString)();
+    const dateStr = getLagosDateString();
     if (format === "csv") {
         const headers = [
             "Event ID",

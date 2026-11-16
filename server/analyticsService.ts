@@ -16,25 +16,6 @@ import fs from "fs";
 import path from "path";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { AnalyticsEvent, AnalyticsEventType, LiveVisitorSession, VisitorSummary, StoreAnalyticsOverviewData } from "../src/types";
-import {
-  LAGOS_TIMEZONE,
-  LAGOS_OFFSET_MS,
-  getLagosDateString,
-  getLagosDateComponents,
-  getLagosMidnightUtc,
-  getLagosEndOfDayInclusiveUtc as getLagosEndOfDayUtc,
-  getLagosQuickBoundaries,
-  resolveLagosDateRange,
-  getBucketKeyForTimestamp,
-} from "../src/lib/lagosTime";
-
-export {
-  LAGOS_OFFSET_MS,
-  getLagosDateString,
-  getLagosDateComponents,
-  getLagosMidnightUtc,
-  getLagosEndOfDayUtc,
-};
 
 let d1QueryHandler: ((sql: string) => Promise<any> | void) | null = null;
 export function setAnalyticsD1QueryHandler(handler: (sql: string) => Promise<any> | void) {
@@ -69,13 +50,54 @@ const liveVisitorsMap = new Map<string, {
   lastActive: number;
 }>();
 
-// Download deduplication tracker: `${sessionIdOrVisitorId}_${appId}` -> timestamp
+// Download deduplication tracker: `${ipOrVisitorId}_${appId}` -> timestamp
 const downloadDeduplicationCache = new Map<string, number>();
 const DOWNLOAD_DEDUP_WINDOW_MS = 25 * 1000; // 25s window
 
 // Periodic sync timer for batch writing to disk & Cloudflare R2
 let isDirty = false;
 let flushTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Africa/Lagos Timezone Helpers (West Africa Time, WAT = UTC+1 year-round, no DST)
+ */
+export const LAGOS_OFFSET_MS = 1 * 60 * 60 * 1000; // +1 hour
+
+export function getLagosDateString(ms: number = Date.now()): string {
+  const lagosMs = ms + LAGOS_OFFSET_MS;
+  const d = new Date(lagosMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function getLagosDateComponents(ms: number = Date.now()): { year: number; month: number; day: number; hour: number } {
+  const lagosMs = ms + LAGOS_OFFSET_MS;
+  const d = new Date(lagosMs);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours()
+  };
+}
+
+export function getLagosMidnightUtc(dateStr: string): number {
+  const parts = dateStr.split("-").map(Number);
+  const year = parts[0];
+  const month = parts[1] - 1;
+  const day = parts[2];
+  return Date.UTC(year, month, day, 0, 0, 0, 0) - LAGOS_OFFSET_MS;
+}
+
+export function getLagosEndOfDayUtc(dateStr: string): number {
+  const parts = dateStr.split("-").map(Number);
+  const year = parts[0];
+  const month = parts[1] - 1;
+  const day = parts[2];
+  return Date.UTC(year, month, day, 23, 59, 59, 999) - LAGOS_OFFSET_MS;
+}
 
 /**
  * IP masking helper for privacy compliance
@@ -342,17 +364,14 @@ export function recordAnalyticsEvent(
   const nowMs = now.getTime();
   const reportingDate = getLagosDateString(nowMs);
 
-  // Deduplication for downloads within 25 seconds window (supports shared per-download sessionId)
+  // Deduplication for downloads within 25 seconds window
   if ((rawEvent.eventType === "app_download" || rawEvent.eventType === "download_served") && rawEvent.appId) {
-    const dedupSessionKey = rawEvent.sessionId ? `session_${rawEvent.sessionId}_${rawEvent.appId}` : null;
-    const dedupVisitorKey = `${rawEvent.visitorId || "anon"}_${rawEvent.appId}`;
-    const lastSessTime = dedupSessionKey ? downloadDeduplicationCache.get(dedupSessionKey) : undefined;
-    const lastVisTime = downloadDeduplicationCache.get(dedupVisitorKey);
-    if ((lastSessTime && nowMs - lastSessTime < DOWNLOAD_DEDUP_WINDOW_MS) || (lastVisTime && nowMs - lastVisTime < DOWNLOAD_DEDUP_WINDOW_MS)) {
+    const dedupKey = `${rawEvent.visitorId || "anon"}_${rawEvent.appId}`;
+    const lastTime = downloadDeduplicationCache.get(dedupKey);
+    if (lastTime && nowMs - lastTime < DOWNLOAD_DEDUP_WINDOW_MS) {
       return { success: true, event: rawEvent as AnalyticsEvent, isDuplicate: true };
     }
-    if (dedupSessionKey) downloadDeduplicationCache.set(dedupSessionKey, nowMs);
-    downloadDeduplicationCache.set(dedupVisitorKey, nowMs);
+    downloadDeduplicationCache.set(dedupKey, nowMs);
   }
 
   const clientIp = rawEvent.ipAddress || extractClientIp(req);
@@ -520,21 +539,83 @@ export function getStoreAnalyticsOverview(
   pruneInactiveLiveVisitors();
   const now = new Date();
   const nowMs = now.getTime();
-  const range = resolveLagosDateRange(timeRange, startDate, endDate, nowMs);
-  const quick = getLagosQuickBoundaries(nowMs);
+  const todayLagosStr = getLagosDateString(nowMs);
+  const todayMidnightLagosUtc = getLagosMidnightUtc(todayLagosStr);
 
-  // Filter events cache strictly by the resolved Lagos [startMs, endMs) window
+  let startMs = 0;
+  let endMs = Infinity;
+  let isSingleDay = false;
+  let singleDayDateStr = "";
+
+  if (timeRange === "today" || timeRange === "24hrs") {
+    startMs = todayMidnightLagosUtc;
+    endMs = nowMs;
+    isSingleDay = true;
+    singleDayDateStr = todayLagosStr;
+  } else if (timeRange === "yesterday") {
+    const yesterdayLagosStr = getLagosDateString(nowMs - 24 * 60 * 60 * 1000);
+    startMs = getLagosMidnightUtc(yesterdayLagosStr);
+    endMs = getLagosEndOfDayUtc(yesterdayLagosStr);
+    isSingleDay = true;
+    singleDayDateStr = yesterdayLagosStr;
+  } else if (timeRange === "7days") {
+    const sixDaysAgoStr = getLagosDateString(nowMs - 6 * 24 * 60 * 60 * 1000);
+    startMs = getLagosMidnightUtc(sixDaysAgoStr);
+    endMs = nowMs;
+  } else if (timeRange === "30days") {
+    const twentyNineDaysAgoStr = getLagosDateString(nowMs - 29 * 24 * 60 * 60 * 1000);
+    startMs = getLagosMidnightUtc(twentyNineDaysAgoStr);
+    endMs = nowMs;
+  } else if (timeRange === "90days" || timeRange === "last_90_days") {
+    const eightyNineDaysAgoStr = getLagosDateString(nowMs - 89 * 24 * 60 * 60 * 1000);
+    startMs = getLagosMidnightUtc(eightyNineDaysAgoStr);
+    endMs = nowMs;
+  } else if (timeRange === "this_month") {
+    const lagosComp = getLagosDateComponents(nowMs);
+    const monthStartStr = `${lagosComp.year}-${String(lagosComp.month).padStart(2, "0")}-01`;
+    startMs = getLagosMidnightUtc(monthStartStr);
+    endMs = nowMs;
+  } else if (timeRange === "last_month" || timeRange === "last_month_calendar") {
+    const lagosComp = getLagosDateComponents(nowMs);
+    let prevYear = lagosComp.year;
+    let prevMonth = lagosComp.month - 1;
+    if (prevMonth < 1) {
+      prevMonth = 12;
+      prevYear--;
+    }
+    const prevMonthStartStr = `${prevYear}-${String(prevMonth).padStart(2, "0")}-01`;
+    const lastDayOfMonth = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
+    const prevMonthEndStr = `${prevYear}-${String(prevMonth).padStart(2, "0")}-${String(lastDayOfMonth).padStart(2, "0")}`;
+    startMs = getLagosMidnightUtc(prevMonthStartStr);
+    endMs = getLagosEndOfDayUtc(prevMonthEndStr);
+  } else if (timeRange === "this_year") {
+    const lagosComp = getLagosDateComponents(nowMs);
+    startMs = getLagosMidnightUtc(`${lagosComp.year}-01-01`);
+    endMs = nowMs;
+  } else if (timeRange === "custom") {
+    if (startDate) {
+      startMs = getLagosMidnightUtc(startDate);
+    }
+    if (endDate) {
+      endMs = getLagosEndOfDayUtc(endDate);
+    }
+    if (startDate && endDate && startDate === endDate) {
+      isSingleDay = true;
+      singleDayDateStr = startDate;
+    }
+  }
+
+  // Filter events cache strictly by the target date range
   const filteredEvents = eventsCache.filter((e) => {
     const t = new Date(e.timestamp).getTime();
-    return Number.isFinite(t) && t >= range.startMs && t < range.endMs;
+    return t >= startMs && t <= endMs;
   });
 
   const uniqueVisitorsSet = new Set<string>();
-  const activeUsersSet = new Set<string>();
   let totalPageViews = 0;
   let totalAppDownloads = 0;
-  let appInstallations = 0;
 
+  // Real today metrics (strictly today in Lagos)
   let visitorsToday = 0;
   let downloadsToday = 0;
   let visitorsThisWeek = 0;
@@ -542,19 +623,22 @@ export function getStoreAnalyticsOverview(
   let visitorsThisMonth = 0;
   let downloadsThisMonth = 0;
 
+  const sevenDaysAgoUtc = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const thirtyDaysAgoUtc = nowMs - 30 * 24 * 60 * 60 * 1000;
+
+  // Compute today metrics across full cache
   for (const ev of eventsCache) {
     const evTime = new Date(ev.timestamp).getTime();
-    if (!Number.isFinite(evTime)) continue;
     const isDl = ev.eventType === "app_download" || ev.eventType === "download_served";
-    if (evTime >= quick.todayStartMs && evTime < quick.todayEndMs) {
+    if (evTime >= todayMidnightLagosUtc) {
       visitorsToday++;
       if (isDl) downloadsToday++;
     }
-    if (evTime >= quick.weekStartMs && evTime < quick.todayEndMs) {
+    if (evTime >= sevenDaysAgoUtc) {
       visitorsThisWeek++;
       if (isDl) downloadsThisWeek++;
     }
-    if (evTime >= quick.monthStartMs && evTime < quick.todayEndMs) {
+    if (evTime >= thirtyDaysAgoUtc) {
       visitorsThisMonth++;
       if (isDl) downloadsThisMonth++;
     }
@@ -568,6 +652,7 @@ export function getStoreAnalyticsOverview(
   const appDownloadCounts: Record<string, { name: string; count: number }> = {};
   const networkCounts: Record<string, number> = {};
 
+  // Time series mapping: If single day (Today or Yesterday), generate 24 hourly buckets
   interface TimeSeriesBucket {
     date: string;
     label: string;
@@ -575,52 +660,93 @@ export function getStoreAnalyticsOverview(
     pageViews: number;
     downloads: number;
   }
-  const bucketsMap = new Map<string, TimeSeriesBucket>();
-  for (const b of range.buckets) {
-    bucketsMap.set(b.key, { date: b.key, label: b.label, visitors: new Set(), pageViews: 0, downloads: 0 });
+  const bucketsMap: Record<string, TimeSeriesBucket> = {};
+
+  if (isSingleDay) {
+    for (let h = 0; h < 24; h++) {
+      const hourStr = String(h).padStart(2, "0");
+      const key = `${singleDayDateStr} ${hourStr}:00`;
+      const label = `${hourStr}:00`;
+      bucketsMap[key] = { date: key, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+    }
+  } else if (timeRange === "7days") {
+    for (let i = 6; i >= 0; i--) {
+      const dKey = getLagosDateString(nowMs - i * 24 * 60 * 60 * 1000);
+      const parts = dKey.split("-");
+      const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+      const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+      bucketsMap[dKey] = { date: dKey, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+    }
+  } else {
+    // Default 14-day or multi-day breakdown
+    const dayCount = timeRange === "30days" ? 30 : 14;
+    for (let i = dayCount - 1; i >= 0; i--) {
+      const dKey = getLagosDateString(nowMs - i * 24 * 60 * 60 * 1000);
+      const parts = dKey.split("-");
+      const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+      const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+      bucketsMap[dKey] = { date: dKey, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+    }
   }
 
+  // Iterate strictly through filtered events for overview aggregations
   for (const ev of filteredEvents) {
     const evTime = new Date(ev.timestamp).getTime();
+    const evLagosDateStr = getLagosDateString(evTime);
     const isDownload = ev.eventType === "app_download" || ev.eventType === "download_served";
     const isPageView = ev.eventType === "page_view" || ev.eventType === "app_view";
 
     uniqueVisitorsSet.add(ev.visitorId);
-    if (ev.userId) activeUsersSet.add(ev.userId);
+
     if (isPageView) totalPageViews++;
     if (isDownload) totalAppDownloads++;
-    if (ev.eventType === "app_install") appInstallations++;
 
-    const bucketKey = getBucketKeyForTimestamp(evTime, range);
-    const bucket = bucketsMap.get(bucketKey);
-    if (bucket) {
-      bucket.visitors.add(ev.visitorId);
-      if (isPageView) bucket.pageViews++;
-      if (isDownload) bucket.downloads++;
+    // Assign to time series bucket
+    if (isSingleDay) {
+      const comp = getLagosDateComponents(evTime);
+      const hourKey = `${singleDayDateStr} ${String(comp.hour).padStart(2, "0")}:00`;
+      if (bucketsMap[hourKey]) {
+        bucketsMap[hourKey].visitors.add(ev.visitorId);
+        if (isPageView) bucketsMap[hourKey].pageViews++;
+        if (isDownload) bucketsMap[hourKey].downloads++;
+      }
+    } else {
+      if (!bucketsMap[evLagosDateStr]) {
+        const parts = evLagosDateStr.split("-");
+        const dObj = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+        const label = dObj.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+        bucketsMap[evLagosDateStr] = { date: evLagosDateStr, label, visitors: new Set(), pageViews: 0, downloads: 0 };
+      }
+      bucketsMap[evLagosDateStr].visitors.add(ev.visitorId);
+      if (isPageView) bucketsMap[evLagosDateStr].pageViews++;
+      if (isDownload) bucketsMap[evLagosDateStr].downloads++;
     }
 
+    // Country Breakdown
     const cName = ev.country || "Nigeria";
     const cCode = ev.countryCode || "NG";
     if (!countryCounts[cName]) countryCounts[cName] = { country: cName, code: cCode, count: 0 };
     countryCounts[cName].count++;
 
+    // Device breakdown
     const dev = ev.deviceType || "Mobile";
     deviceCounts[dev] = (deviceCounts[dev] || 0) + 1;
 
+    // OS breakdown
     const os = ev.operatingSystem || "Android";
     osCounts[os] = (osCounts[os] || 0) + 1;
 
+    // Browser breakdown
     const br = ev.browser || "Chrome";
     browserCounts[br] = (browserCounts[br] || 0) + 1;
 
+    // Network breakdown
     const net = ev.network || "Broadband / Mobile";
     networkCounts[net] = (networkCounts[net] || 0) + 1;
 
+    // Page views
     if (ev.pageUrl) {
-      let cleanPath = ev.pageUrl;
-      if (ev.pageUrl.startsWith("http")) {
-        try { cleanPath = new URL(ev.pageUrl).pathname; } catch {}
-      }
+      const cleanPath = ev.pageUrl.startsWith("http") ? new URL(ev.pageUrl).pathname : ev.pageUrl;
       if (!pageCounts[cleanPath]) {
         pageCounts[cleanPath] = { title: ev.pageTitle || cleanPath, views: 0, visitors: new Set() };
       }
@@ -628,6 +754,7 @@ export function getStoreAnalyticsOverview(
       pageCounts[cleanPath].visitors.add(ev.visitorId);
     }
 
+    // App downloads
     if (isDownload && ev.appId) {
       const aId = ev.appId;
       if (!appDownloadCounts[aId]) {
@@ -637,16 +764,22 @@ export function getStoreAnalyticsOverview(
     }
   }
 
-  const timeSeries = Array.from(bucketsMap.values()).map((val) => ({
-    date: val.date,
-    label: val.label,
-    visitors: val.visitors.size,
-    pageViews: val.pageViews,
-    downloads: val.downloads
-  }));
+  // Build sorted chronological time series
+  const sortedBucketKeys = Object.keys(bucketsMap).sort();
+  const timeSeries = sortedBucketKeys.map((k) => {
+    const val = bucketsMap[k];
+    return {
+      date: val.date,
+      label: val.label,
+      visitors: val.visitors.size,
+      pageViews: val.pageViews,
+      downloads: val.downloads
+    };
+  });
 
   const totalEv = Math.max(filteredEvents.length, 1);
 
+  // Top Countries
   const topCountries = Object.values(countryCounts)
     .sort((a, b) => b.count - a.count)
     .slice(0, 8)
@@ -657,6 +790,7 @@ export function getStoreAnalyticsOverview(
       percentage: Math.round((c.count / totalEv) * 100)
     }));
 
+  // Top Devices
   const topDevices = Object.entries(deviceCounts)
     .sort((a, b) => b[1] - a[1])
     .map(([device, count]) => ({
@@ -665,6 +799,7 @@ export function getStoreAnalyticsOverview(
       percentage: Math.round((count / totalEv) * 100)
     }));
 
+  // Top Operating Systems
   const topOperatingSystems = Object.entries(osCounts)
     .sort((a, b) => b[1] - a[1])
     .map(([os, count]) => ({
@@ -673,6 +808,7 @@ export function getStoreAnalyticsOverview(
       percentage: Math.round((count / totalEv) * 100)
     }));
 
+  // Top Browsers
   const topBrowsers = Object.entries(browserCounts)
     .sort((a, b) => b[1] - a[1])
     .map(([browser, count]) => ({
@@ -681,6 +817,7 @@ export function getStoreAnalyticsOverview(
       percentage: Math.round((count / totalEv) * 100)
     }));
 
+  // Most Visited Pages
   const mostVisitedPages = Object.entries(pageCounts)
     .sort((a, b) => b[1].views - a[1].views)
     .slice(0, 10)
@@ -691,6 +828,7 @@ export function getStoreAnalyticsOverview(
       uniqueVisitors: info.visitors.size
     }));
 
+  // Most Downloaded Apps
   const mostDownloadedApps = Object.entries(appDownloadCounts)
     .sort((a, b) => b[1].count - a[1].count)
     .slice(0, 10)
@@ -700,11 +838,13 @@ export function getStoreAnalyticsOverview(
       downloads: info.count
     }));
 
+  // Network Breakdown
   const networkBreakdown = Object.entries(networkCounts)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
     .map(([network, count]) => ({ network, count }));
 
+  // Filter-specific totals
   const totalVisitors = filteredEvents.length;
   const uniqueVisitors = uniqueVisitorsSet.size;
   const conversionRate = uniqueVisitors > 0 ? Math.round((totalAppDownloads / uniqueVisitors) * 100) : 0;
@@ -714,8 +854,6 @@ export function getStoreAnalyticsOverview(
     uniqueVisitors,
     totalPageViews,
     totalAppDownloads,
-    activeUsers: activeUsersSet.size || uniqueVisitors,
-    appInstallations,
     visitorsToday,
     downloadsToday,
     visitorsThisWeek,
@@ -724,13 +862,7 @@ export function getStoreAnalyticsOverview(
     downloadsThisMonth,
     conversionRate,
     realtimeActiveVisitors: liveVisitorsMap.size,
-    periodLabel: range.label,
-    timeRange: range.timeRange,
-    startDate: range.startDateStr,
-    endDate: range.endDateStr,
-    timezone: `${LAGOS_TIMEZONE} (WAT, UTC+1)`,
     timeSeries,
-    chartData: timeSeries,
     topCountries,
     topDevices,
     topOperatingSystems,
@@ -754,7 +886,6 @@ export function getVisitorEvents(
     device?: string;
     page?: string;
     appId?: string;
-    timeRange?: string;
     startDate?: string;
     endDate?: string;
     sort?: "newest" | "oldest";
@@ -799,22 +930,12 @@ export function getVisitorEvents(
     );
   }
 
-  // Filter by Date (Africa/Lagos)
-  if (query.timeRange && query.timeRange !== "all") {
-    const range = resolveLagosDateRange(query.timeRange, query.startDate, query.endDate);
-    filtered = filtered.filter((e) => {
-      const ms = new Date(e.timestamp).getTime();
-      return Number.isFinite(ms) && ms >= range.startMs && ms < range.endMs;
-    });
-  } else {
-    if (query.startDate) {
-      const sMs = getLagosMidnightUtc(query.startDate);
-      filtered = filtered.filter((e) => new Date(e.timestamp).getTime() >= sMs);
-    }
-    if (query.endDate) {
-      const eMs = getLagosEndOfDayUtc(query.endDate);
-      filtered = filtered.filter((e) => new Date(e.timestamp).getTime() <= eMs);
-    }
+  // Filter by Date
+  if (query.startDate) {
+    filtered = filtered.filter((e) => e.timestamp >= query.startDate!);
+  }
+  if (query.endDate) {
+    filtered = filtered.filter((e) => e.timestamp <= query.endDate!);
   }
 
   // Sort
@@ -1007,7 +1128,6 @@ export function getDownloadHistory(
     search?: string;
     appId?: string;
     country?: string;
-    timeRange?: string;
     startDate?: string;
     endDate?: string;
     pageNum?: number;
@@ -1036,21 +1156,11 @@ export function getDownloadHistory(
         (e.country && e.country.toLowerCase().includes(s))
     );
   }
-  if (query.timeRange && query.timeRange !== "all") {
-    const range = resolveLagosDateRange(query.timeRange, query.startDate, query.endDate);
-    downloads = downloads.filter((e) => {
-      const ms = new Date(e.timestamp).getTime();
-      return Number.isFinite(ms) && ms >= range.startMs && ms < range.endMs;
-    });
-  } else {
-    if (query.startDate) {
-      const sMs = getLagosMidnightUtc(query.startDate);
-      downloads = downloads.filter((e) => new Date(e.timestamp).getTime() >= sMs);
-    }
-    if (query.endDate) {
-      const eMs = getLagosEndOfDayUtc(query.endDate);
-      downloads = downloads.filter((e) => new Date(e.timestamp).getTime() <= eMs);
-    }
+  if (query.startDate) {
+    downloads = downloads.filter((e) => e.timestamp >= query.startDate!);
+  }
+  if (query.endDate) {
+    downloads = downloads.filter((e) => e.timestamp <= query.endDate!);
   }
 
   // Sort newest first

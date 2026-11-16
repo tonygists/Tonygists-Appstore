@@ -1317,50 +1317,31 @@ function AppContent() {
     }
 
     try {
-      // 1. Fetch OTP from Firestore, falling back to D1 via /api/auth/verify-otp
-      let otpVerified = false;
-      let firestoreMissingOrFailed = false;
-      try {
-        const otpDoc = await getDoc(doc(db, "otps", formattedEmail));
-        if (otpDoc.exists()) {
-          const data = otpDoc.data();
-          const now = new Date().toISOString();
-
-          if (data.expiresAt < now) {
-            setAuthError("The verification code has expired. Please request a new one.");
-            setOtpLoading(false);
-            return;
-          }
-
-          if (data.otp !== cleanOtp) {
-            setAuthError("Invalid verification code. Please check and try again.");
-            setOtpLoading(false);
-            return;
-          }
-
-          await updateDoc(doc(db, "otps", formattedEmail), { verified: true }).catch(() => {});
-          otpVerified = true;
-        } else {
-          firestoreMissingOrFailed = true;
-        }
-      } catch {
-        firestoreMissingOrFailed = true;
+      // 1. Fetch OTP from Firestore
+      const otpDoc = await getDoc(doc(db, "otps", formattedEmail));
+      if (!otpDoc.exists()) {
+        setAuthError("No verification code found for this email. Please request a new one.");
+        setOtpLoading(false);
+        return;
       }
 
-      if (!otpVerified && firestoreMissingOrFailed) {
-        const verifyRes = await fetch("/api/auth/verify-otp", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email: formattedEmail, otp: cleanOtp }),
-        });
-        const verifyData = await verifyRes.json().catch(() => ({}));
-        if (!verifyRes.ok || !verifyData?.success) {
-          setAuthError(verifyData?.message || "No verification code found for this email. Please request a new one.");
-          setOtpLoading(false);
-          return;
-        }
-        otpVerified = true;
+      const data = otpDoc.data();
+      const now = new Date().toISOString();
+
+      if (data.expiresAt < now) {
+        setAuthError("The verification code has expired. Please request a new one.");
+        setOtpLoading(false);
+        return;
       }
+
+      if (data.otp !== cleanOtp) {
+        setAuthError("Invalid verification code. Please check and try again.");
+        setOtpLoading(false);
+        return;
+      }
+
+      // Mark OTP as verified in Firestore
+      await updateDoc(doc(db, "otps", formattedEmail), { verified: true });
 
       // 2. Create user with Firebase Auth since they verified the OTP first!
       console.log("OTP successfully verified! Creating Firebase Auth user...");

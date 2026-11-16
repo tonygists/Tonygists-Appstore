@@ -602,7 +602,6 @@ export type AnalyticsEventType =
   | "page_view" 
   | "app_view" 
   | "app_download"
-  | "app_install"
   | "download_click"
   | "download_served"
   | "download_failed"
@@ -696,10 +695,6 @@ export interface StoreAnalyticsOverviewData {
   uniqueVisitors: number;
   totalPageViews: number;
   totalAppDownloads: number;
-  registeredUsers?: number;
-  newUserRegistrations?: number;
-  activeUsers?: number;
-  appInstallations?: number;
   visitorsToday: number;
   downloadsToday: number;
   visitorsThisWeek: number;
@@ -708,19 +703,7 @@ export interface StoreAnalyticsOverviewData {
   downloadsThisMonth: number;
   conversionRate: number; // percentage (downloads / visitors)
   realtimeActiveVisitors: number;
-  periodLabel?: string;
-  timeRange?: string;
-  startDate?: string;
-  endDate?: string;
-  timezone?: string;
   timeSeries: {
-    date: string;
-    label: string;
-    visitors: number;
-    pageViews: number;
-    downloads: number;
-  }[];
-  chartData?: {
     date: string;
     label: string;
     visitors: number;
