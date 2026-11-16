@@ -92,6 +92,8 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isFilterLoading, setIsFilterLoading] = useState(false);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
 
   // Pagination & Counts
   const [historyPage, setHistoryPage] = useState(1);
@@ -160,6 +162,8 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
   const fetchOverview = async (showSpin: boolean = false) => {
     const requestId = ++latestOverviewRequestId.current;
     if (showSpin) setIsRefreshing(true);
+    setIsFilterLoading(true);
+    setOverviewError(null);
     try {
       const params = new URLSearchParams();
       params.set("timeRange", overviewTimeRange);
@@ -178,10 +182,21 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
         if (requestId === latestOverviewRequestId.current) {
           setOverview(data);
         }
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        if (requestId === latestOverviewRequestId.current) {
+          setOverviewError(errData?.error || errData?.message || `Failed to load analytics (HTTP ${res.status})`);
+        }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn("Failed to load analytics overview:", err);
+      if (requestId === latestOverviewRequestId.current) {
+        setOverviewError(err?.message || "Network error while loading store analytics.");
+      }
     } finally {
+      if (requestId === latestOverviewRequestId.current) {
+        setIsFilterLoading(false);
+      }
       if (showSpin) setIsRefreshing(false);
     }
   };
@@ -575,9 +590,21 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
         <div className="space-y-6">
           {/* TIME RANGE FILTER TOOLBAR */}
           <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-2xl p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Calendar className="h-4 w-4 text-indigo-500" />
               <span className="text-xs font-bold text-slate-700 dark:text-slate-300">Filter Overview Date Range:</span>
+              <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[10px] font-black">
+                {overview?.periodLabel || "All Time"}
+              </span>
+              <span className="text-[10px] text-slate-400 font-semibold">
+                • Africa/Lagos (WAT, UTC+1)
+              </span>
+              {isFilterLoading && (
+                <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold flex items-center gap-1">
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  Updating...
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {[
@@ -622,7 +649,8 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
                   />
                   <button
                     onClick={() => fetchOverview(true)}
-                    className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm cursor-pointer"
+                    disabled={!customStartDate || !customEndDate || isFilterLoading}
+                    className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-sm cursor-pointer"
                   >
                     Apply
                   </button>
@@ -631,8 +659,23 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
             </div>
           </div>
 
+          {overviewError && (
+            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{overviewError}</span>
+              </div>
+              <button
+                onClick={() => fetchOverview(true)}
+                className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* STAT CARDS (Requirement 5) */}
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3.5">
+          <div className={`grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5 transition-opacity ${isFilterLoading ? "opacity-70" : "opacity-100"}`}>
             {/* Total Visitors */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
               <div className="flex items-center justify-between text-slate-400">
@@ -642,7 +685,7 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.totalVisitors || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">All recorded interactions</div>
+              <div className="text-[10px] text-slate-500 font-medium">{overview?.periodLabel || "All recorded"}</div>
             </div>
 
             {/* Unique Visitors */}
@@ -654,7 +697,7 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.uniqueVisitors || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Unique browser fingerprints</div>
+              <div className="text-[10px] text-slate-500 font-medium">{overview?.activeUsers ? `${overview.activeUsers.toLocaleString()} signed-in active` : "Unique browser fingerprints"}</div>
             </div>
 
             {/* Total Page Views */}
@@ -672,7 +715,7 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
             {/* Total App Downloads */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
               <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[10px] font-black uppercase tracking-wider">Total Downloads</span>
+                <span className="text-[10px] font-black uppercase tracking-wider">Period Downloads</span>
                 <Download className="h-4 w-4 text-purple-500" />
               </div>
               <div className="text-2xl font-black text-slate-900 dark:text-white">
@@ -680,6 +723,20 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
               </div>
               <div className="text-[10px] text-purple-600 dark:text-purple-400 font-bold">
                 {overview?.conversionRate || 0}% Conversion Rate
+              </div>
+            </div>
+
+            {/* Registered Users & New Signups */}
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
+              <div className="flex items-center justify-between text-slate-400">
+                <span className="text-[10px] font-black uppercase tracking-wider">User Accounts</span>
+                <ShieldCheck className="h-4 w-4 text-cyan-500" />
+              </div>
+              <div className="text-2xl font-black text-slate-900 dark:text-white">
+                {(overview?.registeredUsers || 0).toLocaleString()}
+              </div>
+              <div className="text-[10px] text-cyan-600 dark:text-cyan-400 font-bold">
+                +{(overview?.newUserRegistrations || 0).toLocaleString()} in period
               </div>
             </div>
 
@@ -707,7 +764,7 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.visitorsToday || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Past 24 hours</div>
+              <div className="text-[10px] text-slate-500 font-medium">Today (Africa/Lagos)</div>
             </div>
 
             {/* Downloads Today */}
@@ -719,43 +776,55 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.downloadsToday || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Past 24 hours</div>
+              <div className="text-[10px] text-slate-500 font-medium">Today (Africa/Lagos)</div>
             </div>
 
             {/* Visitors This Week */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
               <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[10px] font-black uppercase tracking-wider">Visitors This Week</span>
+                <span className="text-[10px] font-black uppercase tracking-wider">Visitors (7 Days)</span>
                 <Calendar className="h-4 w-4 text-indigo-500" />
               </div>
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.visitorsThisWeek || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Rolling 7 days</div>
+              <div className="text-[10px] text-slate-500 font-medium">Last 7 Lagos days</div>
             </div>
 
             {/* Downloads This Week */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
               <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[10px] font-black uppercase tracking-wider">Downloads This Week</span>
+                <span className="text-[10px] font-black uppercase tracking-wider">Downloads (7 Days)</span>
                 <Download className="h-4 w-4 text-indigo-500" />
               </div>
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.downloadsThisWeek || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Rolling 7 days</div>
+              <div className="text-[10px] text-slate-500 font-medium">Last 7 Lagos days</div>
             </div>
 
             {/* Downloads This Month */}
             <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
               <div className="flex items-center justify-between text-slate-400">
-                <span className="text-[10px] font-black uppercase tracking-wider">Downloads This Month</span>
+                <span className="text-[10px] font-black uppercase tracking-wider">Downloads (30 Days)</span>
                 <Download className="h-4 w-4 text-pink-500" />
               </div>
               <div className="text-2xl font-black text-slate-900 dark:text-white">
                 {(overview?.downloadsThisMonth || 0).toLocaleString()}
               </div>
-              <div className="text-[10px] text-slate-500 font-medium">Past 30 days</div>
+              <div className="text-[10px] text-slate-500 font-medium">Last 30 Lagos days</div>
+            </div>
+
+            {/* App Installations */}
+            <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm space-y-1">
+              <div className="flex items-center justify-between text-slate-400">
+                <span className="text-[10px] font-black uppercase tracking-wider">Installations</span>
+                <Smartphone className="h-4 w-4 text-teal-500" />
+              </div>
+              <div className="text-2xl font-black text-slate-900 dark:text-white">
+                {(overview?.appInstallations || 0).toLocaleString()}
+              </div>
+              <div className="text-[10px] text-slate-500 font-medium">Recorded APK installs</div>
             </div>
           </div>
 
@@ -767,9 +836,9 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
                 <div>
                   <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
                     <TrendingUp className="h-4 w-4 text-indigo-500" />
-                    Traffic &amp; Download Velocity (Past 14 Days)
+                    Traffic &amp; Download Velocity ({overview?.periodLabel || "All Time"})
                   </h3>
-                  <p className="text-xs text-slate-400">Visualizing visitors, page views, and app downloads over time</p>
+                  <p className="text-xs text-slate-400">Visitors, page views, and app downloads grouped chronologically in Africa/Lagos (WAT)</p>
                 </div>
                 <div className="flex items-center gap-3 text-xs">
                   <span className="flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-bold">

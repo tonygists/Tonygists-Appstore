@@ -7,6 +7,7 @@ import {
   syncUserToR2Worker,
   deleteUserFromR2Worker,
   rebuildR2UsersIndexWorker,
+  performWorkerPermanentAppDelete,
 } from "./workerExtraRoutes";
 import {
   ensureD1DatabaseInitialized,
@@ -22,6 +23,11 @@ import {
   syncPermissionsToLegacy,
   hasUserPermission,
 } from "./src/lib/permissions";
+import {
+  LAGOS_TIMEZONE,
+  getLagosDateString,
+  resolveLagosDateRange,
+} from "./src/lib/lagosTime";
 
 export interface Env {
   DB: D1Database;
@@ -30,7 +36,12 @@ export interface Env {
   R2_PUBLIC_URL?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   RESEND_API_KEY?: string;
+  RESEND_KEY?: string;
+  RESEND_SECRET?: string;
   RESEND_FROM_EMAIL?: string;
+  RESEND_SENDER_EMAIL?: string;
+  EMAIL_API_KEY?: string;
+  EMAIL_FROM?: string;
 }
 
 let schemaVerified = false;
@@ -912,8 +923,15 @@ export default {
           "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
         ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first();
 
-        if (!row || row.status === "deleted") {
-          return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
+        const isDeletedRecord = row
+          ? await env.DB.prepare("SELECT 1 FROM deleted_apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(row.id).first().catch(() => null)
+          : null;
+
+        if (!row || row.status === "deleted" || isDeletedRecord) {
+          return Response.json({ success: false, message: "App not found" }, {
+            status: 404,
+            headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
+          });
         }
 
         const isRestricted =
@@ -1442,25 +1460,11 @@ export default {
         const now = new Date().toISOString();
 
         if (isPermanent) {
-          try {
-            const bucket = getR2Bucket(env);
-            const prefix = `apps/${appId}/`;
-            let listed = await bucket.list({ prefix });
-            for (const obj of listed.objects) {
-              await bucket.delete(obj.key).catch(() => {});
-            }
-            await bucket.delete(`appstore/apps/${appId}/metadata.json`).catch(() => {});
-          } catch (_) {}
-
-          await env.DB.prepare("DELETE FROM apps WHERE id = ? OR LOWER(id) = ?").bind(appId, appId).run();
-          await env.DB.prepare("DELETE FROM deleted_apps WHERE id = ? OR LOWER(id) = ?").bind(appId, appId).run();
-          await env.DB.prepare("DELETE FROM app_backups WHERE app_id = ?").bind(appId).run().catch(() => {});
-          await env.DB.prepare("DELETE FROM reviews WHERE app_id = ?").bind(appId).run().catch(() => {});
-
-          return Response.json({
-            success: true,
-            message: `App ${appId} permanently deleted from D1 and R2 storage.`
-          }, { headers });
+          const result = await performWorkerPermanentAppDelete(env as any, appId, {
+            uid: permAuth.uid,
+            email: permAuth.email,
+          });
+          return Response.json(result, { status: result.status, headers });
         } else {
           await env.DB.prepare(`
             INSERT INTO deleted_apps (id, deleted_at, deleted_by)
@@ -1522,12 +1526,22 @@ export default {
       if ((method === "GET" || method === "HEAD") && path.match(/^\/api\/apps\/[^\/]+\/download$/)) {
         const rawAppId = decodeURIComponent(path.split("/")[3]);
         const cleanId = rawAppId.trim().toLowerCase();
+        const noStoreHeaders = {
+          ...headers,
+          "Cache-Control": "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0",
+          "Pragma": "no-cache",
+          "Expires": "0",
+        };
         const row: any = await env.DB.prepare(
           "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
         ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
 
-        if (!row || row.status === "deleted") {
-          return new Response("Application not found", { status: 404, headers });
+        const inDeletedTable = row
+          ? await env.DB.prepare("SELECT 1 FROM deleted_apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(row.id).first().catch(() => null)
+          : null;
+
+        if (!row || row.status === "deleted" || inDeletedTable) {
+          return new Response("Application not found or has been deleted.", { status: 404, headers: noStoreHeaders });
         }
 
         const isRestricted =
@@ -1551,71 +1565,110 @@ export default {
             }
           }
           if (!allowed) {
-            return new Response("This application is currently unpublished or suspended and not available for download.", { status: 403, headers });
+            return new Response("This application is currently unpublished or suspended and not available for download.", { status: 403, headers: noStoreHeaders });
           }
         }
 
-        const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
+        const requestedVersion = (url.searchParams.get("version") || "").trim();
+        let resolvedKey = row.apk_object_key || row.apk_storage_path;
+        let resolvedVersionName = row.version || "1.0";
+        if (requestedVersion) {
+          const releases = parseJsonField<any[]>(row.release_items, []);
+          const matchedRel = releases.find(
+            (r) =>
+              String(r?.versionName || "") === requestedVersion ||
+              String(r?.versionCode || "") === requestedVersion
+          );
+          if (!matchedRel) {
+            return new Response("Requested application version was not found.", { status: 404, headers: noStoreHeaders });
+          }
+          resolvedKey = matchedRel.apkObjectKey || matchedRel.apkStoragePath || resolvedKey;
+          resolvedVersionName = matchedRel.versionName || requestedVersion;
+        }
+
+        const objectKey = cleanR2Key(resolvedKey);
         if (!objectKey) {
           ctx.waitUntil(
             env.DB.prepare("UPDATE apps SET failed_downloads_count = COALESCE(failed_downloads_count, 0) + 1 WHERE id = ?").bind(row.id).run().catch(() => {})
           );
-          return new Response("APK file binary has not been published to R2.", { status: 404, headers });
+          return new Response("APK file binary has not been published to R2.", { status: 404, headers: noStoreHeaders });
+        }
+
+        // Verify binary actually exists in R2 before redirecting/counting
+        const bucket = getR2Bucket(env);
+        const headObj = await bucket.head(objectKey).catch(() => null);
+        if (!headObj) {
+          ctx.waitUntil(
+            env.DB.prepare("UPDATE apps SET failed_downloads_count = COALESCE(failed_downloads_count, 0) + 1 WHERE id = ?").bind(row.id).run().catch(() => {})
+          );
+          return new Response(`APK file (${objectKey}) is no longer present in R2 storage.`, { status: 404, headers: noStoreHeaders });
         }
 
         const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
         const userAgent = request.headers.get("user-agent") || "";
         const country = request.headers.get("CF-IPCountry") || "";
         const sessionId = url.searchParams.get("sessionId") || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-        const nowIso = new Date().toISOString();
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const dedupCutoffIso = new Date(nowMs - 25_000).toISOString();
 
-        // Increment download count and record event in D1 on GET requests
+        // Increment download count and record event in D1 on GET requests (deduplicated per session/25s window)
         if (method === "GET") {
-          ctx.waitUntil(
-            Promise.all([
-              env.DB.prepare(`
-                INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
-              `).bind(
-                sessionId,
-                row.id,
-                row.name || row.id,
-                row.package_name || "",
-                row.version || "1.0",
-                "",
-                clientIp,
-                country,
-                userAgent,
-                sessionId,
-                nowIso,
-                nowIso
-              ).run().catch(() => {}),
-              env.DB.prepare(`
-                UPDATE apps
-                SET downloads_count = COALESCE(downloads_count, 0) + 1,
-                    download_requests_count = COALESCE(download_requests_count, 0) + 1
-                WHERE id = ?
-              `).bind(row.id).run().catch(() => {}),
-              (async () => {
-                try {
-                  const updatedDownloadsCount = Number(row.downloads_count || 0) + 1;
-                  const bucket = getR2Bucket(env);
-                  const metaKey = `appstore/apps/${row.id}/metadata.json`;
-                  const existingMetaObj = await bucket.get(metaKey);
-                  let meta: any = {};
-                  if (existingMetaObj) {
-                    meta = await existingMetaObj.json().catch(() => ({}));
-                  }
-                  meta.downloadsCount = updatedDownloadsCount;
-                  meta.downloadRequestsCount = Number(row.download_requests_count || 0) + 1;
-                  meta.completedDownloadsCount = updatedDownloadsCount;
-                  await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
-                    httpMetadata: { contentType: "application/json" }
-                  });
-                } catch (_) {}
-              })()
-            ])
-          );
+          ctx.waitUntil((async () => {
+            try {
+              const existingDup = await env.DB.prepare(`
+                SELECT id FROM downloads
+                WHERE LOWER(app_id) = LOWER(?)
+                  AND (session_id = ? OR (ip_address = ? AND created_at >= ?))
+                LIMIT 1
+              `).bind(row.id, sessionId, clientIp, dedupCutoffIso).first().catch(() => null);
+
+              if (existingDup) return;
+
+              await Promise.all([
+                env.DB.prepare(`
+                  INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
+                `).bind(
+                  sessionId,
+                  row.id,
+                  row.name || row.id,
+                  row.package_name || "",
+                  resolvedVersionName,
+                  "",
+                  clientIp,
+                  country,
+                  userAgent,
+                  sessionId,
+                  nowIso,
+                  nowIso
+                ).run().catch(() => {}),
+                env.DB.prepare(`
+                  UPDATE apps
+                  SET downloads_count = COALESCE(downloads_count, 0) + 1,
+                      download_requests_count = COALESCE(download_requests_count, 0) + 1
+                  WHERE id = ?
+                `).bind(row.id).run().catch(() => {}),
+                (async () => {
+                  try {
+                    const updatedDownloadsCount = Number(row.downloads_count || 0) + 1;
+                    const metaKey = `appstore/apps/${row.id}/metadata.json`;
+                    const existingMetaObj = await bucket.get(metaKey);
+                    let meta: any = {};
+                    if (existingMetaObj) {
+                      meta = await existingMetaObj.json().catch(() => ({}));
+                    }
+                    meta.downloadsCount = updatedDownloadsCount;
+                    meta.downloadRequestsCount = Number(row.download_requests_count || 0) + 1;
+                    meta.completedDownloadsCount = updatedDownloadsCount;
+                    await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+                      httpMetadata: { contentType: "application/json" }
+                    });
+                  } catch (_) {}
+                })()
+              ]);
+            } catch {}
+          })());
         }
 
         const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
@@ -1623,30 +1676,23 @@ export default {
 
         // Secondary fallback: streaming through worker if explicitly requested
         if (url.searchParams.get("stream") === "true") {
-          const bucket = getR2Bucket(env);
           const object = await bucket.get(objectKey);
           if (!object) {
-            return new Response(`APK file not found in R2 bucket (${objectKey}).`, { status: 404, headers });
+            return new Response(`APK file not found in R2 bucket (${objectKey}).`, { status: 404, headers: noStoreHeaders });
           }
-          const dlHeaders = new Headers(headers);
+          const dlHeaders = new Headers(noStoreHeaders);
           dlHeaders.set("Content-Type", "application/vnd.android.package-archive");
           const cleanName = (row.name || row.id).replace(/[^a-zA-Z0-9._-]/g, "_");
-          dlHeaders.set("Content-Disposition", `attachment; filename="${cleanName}_v${row.version || '1.0'}.apk"`);
-          dlHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
-          dlHeaders.set("Pragma", "no-cache");
-          dlHeaders.set("Expires", "0");
+          dlHeaders.set("Content-Disposition", `attachment; filename="${cleanName}_v${resolvedVersionName}.apk"`);
           object.writeHttpMetadata(dlHeaders);
           dlHeaders.set("etag", object.httpEtag);
           return new Response(object.body, { headers: dlHeaders });
         }
 
         // Default & Authoritative: Zero-Egress Direct R2 CDN Delivery via HTTP 302 Redirect
-        const redirectHeaders = new Headers(headers);
+        const redirectHeaders = new Headers(noStoreHeaders);
         redirectHeaders.set("Location", directUrl);
         redirectHeaders.set("Content-Type", "application/vnd.android.package-archive");
-        redirectHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
-        redirectHeaders.set("Pragma", "no-cache");
-        redirectHeaders.set("Expires", "0");
         return new Response(null, { status: 302, headers: redirectHeaders });
       }
 
@@ -1654,12 +1700,22 @@ export default {
       if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+\/download-link$/)) {
         const rawAppId = decodeURIComponent(path.split("/")[3]);
         const cleanId = rawAppId.trim().toLowerCase();
+        const noStoreHeaders = {
+          ...headers,
+          "Cache-Control": "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0",
+          "Pragma": "no-cache",
+          "Expires": "0",
+        };
         const row: any = await env.DB.prepare(
           "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
         ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
 
-        if (!row || row.status === "deleted") {
-          return Response.json({ success: false, message: "App not found" }, { status: 404, headers });
+        const inDeletedTable = row
+          ? await env.DB.prepare("SELECT 1 FROM deleted_apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(row.id).first().catch(() => null)
+          : null;
+
+        if (!row || row.status === "deleted" || inDeletedTable) {
+          return Response.json({ success: false, message: "App not found" }, { status: 404, headers: noStoreHeaders });
         }
 
         const isRestricted =
@@ -1683,20 +1739,39 @@ export default {
             }
           }
           if (!allowed) {
-            return Response.json({ success: false, message: "This application is currently unpublished or suspended and not available for download." }, { status: 403, headers });
+            return Response.json({ success: false, message: "This application is currently unpublished or suspended and not available for download." }, { status: 403, headers: noStoreHeaders });
           }
         }
 
-        const objectKey = cleanR2Key(row.apk_object_key || row.apk_storage_path);
-        let downloadUrl = `/api/apps/${row.id}/download`;
-        if (objectKey) {
-          const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
-          downloadUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+        const requestedVersion = (url.searchParams.get("version") || "").trim();
+        let resolvedKey = row.apk_object_key || row.apk_storage_path;
+        if (requestedVersion) {
+          const releases = parseJsonField<any[]>(row.release_items, []);
+          const matchedRel = releases.find(
+            (r) =>
+              String(r?.versionName || "") === requestedVersion ||
+              String(r?.versionCode || "") === requestedVersion
+          );
+          if (!matchedRel) {
+            return Response.json({ success: false, message: "Requested version not found." }, { status: 404, headers: noStoreHeaders });
+          }
+          resolvedKey = matchedRel.apkObjectKey || matchedRel.apkStoragePath || resolvedKey;
         }
 
-        const resHeaders = new Headers(headers);
-        resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
-        return Response.json({ success: true, downloadUrl }, { headers: resHeaders });
+        const objectKey = cleanR2Key(resolvedKey);
+        if (!objectKey) {
+          return Response.json({ success: false, message: "No APK binary is published for this application." }, { status: 404, headers: noStoreHeaders });
+        }
+
+        const bucket = getR2Bucket(env);
+        const headObj = await bucket.head(objectKey).catch(() => null);
+        if (!headObj) {
+          return Response.json({ success: false, message: `APK file (${objectKey}) does not exist in R2 storage.` }, { status: 404, headers: noStoreHeaders });
+        }
+
+        const publicBase = env.R2_PUBLIC_URL || "https://download.tonygists.name.ng";
+        const downloadUrl = `${publicBase.replace(/\/$/, "")}/${objectKey}`;
+        return Response.json({ success: true, downloadUrl, objectKey }, { headers: noStoreHeaders });
       }
 
       // 10. TRACK DOWNLOAD COUNT: POST /api/apps/:id/track-download
@@ -1707,7 +1782,11 @@ export default {
           "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
         ).bind(rawAppId, cleanId, rawAppId, rawAppId).first();
 
-        if (!row) {
+        const inDeletedTable = row
+          ? await env.DB.prepare("SELECT 1 FROM deleted_apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(row.id).first().catch(() => null)
+          : null;
+
+        if (!row || row.status === "deleted" || inDeletedTable) {
           return Response.json({ success: false, message: "Application not found." }, { status: 404, headers });
         }
 
@@ -1719,58 +1798,68 @@ export default {
         const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
         const userAgent = body.userAgent || request.headers.get("user-agent") || "";
         const country = request.headers.get("CF-IPCountry") || "";
-        const sessionId = body.sessionId || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-        const nowIso = new Date().toISOString();
+        const sessionId = String(body.sessionId || "").trim() || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const dedupCutoffIso = new Date(nowMs - 25_000).toISOString();
 
-        // Increment authoritative download counters in D1
-        await env.DB.prepare(`
-          UPDATE apps
-          SET downloads_count = COALESCE(downloads_count, 0) + 1,
-              download_requests_count = COALESCE(download_requests_count, 0) + 1
-          WHERE id = ?
-        `).bind(row.id).run();
+        const existingDup = await env.DB.prepare(`
+          SELECT id FROM downloads
+          WHERE LOWER(app_id) = LOWER(?)
+            AND (session_id = ? OR (ip_address = ? AND created_at >= ?))
+          LIMIT 1
+        `).bind(row.id, sessionId, clientIp, dedupCutoffIso).first().catch(() => null);
 
-        // Insert into downloads log table
-        await env.DB.prepare(`
-          INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
-        `).bind(
-          sessionId,
-          row.id,
-          row.name || row.id,
-          row.package_name || "",
-          row.version || "1.0",
-          body.userId || "",
-          clientIp,
-          country,
-          userAgent,
-          sessionId,
-          nowIso,
-          nowIso
-        ).run().catch(() => {});
+        if (!existingDup) {
+          await env.DB.prepare(`
+            UPDATE apps
+            SET downloads_count = COALESCE(downloads_count, 0) + 1,
+                download_requests_count = COALESCE(download_requests_count, 0) + 1
+            WHERE id = ?
+          `).bind(row.id).run();
+
+          await env.DB.prepare(`
+            INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
+          `).bind(
+            sessionId,
+            row.id,
+            row.name || row.id,
+            row.package_name || "",
+            row.version || "1.0",
+            body.userId || "",
+            clientIp,
+            country,
+            userAgent,
+            sessionId,
+            nowIso,
+            nowIso
+          ).run().catch(() => {});
+        }
 
         const updated: any = await env.DB.prepare("SELECT downloads_count, download_requests_count FROM apps WHERE id = ?").bind(row.id).first();
-        const finalDownloadsCount = updated ? Number(updated.downloads_count) : Number(row.downloads_count || 0) + 1;
-        const finalRequestsCount = updated ? Number(updated.download_requests_count) : Number(row.download_requests_count || 0) + 1;
+        const finalDownloadsCount = updated ? Number(updated.downloads_count) : Number(row.downloads_count || 0);
+        const finalRequestsCount = updated ? Number(updated.download_requests_count) : Number(row.download_requests_count || 0);
 
-        // Keep R2 metadata synchronized
-        ctx.waitUntil((async () => {
-          try {
-            const bucket = getR2Bucket(env);
-            const metaKey = `appstore/apps/${row.id}/metadata.json`;
-            const existingMetaObj = await bucket.get(metaKey);
-            let meta: any = {};
-            if (existingMetaObj) {
-              meta = await existingMetaObj.json().catch(() => ({}));
-            }
-            meta.downloadsCount = finalDownloadsCount;
-            meta.downloadRequestsCount = finalRequestsCount;
-            meta.completedDownloadsCount = finalDownloadsCount;
-            await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
-              httpMetadata: { contentType: "application/json" }
-            });
-          } catch (_) {}
-        })());
+        if (!existingDup) {
+          ctx.waitUntil((async () => {
+            try {
+              const bucket = getR2Bucket(env);
+              const metaKey = `appstore/apps/${row.id}/metadata.json`;
+              const existingMetaObj = await bucket.get(metaKey);
+              let meta: any = {};
+              if (existingMetaObj) {
+                meta = await existingMetaObj.json().catch(() => ({}));
+              }
+              meta.downloadsCount = finalDownloadsCount;
+              meta.downloadRequestsCount = finalRequestsCount;
+              meta.completedDownloadsCount = finalDownloadsCount;
+              await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+                httpMetadata: { contentType: "application/json" }
+              });
+            } catch (_) {}
+          })());
+        }
 
         const resHeaders = new Headers(headers);
         resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
@@ -1779,6 +1868,7 @@ export default {
 
         return Response.json({
           success: true,
+          deduplicated: Boolean(existingDup),
           appId: row.id,
           downloadsCount: finalDownloadsCount,
           downloadRequestsCount: finalRequestsCount,
@@ -1818,11 +1908,21 @@ export default {
         if (!permAuth.ok && "status" in permAuth) {
           return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
         }
+        const range = resolveLagosDateRange(
+          url.searchParams.get("timeRange") || "all",
+          url.searchParams.get("startDate"),
+          url.searchParams.get("endDate")
+        );
+        if (range.error) {
+          return Response.json({ success: false, message: range.error }, { status: 400, headers });
+        }
+
         const canViewAll = hasUserPermission(permAuth.profile, "analytics.view_all");
         const appsListAll: any = await env.DB.prepare(`
           SELECT id, name, package_name, version, downloads_count, download_requests_count, failed_downloads_count,
                  creator_id, owner_id, uploaded_by, developer_email, contact_email
           FROM apps
+          WHERE status IS NULL OR status != 'deleted'
           ORDER BY downloads_count DESC
         `).all();
         const visibleApps = canViewAll
@@ -1830,54 +1930,71 @@ export default {
           : (appsListAll?.results || []).filter((a: any) => isAppOwnedByUser(a, permAuth.uid, permAuth.email));
         const visibleIds = visibleApps.map((a: any) => String(a.id));
 
-        const totalCompleted = visibleApps.reduce((acc: number, a: any) => acc + Number(a.downloads_count || 0), 0);
-        const totalRequests = visibleApps.reduce((acc: number, a: any) => acc + Number(a.download_requests_count || 0), 0);
-        const totalFailed = visibleApps.reduce((acc: number, a: any) => acc + Number(a.failed_downloads_count || 0), 0);
-
-        let recentDownloadsResults: any[] = [];
-        let dailyResults: any[] = [];
-        let monthlyResults: any[] = [];
+        let rawDownloadRows: any[] = [];
         if (canViewAll) {
-          recentDownloadsResults = (await env.DB.prepare(`
+          rawDownloadRows = (await env.DB.prepare(`
             SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
             FROM downloads
+            WHERE created_at IS NOT NULL
             ORDER BY created_at DESC
-            LIMIT 100
-          `).all()).results || [];
-          dailyResults = (await env.DB.prepare(`
-            SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
-            FROM downloads
-            WHERE created_at IS NOT NULL
-            GROUP BY date
-            ORDER BY date DESC
-            LIMIT 30
-          `).all()).results || [];
-          monthlyResults = (await env.DB.prepare(`
-            SELECT strftime('%Y-%m', created_at) as month, count(*) as count
-            FROM downloads
-            WHERE created_at IS NOT NULL
-            GROUP BY month
-            ORDER BY month DESC
-            LIMIT 12
+            LIMIT 2000
           `).all()).results || [];
         } else if (visibleIds.length > 0) {
           const ph = visibleIds.map(() => "?").join(",");
-          recentDownloadsResults = (await env.DB.prepare(`
+          rawDownloadRows = (await env.DB.prepare(`
             SELECT id, app_id, app_name, package_name, version, ip_address, country, status, created_at, completed_at
-            FROM downloads WHERE app_id IN (${ph})
-            ORDER BY created_at DESC LIMIT 100
-          `).bind(...visibleIds).all()).results || [];
-          dailyResults = (await env.DB.prepare(`
-            SELECT strftime('%Y-%m-%d', created_at) as date, count(*) as count
             FROM downloads WHERE app_id IN (${ph}) AND created_at IS NOT NULL
-            GROUP BY date ORDER BY date DESC LIMIT 30
-          `).bind(...visibleIds).all()).results || [];
-          monthlyResults = (await env.DB.prepare(`
-            SELECT strftime('%Y-%m', created_at) as month, count(*) as count
-            FROM downloads WHERE app_id IN (${ph}) AND created_at IS NOT NULL
-            GROUP BY month ORDER BY month DESC LIMIT 12
+            ORDER BY created_at DESC LIMIT 2000
           `).bind(...visibleIds).all()).results || [];
         }
+
+        const periodDownloads = rawDownloadRows.filter((r: any) => {
+          const ms = Date.parse(String(r.created_at || ""));
+          return Number.isFinite(ms) && ms >= range.startMs && ms < range.endMs;
+        });
+
+        const byDayMap = new Map<string, number>();
+        const byMonthMap = new Map<string, number>();
+        const perAppPeriodMap = new Map<string, number>();
+
+        for (const dl of periodDownloads) {
+          const ms = Date.parse(String(dl.created_at || ""));
+          const lagosDay = getLagosDateString(ms);
+          const lagosMonth = lagosDay.slice(0, 7);
+          byDayMap.set(lagosDay, (byDayMap.get(lagosDay) || 0) + 1);
+          byMonthMap.set(lagosMonth, (byMonthMap.get(lagosMonth) || 0) + 1);
+          const aid = String(dl.app_id || "").toLowerCase();
+          perAppPeriodMap.set(aid, (perAppPeriodMap.get(aid) || 0) + 1);
+        }
+
+        const totalFailedAll = visibleApps.reduce((acc: number, a: any) => acc + Number(a.failed_downloads_count || 0), 0);
+        const totalCompletedAll = visibleApps.reduce((acc: number, a: any) => acc + Number(a.downloads_count || 0), 0);
+        const totalRequestsAll = visibleApps.reduce((acc: number, a: any) => acc + Number(a.download_requests_count || 0), 0);
+
+        const totalCompleted = range.timeRange === "all"
+          ? Math.max(totalCompletedAll, periodDownloads.length)
+          : periodDownloads.length;
+        const totalRequests = range.timeRange === "all"
+          ? Math.max(totalRequestsAll, totalCompleted)
+          : periodDownloads.length;
+        const totalFailed = range.timeRange === "all" ? totalFailedAll : 0;
+
+        const scopedApps = visibleApps.map((a: any) => ({
+          ...a,
+          downloads_count:
+            range.timeRange === "all"
+              ? Number(a.downloads_count || 0)
+              : perAppPeriodMap.get(String(a.id).toLowerCase()) || 0,
+        }));
+
+        const dailyResults = Array.from(byDayMap.entries())
+          .sort((a, b) => b[0].localeCompare(a[0]))
+          .slice(0, 60)
+          .map(([date, count]) => ({ date, count }));
+        const monthlyResults = Array.from(byMonthMap.entries())
+          .sort((a, b) => b[0].localeCompare(a[0]))
+          .slice(0, 12)
+          .map(([month, count]) => ({ month, count }));
 
         const resHeaders = new Headers(headers);
         resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
@@ -1885,11 +2002,14 @@ export default {
         return Response.json({
           success: true,
           scope: canViewAll ? "all" : "own",
+          timeRange: range.timeRange,
+          periodLabel: range.label,
+          timezone: `${LAGOS_TIMEZONE} (WAT, UTC+1)`,
           totalCompleted,
-          totalRequests: Math.max(totalRequests, totalCompleted),
+          totalRequests,
           totalFailed,
-          apps: visibleApps,
-          recentDownloads: recentDownloadsResults,
+          apps: scopedApps,
+          recentDownloads: periodDownloads.slice(0, 100),
           byDay: dailyResults,
           byMonth: monthlyResults
         }, { headers: resHeaders });
@@ -1950,7 +2070,9 @@ export default {
           const mpu = await bucket.createMultipartUpload(objectKey, {
             httpMetadata: {
               contentType: resolvedMime,
-              cacheControl: "public, max-age=31536000, immutable"
+              cacheControl: objectKey.toLowerCase().endsWith(".apk")
+                ? "public, max-age=3600, must-revalidate"
+                : "public, max-age=31536000, immutable"
             }
           });
           return Response.json({
@@ -2005,7 +2127,9 @@ export default {
         await bucket.put(targetKey, bodyBytes, {
           httpMetadata: {
             contentType: resolvedMime,
-            cacheControl: "public, max-age=31536000, immutable"
+            cacheControl: targetKey.toLowerCase().endsWith(".apk")
+              ? "public, max-age=3600, must-revalidate"
+              : "public, max-age=31536000, immutable"
           }
         });
 
