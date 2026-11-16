@@ -22,6 +22,27 @@ import {
   syncPermissionsToLegacy,
   hasUserPermission,
 } from "./src/lib/permissions";
+import {
+  EMAIL_REGEX,
+  resolveResendConfig,
+  sendResendEmail,
+  buildTransactionalEmailHtml,
+} from "./src/lib/emailService";
+import {
+  LAGOS_TIMEZONE,
+  getLagosDateString,
+  getLagosQuickBoundaries,
+  resolveLagosDateRange,
+  getBucketKeyForTimestamp,
+} from "./src/lib/lagosTime";
+import {
+  cleanR2ObjectKey,
+  collectAppOwnedR2Keys,
+  buildAppR2Prefixes,
+  buildProtectedR2KeySet,
+  classifyR2ApkObject,
+  extractAppFolderIdFromKey,
+} from "./src/lib/r2KeyUtils";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -30,7 +51,13 @@ export interface WorkerEnv {
   R2_PUBLIC_URL?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   RESEND_API_KEY?: string;
+  RESEND_KEY?: string;
+  RESEND_SECRET?: string;
   RESEND_FROM_EMAIL?: string;
+  RESEND_SENDER_EMAIL?: string;
+  EMAIL_API_KEY?: string;
+  EMAIL_FROM?: string;
+  ASSETS?: Fetcher;
 }
 
 const FIREBASE_PROJECT_ID = "tonygists-app-store-ad00c";
@@ -349,15 +376,6 @@ export async function verifyWorkerAdmin(
   return requireWorkerPermission(request, env, requiredPermission);
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 function formatFraudReportRow(row: any): any {
   if (!row || typeof row !== "object") return null;
   const createdIso = normalizeToIsoTimestamp(pickFraudReportTimestamp(row));
@@ -416,6 +434,379 @@ function cleanKey(raw?: string | null): string {
 
 function cleanUserUidForR2(rawUid: string): string {
   return String(rawUid || "").trim().replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export async function hashWorkerPassword(
+  password: string,
+  salt: string = "tonygists-d1-auth-salt-v1"
+): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits", "deriveKey"]
+  );
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: enc.encode(salt),
+      iterations: 100000,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"]
+  );
+  const exported = await crypto.subtle.exportKey("raw", key);
+  return Array.from(new Uint8Array(exported))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function recordWorkerEmailLog(
+  db: D1Database,
+  entry: {
+    id?: string;
+    emailType: string;
+    recipientEmail: string;
+    senderEmail: string;
+    subject: string;
+    status: "Sent" | "Failed";
+    resendEmailId?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    relatedId?: string | null;
+    actorId?: string | null;
+    actorEmail?: string | null;
+    runtimeEnvironment?: string | null;
+  }
+): Promise<void> {
+  const logId = entry.id || `elog_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO email_logs (
+        id, email_type, recipient_email, sender_email, subject, status,
+        resend_email_id, error_code, error_message, related_id,
+        actor_id, actor_email, runtime_environment, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      logId,
+      entry.emailType,
+      entry.recipientEmail,
+      entry.senderEmail,
+      entry.subject,
+      entry.status,
+      entry.resendEmailId || null,
+      entry.errorCode || null,
+      entry.errorMessage || null,
+      entry.relatedId || null,
+      entry.actorId || null,
+      entry.actorEmail || null,
+      entry.runtimeEnvironment || "Cloudflare Worker",
+      nowIso
+    )
+    .run()
+    .catch(() => {});
+}
+
+async function recordR2CleanupAudit(
+  db: D1Database,
+  entry: {
+    action: string;
+    objectKey: string;
+    appId?: string | null;
+    classification?: string | null;
+    status: string;
+    errorMessage?: string | null;
+    actorId?: string | null;
+    actorEmail?: string | null;
+  }
+): Promise<void> {
+  const id = `r2aud_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO r2_cleanup_audit_logs (
+        id, action, object_key, app_id, classification, status, error_message, actor_id, actor_email, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      entry.action,
+      entry.objectKey,
+      entry.appId || null,
+      entry.classification || null,
+      entry.status,
+      entry.errorMessage || null,
+      entry.actorId || null,
+      entry.actorEmail || null,
+      nowIso
+    )
+    .run()
+    .catch(() => {});
+}
+
+async function listAllBucketObjectsPaginated(
+  bucket: R2Bucket,
+  prefix?: string,
+  maxPages = 25
+): Promise<Array<{ key: string; size: number; uploaded?: Date }>> {
+  const all: Array<{ key: string; size: number; uploaded?: Date }> = [];
+  let cursor: string | undefined = undefined;
+  let truncated = true;
+  let pages = 0;
+
+  while (truncated && pages < maxPages) {
+    pages++;
+    const res = await bucket.list({
+      ...(prefix ? { prefix } : {}),
+      ...(cursor ? { cursor } : {}),
+      limit: 1000,
+    });
+    for (const obj of res.objects || []) {
+      all.push({
+        key: obj.key,
+        size: Number(obj.size || 0),
+        uploaded: obj.uploaded,
+      });
+    }
+    truncated = Boolean(res.truncated);
+    cursor = res.truncated ? res.cursor : undefined;
+  }
+  return all;
+}
+
+export async function performWorkerPermanentAppDelete(
+  env: WorkerEnv,
+  rawAppId: string,
+  actor: { uid: string; email: string }
+): Promise<{
+  success: boolean;
+  status: number;
+  message: string;
+  deletedKeys: string[];
+  preservedSharedKeys: string[];
+  failedKeys: Array<{ key: string; error: string }>;
+  queuedCleanupIds: string[];
+}> {
+  await ensureAuxTables(env.DB);
+  const cleanAppId = String(rawAppId || "").trim().toLowerCase();
+  if (!cleanAppId || ["apps", "all", "tonygists", "public", "users"].includes(cleanAppId) || cleanAppId.includes("..")) {
+    return {
+      success: false,
+      status: 400,
+      message: "Invalid application identifier for permanent deletion.",
+      deletedKeys: [],
+      preservedSharedKeys: [],
+      failedKeys: [],
+      queuedCleanupIds: [],
+    };
+  }
+
+  let bucket: R2Bucket;
+  try {
+    bucket = resolveBucket(env);
+  } catch (err: any) {
+    return {
+      success: false,
+      status: 500,
+      message: err?.message || "R2 bucket binding not configured.",
+      deletedKeys: [],
+      preservedSharedKeys: [],
+      failedKeys: [],
+      queuedCleanupIds: [],
+    };
+  }
+
+  const targetApp: any = await env.DB.prepare(
+    "SELECT * FROM apps WHERE LOWER(id) = ? LIMIT 1"
+  )
+    .bind(cleanAppId)
+    .first()
+    .catch(() => null);
+
+  const canonicalId = String(targetApp?.id || cleanAppId);
+
+  const { results: targetBackups } = await env.DB.prepare(
+    "SELECT * FROM app_backups WHERE LOWER(app_id) = ?"
+  )
+    .bind(cleanAppId)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const { results: targetAssets } = await env.DB.prepare(
+    "SELECT * FROM app_assets WHERE LOWER(app_id) = ?"
+  )
+    .bind(cleanAppId)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const { results: otherApps } = await env.DB.prepare(
+    "SELECT * FROM apps WHERE LOWER(id) != ?"
+  )
+    .bind(cleanAppId)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const { results: otherBackups } = await env.DB.prepare(
+    "SELECT * FROM app_backups WHERE LOWER(app_id) != ?"
+  )
+    .bind(cleanAppId)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const { results: otherAssets } = await env.DB.prepare(
+    "SELECT * FROM app_assets WHERE LOWER(app_id) != ?"
+  )
+    .bind(cleanAppId)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const protectedSet = buildProtectedR2KeySet(otherApps || [], otherBackups || [], otherAssets || []);
+
+  const ownedKeySet = new Set<string>(
+    collectAppOwnedR2Keys(
+      targetApp || { id: canonicalId },
+      targetBackups || [],
+      targetAssets || []
+    )
+  );
+
+  const prefixes = buildAppR2Prefixes(canonicalId, targetApp);
+  for (const prefix of prefixes) {
+    try {
+      const objs = await listAllBucketObjectsPaginated(bucket, prefix);
+      for (const o of objs) {
+        const ck = cleanR2ObjectKey(o.key);
+        if (ck) ownedKeySet.add(ck);
+      }
+    } catch (listErr: any) {
+      return {
+        success: false,
+        status: 500,
+        message: `Failed to scan R2 storage prefix "${prefix}": ${listErr?.message || String(listErr)}`,
+        deletedKeys: [],
+        preservedSharedKeys: [],
+        failedKeys: [],
+        queuedCleanupIds: [],
+      };
+    }
+  }
+
+  const deletedKeys: string[] = [];
+  const preservedSharedKeys: string[] = [];
+  const failedKeys: Array<{ key: string; error: string }> = [];
+  const queuedCleanupIds: string[] = [];
+
+  for (const key of ownedKeySet) {
+    if (protectedSet.has(key)) {
+      preservedSharedKeys.push(key);
+      await recordR2CleanupAudit(env.DB, {
+        action: "permanent_delete_skip_shared",
+        objectKey: key,
+        appId: canonicalId,
+        classification: "shared_asset",
+        status: "preserved",
+        actorId: actor.uid,
+        actorEmail: actor.email,
+      });
+      continue;
+    }
+
+    try {
+      await bucket.delete(key);
+      const stillExists = await bucket.head(key).catch(() => null);
+      if (stillExists) {
+        throw new Error("R2 object remained present during post-delete verification.");
+      }
+      deletedKeys.push(key);
+      await recordR2CleanupAudit(env.DB, {
+        action: "permanent_delete",
+        objectKey: key,
+        appId: canonicalId,
+        classification: key.toLowerCase().endsWith(".apk") ? "app_apk" : "app_asset",
+        status: "deleted",
+        actorId: actor.uid,
+        actorEmail: actor.email,
+      });
+    } catch (delErr: any) {
+      const errMsg = delErr?.message || String(delErr);
+      failedKeys.push({ key, error: errMsg });
+      const qId = `r2q_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      const nowIso = new Date().toISOString();
+      queuedCleanupIds.push(qId);
+      await env.DB.prepare(
+        `INSERT INTO r2_cleanup_queue (
+          id, app_id, object_key, reason, status, attempts, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, 'permanent_app_delete', 'failed', 1, ?, ?, ?)`
+      )
+        .bind(qId, canonicalId, key, errMsg, nowIso, nowIso)
+        .run()
+        .catch(() => {});
+      await recordR2CleanupAudit(env.DB, {
+        action: "permanent_delete",
+        objectKey: key,
+        appId: canonicalId,
+        classification: key.toLowerCase().endsWith(".apk") ? "app_apk" : "app_asset",
+        status: "failed",
+        errorMessage: errMsg,
+        actorId: actor.uid,
+        actorEmail: actor.email,
+      });
+    }
+  }
+
+  if (failedKeys.length > 0) {
+    return {
+      success: false,
+      status: 500,
+      message: `Aborted final D1 purge because ${failedKeys.length} R2 object(s) failed to delete. Failed keys have been queued for retry in R2 Cleanup Queue.`,
+      deletedKeys,
+      preservedSharedKeys,
+      failedKeys,
+      queuedCleanupIds,
+    };
+  }
+
+  // Only purge D1 records once all non-shared R2 objects are verified deleted
+  await env.DB.prepare("DELETE FROM apps WHERE LOWER(id) = ?").bind(cleanAppId).run();
+  await env.DB.prepare("DELETE FROM deleted_apps WHERE LOWER(id) = ?").bind(cleanAppId).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM app_backups WHERE LOWER(app_id) = ?").bind(cleanAppId).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM app_assets WHERE LOWER(app_id) = ?").bind(cleanAppId).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM reviews WHERE LOWER(app_id) = ?").bind(cleanAppId).run().catch(() => {});
+
+  // Rebuild appstore/catalog.json so deleted app does not persist in static R2 fallback
+  try {
+    const { results: activeCatalog } = await env.DB.prepare(
+      `SELECT * FROM apps
+       WHERE (status = 'published' OR status = 'active' OR status IS NULL OR status = '')
+         AND (published = 1 OR published = '1' OR published IS NULL)
+         AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+       ORDER BY updated_at DESC`
+    )
+      .all()
+      .catch(() => ({ results: [] }));
+    await bucket.put(
+      "appstore/catalog.json",
+      JSON.stringify({ updatedAt: new Date().toISOString(), count: (activeCatalog || []).length, apps: activeCatalog || [] }, null, 2),
+      { httpMetadata: { contentType: "application/json", cacheControl: "no-store" } }
+    );
+  } catch {}
+
+  return {
+    success: true,
+    status: 200,
+    message: `App "${canonicalId}" permanently deleted (${deletedKeys.length} R2 objects removed${preservedSharedKeys.length ? `, ${preservedSharedKeys.length} shared assets preserved` : ""}).`,
+    deletedKeys,
+    preservedSharedKeys,
+    failedKeys: [],
+    queuedCleanupIds: [],
+  };
 }
 
 function sanitizeUserForR2Record(rawUser: any): any {
@@ -910,18 +1301,96 @@ export async function handleExtendedWorkerRoutes(
     return Response.json({ success: true, exists: false, message: "Image is unique.", existingAsset: null }, { headers });
   }
 
-  // 6. R2 ASSET RECOVERY
+  // 6. R2 ASSET RECOVERY & ORPHAN APK CLEANUP
   if (path === "/api/admin/r2/asset-recovery/list" && method === "GET") {
     const permAuth = await requireWorkerPermission(request, env, ["settings.manage", "ads.diagnostics", "storage.cleanup"]);
     if (!permAuth.ok && "status" in permAuth) {
       return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
     }
-    const bucket = resolveBucket(env);
-    const listed = await bucket.list({ prefix: "apps/", limit: 500 });
-    return Response.json({
-      success: true,
-      objects: listed.objects.map(o => ({ key: o.key, size: o.size, uploaded: o.uploaded }))
-    }, { headers });
+    try {
+      const bucket = resolveBucket(env);
+      const [appFolderObjs, metadataObjs, dbAppsRes, deletedRes] = await Promise.all([
+        listAllBucketObjectsPaginated(bucket, "apps/"),
+        listAllBucketObjectsPaginated(bucket, "appstore/apps/"),
+        env.DB.prepare("SELECT id, name, status FROM apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT id FROM deleted_apps").all().catch(() => ({ results: [] })),
+      ]);
+
+      const dbAppsMap = new Map<string, any>();
+      for (const a of dbAppsRes.results || []) {
+        dbAppsMap.set(String((a as any).id || "").toLowerCase(), a);
+      }
+      const deletedSet = new Set<string>(
+        (deletedRes.results || []).map((d: any) => String(d.id || "").toLowerCase())
+      );
+
+      const folderGroups = new Map<string, {
+        appId: string;
+        appName: string;
+        filesCount: number;
+        screenshotsCount: number;
+        hasApk: boolean;
+        hasMetadata: boolean;
+        iconUrl: string;
+        lastModified: string;
+      }>();
+
+      const publicBase = (env.R2_PUBLIC_URL || "https://download.tonygists.name.ng").replace(/\/$/, "");
+      for (const o of [...appFolderObjs, ...metadataObjs]) {
+        const folderId = extractAppFolderIdFromKey(o.key);
+        if (!folderId) continue;
+        const lowerId = folderId.toLowerCase();
+        const dbRow = dbAppsMap.get(lowerId);
+        let group = folderGroups.get(lowerId);
+        if (!group) {
+          group = {
+            appId: dbRow?.id || folderId,
+            appName: dbRow?.name || folderId,
+            filesCount: 0,
+            screenshotsCount: 0,
+            hasApk: false,
+            hasMetadata: false,
+            iconUrl: "",
+            lastModified: o.uploaded ? new Date(o.uploaded).toISOString() : "",
+          };
+          folderGroups.set(lowerId, group);
+        }
+        group.filesCount++;
+        const keyLower = o.key.toLowerCase();
+        if (keyLower.endsWith(".apk")) group.hasApk = true;
+        if (keyLower.endsWith("metadata.json")) group.hasMetadata = true;
+        if (keyLower.includes("screenshot")) group.screenshotsCount++;
+        if (keyLower.includes("/icon.") && !group.iconUrl) {
+          group.iconUrl = `${publicBase}/${o.key}`;
+        }
+        if (o.uploaded) {
+          const iso = new Date(o.uploaded).toISOString();
+          if (!group.lastModified || iso > group.lastModified) group.lastModified = iso;
+        }
+      }
+
+      const recoveryList = Array.from(folderGroups.entries()).map(([lowerId, g]) => {
+        const dbRow = dbAppsMap.get(lowerId);
+        let status = "Orphaned Assets (Missing from Catalog)";
+        if (dbRow) {
+          status = deletedSet.has(lowerId) || dbRow.status === "deleted"
+            ? "Soft Deleted (Recycle Bin)"
+            : "Live in D1 Catalog";
+        }
+        return { ...g, status };
+      });
+
+      return Response.json(
+        {
+          success: true,
+          recoveryList,
+          objects: appFolderObjs.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
+        },
+        { headers }
+      );
+    } catch (err: any) {
+      return Response.json({ success: false, message: err?.message || "Failed to list R2 assets for recovery." }, { status: 500, headers });
+    }
   }
 
   if (path === "/api/admin/r2/asset-recovery/recover-metadata" && method === "POST") {
@@ -930,14 +1399,301 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
     }
     const bucket = resolveBucket(env);
-    const listed = await bucket.list({ prefix: "appstore/apps/", limit: 500 });
+    const listed = await listAllBucketObjectsPaginated(bucket, "appstore/apps/");
     let recovered = 0;
-    for (const o of listed.objects) {
+    for (const o of listed) {
       if (o.key.endsWith("/metadata.json")) {
         recovered++;
       }
     }
     return Response.json({ success: true, recovered, message: `Verified ${recovered} R2 app metadata records.` }, { headers });
+  }
+
+  // 6B. ADMIN ORPHAN APK INSPECTION & SAFE CLEANUP
+  if (path === "/api/admin/r2/orphan-apks" && method === "GET") {
+    await ensureAuxTables(env.DB);
+    const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "settings.manage", "apps.delete"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
+    try {
+      const bucket = resolveBucket(env);
+      const [allObjects, appsRes, deletedRes, backupsRes, assetsRes, queueRes, auditRes] = await Promise.all([
+        listAllBucketObjectsPaginated(bucket),
+        env.DB.prepare("SELECT * FROM apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT id FROM deleted_apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_backups").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_assets").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM r2_cleanup_queue WHERE status != 'completed' ORDER BY updated_at DESC LIMIT 100").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM r2_cleanup_audit_logs ORDER BY created_at DESC LIMIT 50").all().catch(() => ({ results: [] })),
+      ]);
+
+      const deletedAppIds = new Set<string>(
+        (deletedRes.results || []).map((d: any) => String(d.id || "").trim().toLowerCase())
+      );
+
+      const apkObjects = allObjects.filter((o) => o.key.toLowerCase().endsWith(".apk"));
+      const classified = apkObjects.map((o) =>
+        classifyR2ApkObject({
+          key: o.key,
+          size: o.size,
+          uploadedAt: o.uploaded || null,
+          apps: appsRes.results || [],
+          deletedAppIds,
+          backups: backupsRes.results || [],
+          assets: assetsRes.results || [],
+        })
+      );
+
+      const counts = {
+        totalApks: classified.length,
+        activeCurrent: classified.filter((c) => c.classification === "active_current").length,
+        activeVersion: classified.filter((c) => c.classification === "active_version").length,
+        backupVersion: classified.filter((c) => c.classification === "backup_version").length,
+        softDeletedApp: classified.filter((c) => c.classification === "soft_deleted_app").length,
+        confirmedOrphan: classified.filter((c) => c.classification === "confirmed_orphan").length,
+        ambiguous: classified.filter((c) => c.classification === "ambiguous").length,
+        reclaimableBytes: classified.filter((c) => c.safeToDelete).reduce((s, c) => s + c.size, 0),
+        pendingQueueCount: (queueRes.results || []).length,
+      };
+
+      return Response.json(
+        {
+          success: true,
+          counts,
+          objects: classified,
+          cleanupQueue: queueRes.results || [],
+          auditLogs: auditRes.results || [],
+        },
+        { headers }
+      );
+    } catch (err: any) {
+      return Response.json({ success: false, message: err?.message || "Failed to scan R2 orphan APKs." }, { status: 500, headers });
+    }
+  }
+
+  if (path === "/api/admin/r2/orphan-apks/delete" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "apps.delete"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
+    const body: any = await request.json().catch(() => ({}));
+    const rawKeys: string[] = Array.isArray(body.keys) ? body.keys : [];
+    if (!body.confirmDelete) {
+      return Response.json({ success: false, message: "Explicit confirmation (confirmDelete: true) is required." }, { status: 400, headers });
+    }
+    if (rawKeys.length === 0) {
+      return Response.json({ success: false, message: "No APK object keys selected for deletion." }, { status: 400, headers });
+    }
+
+    try {
+      const bucket = resolveBucket(env);
+      const [appsRes, deletedRes, backupsRes, assetsRes] = await Promise.all([
+        env.DB.prepare("SELECT * FROM apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT id FROM deleted_apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_backups").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_assets").all().catch(() => ({ results: [] })),
+      ]);
+      const deletedAppIds = new Set<string>(
+        (deletedRes.results || []).map((d: any) => String(d.id || "").trim().toLowerCase())
+      );
+
+      const deleted: string[] = [];
+      const rejected: Array<{ key: string; classification: string; reason: string }> = [];
+      const failed: Array<{ key: string; error: string }> = [];
+
+      for (const rawKey of rawKeys) {
+        const clean = cleanR2ObjectKey(rawKey);
+        if (!clean || !clean.toLowerCase().endsWith(".apk")) {
+          rejected.push({ key: String(rawKey), classification: "invalid", reason: "Only verified .apk object keys may be deleted here." });
+          continue;
+        }
+        const headObj = await bucket.head(clean).catch(() => null);
+        const evaluation = classifyR2ApkObject({
+          key: clean,
+          size: Number(headObj?.size || 0),
+          uploadedAt: headObj?.uploaded || null,
+          apps: appsRes.results || [],
+          deletedAppIds,
+          backups: backupsRes.results || [],
+          assets: assetsRes.results || [],
+        });
+
+        if (!evaluation.safeToDelete || evaluation.classification !== "confirmed_orphan") {
+          rejected.push({
+            key: clean,
+            classification: evaluation.classification,
+            reason: `Protected (${evaluation.classification}): ${evaluation.reason}`,
+          });
+          await recordR2CleanupAudit(env.DB, {
+            action: "orphan_delete_blocked",
+            objectKey: clean,
+            appId: evaluation.linkedAppId,
+            classification: evaluation.classification,
+            status: "blocked",
+            errorMessage: evaluation.reason,
+            actorId: permAuth.uid,
+            actorEmail: permAuth.email,
+          });
+          continue;
+        }
+
+        try {
+          await bucket.delete(clean);
+          const stillThere = await bucket.head(clean).catch(() => null);
+          if (stillThere) {
+            throw new Error("Object still exists after R2 delete verification.");
+          }
+          deleted.push(clean);
+          await recordR2CleanupAudit(env.DB, {
+            action: "orphan_apk_delete",
+            objectKey: clean,
+            appId: evaluation.linkedAppId,
+            classification: evaluation.classification,
+            status: "deleted",
+            actorId: permAuth.uid,
+            actorEmail: permAuth.email,
+          });
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          failed.push({ key: clean, error: msg });
+          const qId = `r2q_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+          const nowIso = new Date().toISOString();
+          await env.DB.prepare(
+            `INSERT INTO r2_cleanup_queue (
+              id, app_id, object_key, reason, status, attempts, last_error, created_at, updated_at
+            ) VALUES (?, ?, ?, 'orphan_apk_delete', 'failed', 1, ?, ?, ?)`
+          )
+            .bind(qId, evaluation.linkedAppId || "", clean, msg, nowIso, nowIso)
+            .run()
+            .catch(() => {});
+          await recordR2CleanupAudit(env.DB, {
+            action: "orphan_apk_delete",
+            objectKey: clean,
+            appId: evaluation.linkedAppId,
+            classification: evaluation.classification,
+            status: "failed",
+            errorMessage: msg,
+            actorId: permAuth.uid,
+            actorEmail: permAuth.email,
+          });
+        }
+      }
+
+      if (deleted.length === 0 && rejected.length > 0 && failed.length === 0) {
+        return Response.json(
+          {
+            success: false,
+            message: "No keys were deleted because selected objects are protected active/backup/ambiguous APKs.",
+            deleted,
+            rejected,
+            failed,
+          },
+          { status: 400, headers }
+        );
+      }
+
+      return Response.json(
+        {
+          success: failed.length === 0,
+          message: `Deleted ${deleted.length} orphaned APK(s)${rejected.length ? `, skipped ${rejected.length} protected` : ""}${failed.length ? `, ${failed.length} failed & queued` : ""}.`,
+          deleted,
+          rejected,
+          failed,
+        },
+        { status: failed.length > 0 ? 500 : 200, headers }
+      );
+    } catch (err: any) {
+      return Response.json({ success: false, message: err?.message || "Failed to delete orphan APKs." }, { status: 500, headers });
+    }
+  }
+
+  if (path === "/api/admin/r2/cleanup-retry" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const permAuth = await requireWorkerPermission(request, env, ["storage.cleanup", "apps.delete"]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+    }
+    try {
+      const bucket = resolveBucket(env);
+      const { results: queueRows } = await env.DB.prepare(
+        "SELECT * FROM r2_cleanup_queue WHERE status != 'completed' ORDER BY created_at ASC LIMIT 100"
+      )
+        .all()
+        .catch(() => ({ results: [] }));
+
+      const [appsRes, backupsRes, assetsRes] = await Promise.all([
+        env.DB.prepare("SELECT * FROM apps").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_backups").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT * FROM app_assets").all().catch(() => ({ results: [] })),
+      ]);
+      const protectedSet = buildProtectedR2KeySet(
+        appsRes.results || [],
+        backupsRes.results || [],
+        assetsRes.results || []
+      );
+
+      let completed = 0;
+      let failedCount = 0;
+      const nowIso = new Date().toISOString();
+
+      for (const row of queueRows || []) {
+        const q = row as any;
+        const clean = cleanR2ObjectKey(q.object_key);
+        if (!clean || protectedSet.has(clean)) {
+          await env.DB.prepare(
+            "UPDATE r2_cleanup_queue SET status = 'completed', last_error = 'Preserved because asset is referenced by an active app', updated_at = ? WHERE id = ?"
+          )
+            .bind(nowIso, q.id)
+            .run()
+            .catch(() => {});
+          continue;
+        }
+        try {
+          await bucket.delete(clean);
+          const stillThere = await bucket.head(clean).catch(() => null);
+          if (stillThere) {
+            throw new Error("Object still present after retry delete.");
+          }
+          completed++;
+          await env.DB.prepare(
+            "UPDATE r2_cleanup_queue SET status = 'completed', attempts = COALESCE(attempts, 0) + 1, last_error = NULL, updated_at = ? WHERE id = ?"
+          )
+            .bind(nowIso, q.id)
+            .run();
+          await recordR2CleanupAudit(env.DB, {
+            action: "cleanup_queue_retry",
+            objectKey: clean,
+            appId: q.app_id,
+            status: "deleted",
+            actorId: permAuth.uid,
+            actorEmail: permAuth.email,
+          });
+        } catch (err: any) {
+          failedCount++;
+          const msg = err?.message || String(err);
+          await env.DB.prepare(
+            "UPDATE r2_cleanup_queue SET status = 'failed', attempts = COALESCE(attempts, 0) + 1, last_error = ?, updated_at = ? WHERE id = ?"
+          )
+            .bind(msg, nowIso, q.id)
+            .run();
+        }
+      }
+
+      return Response.json(
+        {
+          success: failedCount === 0,
+          retried: (queueRows || []).length,
+          completed,
+          failed: failedCount,
+          message: `Processed ${(queueRows || []).length} queued R2 deletion(s): ${completed} completed, ${failedCount} failed.`,
+        },
+        { headers }
+      );
+    } catch (err: any) {
+      return Response.json({ success: false, message: err?.message || "Failed to retry R2 cleanup queue." }, { status: 500, headers });
+    }
   }
 
   // 7. PERMANENT DELETE ALIAS: POST /api/admin/apps/delete-permanent
@@ -951,17 +1707,11 @@ export async function handleExtendedWorkerRoutes(
     if (!appId) {
       return Response.json({ success: false, message: "Missing appId." }, { status: 400, headers });
     }
-    try {
-      const bucket = resolveBucket(env);
-      const listed = await bucket.list({ prefix: `apps/${appId}/` });
-      for (const obj of listed.objects) {
-        await bucket.delete(obj.key).catch(() => {});
-      }
-      await bucket.delete(`appstore/apps/${appId}/metadata.json`).catch(() => {});
-    } catch {}
-    await env.DB.prepare("DELETE FROM apps WHERE LOWER(id) = ?").bind(appId).run();
-    await env.DB.prepare("DELETE FROM deleted_apps WHERE LOWER(id) = ?").bind(appId).run().catch(() => {});
-    return Response.json({ success: true, message: `App ${appId} permanently deleted.` }, { headers });
+    const result = await performWorkerPermanentAppDelete(env, appId, {
+      uid: permAuth.uid,
+      email: permAuth.email,
+    });
+    return Response.json(result, { status: result.status, headers });
   }
 
   // 8. APP BACKUPS: GET /api/apps/:id/backups & POST /api/apps/:id/backups/:backupId/restore
@@ -1091,6 +1841,43 @@ export async function handleExtendedWorkerRoutes(
       device, browser, user_agent: userAgent, app_version: appVersion, status,
       created_at: nowIso, updated_at: nowIso
     });
+
+    // Optional non-blocking confirmation email to reporter when email is valid & Resend is configured
+    if (email && EMAIL_REGEX.test(email.toLowerCase())) {
+      const cfg = resolveResendConfig(env, "Cloudflare Worker");
+      if (cfg.status === "CONFIGURED" && cfg.senderDomainValid) {
+        const subject = `Tonygists Store — Fraud Report Received (${id})`;
+        const text = `Hello ${reporterName || "Customer"},\n\nWe have received your fraud & abuse report for "${appName || appId}" (Report ID: ${id}).\nReason: ${reason}\n\nOur Trust & Safety team will review your submission and follow up if additional information is needed.`;
+        sendResendEmail({
+          config: cfg,
+          to: email,
+          subject,
+          text,
+          html: buildTransactionalEmailHtml({
+            title: "Tonygists App Store — Report Confirmation",
+            subtitle: `Report ID: ${id} • Application: ${appName || appId}`,
+            bodyText: text,
+          }),
+          idempotencyKey: `fraud-ack-${id}`,
+        })
+          .then((res) =>
+            recordWorkerEmailLog(env.DB, {
+              emailType: "fraud_report_confirmation",
+              recipientEmail: email.toLowerCase(),
+              senderEmail: cfg.senderAddress,
+              subject,
+              status: res.ok ? "Sent" : "Failed",
+              resendEmailId: res.resendEmailId,
+              errorCode: res.errorCode,
+              errorMessage: res.errorMessage,
+              relatedId: id,
+              runtimeEnvironment: cfg.runtimeEnvironment,
+            })
+          )
+          .catch(() => {});
+      }
+    }
+
     return Response.json({ success: true, ...formatted }, { headers });
   }
 
@@ -1138,8 +1925,7 @@ export async function handleExtendedWorkerRoutes(
 
     const report = formatFraudReportRow(reportRow);
     const reportEmail = String(report?.email || "").trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!reportEmail || !emailRegex.test(reportEmail)) {
+    if (!reportEmail || !EMAIL_REGEX.test(reportEmail)) {
       return Response.json({ success: false, message: "This fraud report does not contain a valid reporter email address." }, { status: 400, headers });
     }
 
@@ -1161,85 +1947,26 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: false, message: "Please enter a valid message body (1-10,000 characters)." }, { status: 400, headers });
     }
 
-    const resendApiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
-    const resendFromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
-    if (!resendApiKey) {
-      return Response.json({
-        success: false,
-        message: "Email service is not configured. Missing RESEND_API_KEY Cloudflare Worker secret."
-      }, { status: 500, headers });
-    }
+    const emailConfig = resolveResendConfig(env, "Cloudflare Worker");
+    const safeHtml = buildTransactionalEmailHtml({
+      title: "Tonygists App Store — Trust & Safety",
+      subtitle: `Report ID: ${report.id} • Application: ${report.app_name || report.app_id}`,
+      bodyText: cleanMessage,
+      footerText: "Tonygists Store Moderation Team • Replies to this email help our security team follow up on your report.",
+    });
 
-    const extractedFromAddress = extractEmailAddress(resendFromEmail);
-    if (!emailRegex.test(extractedFromAddress)) {
-      return Response.json({
-        success: false,
-        message: "Invalid RESEND_FROM_EMAIL format configured on server."
-      }, { status: 500, headers });
-    }
-    if (/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractedFromAddress)) {
-      return Response.json({
-        success: false,
-        message: "RESEND_FROM_EMAIL must use your verified Resend sending domain rather than a personal webmail address."
-      }, { status: 500, headers });
-    }
+    const sendRes = await sendResendEmail({
+      config: emailConfig,
+      to: reportEmail,
+      subject: cleanSubject,
+      text: cleanMessage,
+      html: safeHtml,
+      replyTo: emailConfig.senderAddress,
+    });
 
     const nowIso = new Date().toISOString();
     const emailLogId = `fmail_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-    const safeHtml = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; color: #0f172a;">
-        <div style="border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px;">
-          <h2 style="margin: 0; font-size: 18px; color: #1e293b;">Tonygists App Store &mdash; Trust &amp; Safety</h2>
-          <p style="margin: 6px 0 0; font-size: 12px; color: #64748b;">
-            Report ID: <strong>${escapeHtml(report.id)}</strong> &bull; Application: <strong>${escapeHtml(report.app_name || report.app_id)}</strong>
-          </p>
-        </div>
-        <div style="font-size: 14px; line-height: 1.65; color: #1e293b; white-space: pre-wrap;">${escapeHtml(cleanMessage)}</div>
-        <div style="margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">
-          Tonygists Store Moderation Team &bull; Replies to this email help our security team follow up on your report.
-        </div>
-      </div>
-    `.trim();
-
-    let emailStatus: "Sent" | "Failed" = "Failed";
-    let resendEmailId: string | null = null;
-    let errorMessage: string | null = null;
-    let httpStatus = 200;
-
-    try {
-      const resendRes = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${resendApiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from: resendFromEmail,
-          to: [reportEmail],
-          subject: cleanSubject,
-          text: cleanMessage,
-          html: safeHtml
-        })
-      });
-
-      const resText = await resendRes.text();
-      let resJson: any = {};
-      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
-
-      if (resendRes.ok && resJson?.id) {
-        emailStatus = "Sent";
-        resendEmailId = String(resJson.id);
-      } else {
-        emailStatus = "Failed";
-        const providerMsg = String(resJson?.message || resJson?.error?.message || resText || `Resend returned HTTP ${resendRes.status}`);
-        errorMessage = providerMsg;
-        httpStatus = resendRes.status >= 400 && resendRes.status < 500 ? resendRes.status : 502;
-      }
-    } catch (networkErr: any) {
-      emailStatus = "Failed";
-      errorMessage = networkErr?.message || "Failed to reach Resend email service.";
-      httpStatus = 502;
-    }
+    const emailStatus: "Sent" | "Failed" = sendRes.ok ? "Sent" : "Failed";
 
     await env.DB.prepare(`
       INSERT INTO fraud_report_emails (
@@ -1251,39 +1978,56 @@ export async function handleExtendedWorkerRoutes(
       report.id,
       report.app_id || "",
       reportEmail,
-      extractedFromAddress,
+      emailConfig.senderAddress,
       cleanSubject,
       cleanMessage,
       emailStatus,
-      resendEmailId,
-      errorMessage,
+      sendRes.resendEmailId,
+      sendRes.errorMessage || null,
       adminAuth.uid,
       adminAuth.email,
       nowIso
-    ).run();
+    ).run().catch(() => {});
+
+    await recordWorkerEmailLog(env.DB, {
+      id: emailLogId,
+      emailType: "fraud_report_reply",
+      recipientEmail: reportEmail,
+      senderEmail: emailConfig.senderAddress,
+      subject: cleanSubject,
+      status: emailStatus,
+      resendEmailId: sendRes.resendEmailId,
+      errorCode: sendRes.errorCode || null,
+      errorMessage: sendRes.errorMessage || null,
+      relatedId: report.id,
+      actorId: adminAuth.uid,
+      actorEmail: adminAuth.email,
+      runtimeEnvironment: emailConfig.runtimeEnvironment,
+    });
 
     const emailRecord = {
       id: emailLogId,
       report_id: report.id,
       app_id: report.app_id || "",
       recipient_email: reportEmail,
-      sender_email: extractedFromAddress,
+      sender_email: emailConfig.senderAddress,
       subject: cleanSubject,
       message: cleanMessage,
       status: emailStatus,
-      resend_email_id: resendEmailId,
-      error_message: errorMessage,
+      resend_email_id: sendRes.resendEmailId,
+      error_message: sendRes.errorMessage || null,
       admin_id: adminAuth.uid,
       admin_email: adminAuth.email,
       sent_at: nowIso
     };
 
-    if (emailStatus !== "Sent") {
+    if (!sendRes.ok) {
       return Response.json({
         success: false,
-        message: errorMessage || "Failed to send email via Resend.",
+        errorCode: sendRes.errorCode,
+        message: sendRes.errorMessage || "Failed to send email via Resend.",
         emailRecord
-      }, { status: httpStatus, headers });
+      }, { status: sendRes.httpStatus, headers });
     }
 
     return Response.json({
@@ -1300,27 +2044,55 @@ export async function handleExtendedWorkerRoutes(
     if (!adminAuth.ok && "status" in adminAuth) {
       return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
     }
-    const apiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
-    const fromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
-    const isConfigured = Boolean(apiKey && apiKey.startsWith("re_"));
+    const cfg = resolveResendConfig(env, "Cloudflare Worker");
 
     let lastSuccess: any = null;
     let lastError: any = null;
+    let recentLogs: any[] = [];
     try {
-      lastSuccess = await env.DB.prepare("SELECT * FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
-      lastError = await env.DB.prepare("SELECT * FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
+      const [sEmail, eEmail, logsRes] = await Promise.all([
+        env.DB.prepare("SELECT created_at, recipient_email, subject, email_type FROM email_logs WHERE status = 'Sent' ORDER BY created_at DESC LIMIT 1").first().catch(() => null),
+        env.DB.prepare("SELECT created_at, error_message, error_code, recipient_email, email_type FROM email_logs WHERE status != 'Sent' ORDER BY created_at DESC LIMIT 1").first().catch(() => null),
+        env.DB.prepare("SELECT id, email_type, recipient_email, sender_email, subject, status, resend_email_id, error_code, error_message, runtime_environment, created_at FROM email_logs ORDER BY created_at DESC LIMIT 20").all().catch(() => ({ results: [] })),
+      ]);
+      recentLogs = logsRes?.results || [];
+      lastSuccess = sEmail || await env.DB.prepare("SELECT sent_at as created_at, recipient_email, subject FROM fraud_report_emails WHERE status = 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
+      lastError = eEmail || await env.DB.prepare("SELECT sent_at as created_at, error_message, recipient_email FROM fraud_report_emails WHERE status != 'Sent' ORDER BY sent_at DESC LIMIT 1").first().catch(() => null);
     } catch {}
+
+    let configIssueReason: string | null = null;
+    let actionHint: string | null = null;
+    if (!cfg.hasKey) {
+      configIssueReason = "RESEND_API_KEY is not present in this Cloudflare Worker execution environment.";
+      actionHint = "In Cloudflare Dashboard → Workers & Pages → your active worker/pages project → Settings → Variables and Secrets, confirm RESEND_API_KEY is defined in the active environment (Production vs Preview) and deploy a new revision.";
+    } else if (!cfg.keyFormatValid) {
+      configIssueReason = "RESEND_API_KEY is present but does not match the Resend key format (must start with 're_').";
+      actionHint = "Verify there are no extra prefixes, spaces, or truncated characters in your Resend API key secret.";
+    } else if (!cfg.senderDomainValid) {
+      configIssueReason = `Sender address (${cfg.senderAddress}) uses an unverified webmail domain.`;
+      actionHint = "Set RESEND_FROM_EMAIL to an address on your verified Resend domain (e.g., Tonygists Support <support@tonygists.name.ng>).";
+    }
 
     return Response.json({
       success: true,
       diagnostics: {
-        resendApiKeyStatus: isConfigured ? "CONFIGURED" : "NOT CONFIGURED",
-        resendApiKeyConfigured: isConfigured,
-        resendFromEmail: fromEmail,
-        senderDomainValid: !/@(gmail\.com|yahoo\.com|hotmail\.com|outlook\.com)$/i.test(extractEmailAddress(fromEmail)),
-        lastSuccessfulEmail: lastSuccess ? { sentAt: lastSuccess.sent_at, recipient: lastSuccess.recipient_email, subject: lastSuccess.subject } : null,
-        lastEmailError: lastError ? { sentAt: lastError.sent_at, error: lastError.error_message, recipient: lastError.recipient_email } : null,
-        workerEnvironment: "Cloudflare Worker",
+        resendApiKeyStatus: cfg.status === "NOT_CONFIGURED" ? "NOT CONFIGURED" : cfg.status,
+        resendApiKeyConfigured: cfg.status === "CONFIGURED",
+        hasKey: cfg.hasKey,
+        keyFormatValid: cfg.keyFormatValid,
+        secretBindingSource: cfg.secretBindingSource,
+        runtimeEnvironment: cfg.runtimeEnvironment,
+        bindingPresence: cfg.bindingPresence,
+        resendFromEmail: cfg.fromEmail,
+        senderAddress: cfg.senderAddress,
+        senderFormatValid: cfg.senderFormatValid,
+        senderDomainValid: cfg.senderDomainValid,
+        configIssueReason,
+        actionHint,
+        lastSuccessfulEmail: lastSuccess ? { sentAt: lastSuccess.created_at, recipient: lastSuccess.recipient_email, subject: lastSuccess.subject, emailType: lastSuccess.email_type || "fraud_report_reply" } : null,
+        lastEmailError: lastError ? { sentAt: lastError.created_at, error: lastError.error_message, errorCode: lastError.error_code || null, recipient: lastError.recipient_email } : null,
+        recentLogs,
+        workerEnvironment: cfg.runtimeEnvironment,
       }
     }, { headers });
   }
@@ -1333,68 +2105,291 @@ export async function handleExtendedWorkerRoutes(
     }
     const body: any = await request.json().catch(() => ({}));
     const recipient = String(body.to || adminAuth.email || "").trim().toLowerCase();
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!recipient || !emailRegex.test(recipient)) {
+    if (!recipient || !EMAIL_REGEX.test(recipient)) {
       return Response.json({ success: false, message: "Valid recipient email address is required for test email." }, { status: 400, headers });
     }
 
-    const apiKey = String(env?.RESEND_API_KEY || (typeof process !== "undefined" ? process.env?.RESEND_API_KEY : "") || "").trim();
-    const fromEmail = String(env?.RESEND_FROM_EMAIL || (typeof process !== "undefined" ? process.env?.RESEND_FROM_EMAIL : "") || "Tonygists Support <support@tonygists.name.ng>").trim();
-    if (!apiKey) {
-      return Response.json({ success: false, message: "Email service is not configured. Missing RESEND_API_KEY Cloudflare Worker secret." }, { status: 500, headers });
-    }
+    const emailConfig = resolveResendConfig(env, "Cloudflare Worker");
+    const subject = "Tonygists Store — Test Email Diagnostic";
+    const text = "Hello! This is a live diagnostic test email dispatched from Tonygists Store via Resend.";
+    const html = buildTransactionalEmailHtml({
+      title: "Tonygists Store — Email Service Verification",
+      subtitle: `Environment: ${emailConfig.runtimeEnvironment}`,
+      bodyText: text,
+      footerText: "Resend transactional email integration is active and verified.",
+    });
+
+    const sendRes = await sendResendEmail({
+      config: emailConfig,
+      to: recipient,
+      subject,
+      text,
+      html,
+    });
 
     const nowIso = new Date().toISOString();
     const testId = `tmail_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
-    let status: "Sent" | "Failed" = "Failed";
-    let resendEmailId: string | null = null;
-    let errorMessage: string | null = null;
-
-    try {
-      const resendRes = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from: fromEmail,
-          to: [recipient],
-          subject: "Tonygists Store — Test Email Diagnostic",
-          text: "Hello! This is a test email diagnostic sent from Tonygists Store Admin Console via Resend.",
-          html: `<div style="font-family:sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;"><h2>Tonygists Store Test Email</h2><p>Resend integration is configured and working successfully!</p></div>`
-        })
-      });
-      const resText = await resendRes.text();
-      let resJson: any = {};
-      try { resJson = resText ? JSON.parse(resText) : {}; } catch {}
-
-      if (resendRes.ok && resJson?.id) {
-        status = "Sent";
-        resendEmailId = String(resJson.id);
-      } else {
-        status = "Failed";
-        errorMessage = String(resJson?.message || resJson?.error?.message || resText || `Resend HTTP ${resendRes.status}`);
-      }
-    } catch (e: any) {
-      status = "Failed";
-      errorMessage = e?.message || "Failed to connect to Resend API.";
-    }
+    const status: "Sent" | "Failed" = sendRes.ok ? "Sent" : "Failed";
 
     await env.DB.prepare(`
       INSERT INTO fraud_report_emails (
         id, report_id, app_id, recipient_email, sender_email, subject, message,
         status, resend_email_id, error_message, admin_id, admin_email, sent_at
-      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, 'Tonygists Store — Test Email Diagnostic', 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, 'test_diagnostic', 'system', ?, ?, ?, 'Test email diagnostic body', ?, ?, ?, ?, ?, ?)
     `).bind(
-      testId, recipient, extractEmailAddress(fromEmail), status, resendEmailId, errorMessage, adminAuth.uid, adminAuth.email, nowIso
+      testId, recipient, emailConfig.senderAddress, subject, status, sendRes.resendEmailId, sendRes.errorMessage || null, adminAuth.uid, adminAuth.email, nowIso
     ).run().catch(() => {});
 
-    if (status !== "Sent") {
-      return Response.json({ success: false, message: errorMessage || "Test email delivery failed." }, { status: 502, headers });
+    await recordWorkerEmailLog(env.DB, {
+      id: testId,
+      emailType: "admin_test",
+      recipientEmail: recipient,
+      senderEmail: emailConfig.senderAddress,
+      subject,
+      status,
+      resendEmailId: sendRes.resendEmailId,
+      errorCode: sendRes.errorCode || null,
+      errorMessage: sendRes.errorMessage || null,
+      relatedId: "diagnostic",
+      actorId: adminAuth.uid,
+      actorEmail: adminAuth.email,
+      runtimeEnvironment: emailConfig.runtimeEnvironment,
+    });
+
+    if (!sendRes.ok) {
+      return Response.json({
+        success: false,
+        errorCode: sendRes.errorCode,
+        message: sendRes.errorMessage || "Test email delivery failed."
+      }, { status: sendRes.httpStatus, headers });
     }
 
-    return Response.json({ success: true, message: `Test email successfully accepted by Resend and delivered to ${recipient}.` }, { headers });
+    return Response.json({
+      success: true,
+      resendEmailId: sendRes.resendEmailId,
+      message: `Test email accepted by Resend (ID: ${sendRes.resendEmailId}) and sent to ${recipient}.`
+    }, { headers });
+  }
+
+  // 10E. AUTH TRANSACTIONAL EMAILS (OTP VERIFICATION & PASSWORD RESET VIA RESEND + D1)
+  if (path === "/api/auth/send-otp-email" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const cleanEmail = String(body.email || "").trim().toLowerCase();
+    const displayName = String(body.displayName || "").trim();
+    if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
+      return Response.json({ success: false, message: "Valid email address is required." }, { status: 400, headers });
+    }
+
+    const existingUser: any = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .bind(cleanEmail).first().catch(() => null);
+    if (existingUser) {
+      return Response.json({ success: false, message: "An account with this email already exists. Please sign in." }, { status: 409, headers });
+    }
+
+    const recentToken: any = await env.DB.prepare(
+      "SELECT created_at_ms FROM auth_tokens WHERE email = ? AND purpose = 'otp' ORDER BY created_at_ms DESC LIMIT 1"
+    ).bind(cleanEmail).first().catch(() => null);
+    const nowMs = Date.now();
+    if (recentToken && nowMs - Number(recentToken.created_at_ms || 0) < 60_000) {
+      const waitSec = Math.max(1, Math.ceil((60_000 - (nowMs - Number(recentToken.created_at_ms || 0))) / 1000));
+      return Response.json({ success: false, message: `Please wait ${waitSec}s before requesting another verification code.` }, { status: 429, headers });
+    }
+
+    const codeBuf = new Uint32Array(1);
+    crypto.getRandomValues(codeBuf);
+    const otpCode = String(100000 + (codeBuf[0] % 900000));
+    const tokenId = `otp_${nowMs}_${crypto.randomUUID().slice(0, 8)}`;
+    const expiresAtMs = nowMs + 10 * 60_000;
+
+    await env.DB.prepare("UPDATE auth_tokens SET used = 1 WHERE email = ? AND purpose = 'otp' AND used = 0")
+      .bind(cleanEmail).run().catch(() => {});
+    await env.DB.prepare(
+      "INSERT INTO auth_tokens (id, email, purpose, code, expires_at_ms, used, created_at_ms) VALUES (?, ?, 'otp', ?, ?, 0, ?)"
+    ).bind(tokenId, cleanEmail, otpCode, expiresAtMs, nowMs).run();
+
+    const cfg = resolveResendConfig(env, "Cloudflare Worker");
+    const subject = `${otpCode} is your Tonygists Store verification code`;
+    const bodyText = `Hello ${displayName || "there"},\n\nUse the verification code below to complete your Tonygists Store registration. This code expires in 10 minutes.\n\nIf you did not request this code, please ignore this email.`;
+    const sendRes = await sendResendEmail({
+      config: cfg,
+      to: cleanEmail,
+      subject,
+      text: `${bodyText}\n\nVerification Code: ${otpCode}`,
+      html: buildTransactionalEmailHtml({
+        title: "Verify your Tonygists Store Email",
+        subtitle: "Account Registration Security Code",
+        bodyText,
+        highlightCode: otpCode,
+        highlightTone: "indigo",
+        footerText: "Expires in 10 minutes • Never share your verification code with anyone.",
+      }),
+    });
+
+    await recordWorkerEmailLog(env.DB, {
+      emailType: "otp_verification",
+      recipientEmail: cleanEmail,
+      senderEmail: cfg.senderAddress,
+      subject,
+      status: sendRes.ok ? "Sent" : "Failed",
+      resendEmailId: sendRes.resendEmailId,
+      errorCode: sendRes.errorCode || null,
+      errorMessage: sendRes.errorMessage || null,
+      relatedId: tokenId,
+      runtimeEnvironment: cfg.runtimeEnvironment,
+    });
+
+    if (!sendRes.ok) {
+      return Response.json({
+        success: false,
+        errorCode: sendRes.errorCode,
+        message: sendRes.errorMessage || "Failed to send verification email."
+      }, { status: sendRes.httpStatus, headers });
+    }
+
+    return Response.json({ success: true, message: `Verification code sent to ${cleanEmail}.` }, { headers });
+  }
+
+  if (path === "/api/auth/verify-otp" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const cleanEmail = String(body.email || "").trim().toLowerCase();
+    const otp = String(body.otp || body.code || "").trim();
+    if (!cleanEmail || !otp) {
+      return Response.json({ success: false, message: "Email and verification code are required." }, { status: 400, headers });
+    }
+    const row: any = await env.DB.prepare(
+      "SELECT * FROM auth_tokens WHERE email = ? AND purpose = 'otp' AND used = 0 ORDER BY created_at_ms DESC LIMIT 1"
+    ).bind(cleanEmail).first().catch(() => null);
+    if (!row) {
+      return Response.json({ success: false, message: "No active verification code found. Please request a new code." }, { status: 404, headers });
+    }
+    if (Date.now() > Number(row.expires_at_ms || 0)) {
+      return Response.json({ success: false, message: "This verification code has expired. Please request a new one." }, { status: 400, headers });
+    }
+    if (String(row.code) !== otp) {
+      return Response.json({ success: false, message: "Incorrect verification code. Please double check and try again." }, { status: 400, headers });
+    }
+    await env.DB.prepare("UPDATE auth_tokens SET used = 1 WHERE id = ?").bind(row.id).run().catch(() => {});
+    return Response.json({ success: true, verified: true }, { headers });
+  }
+
+  if (path === "/api/auth/forgot-password" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const cleanEmail = String(body.email || "").trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail)) {
+      return Response.json({ success: false, message: "Please provide a valid email address." }, { status: 400, headers });
+    }
+
+    const userRow: any = await env.DB.prepare("SELECT id, display_name FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .bind(cleanEmail).first().catch(() => null);
+    if (!userRow) {
+      return Response.json({ success: false, message: "No account found matching this email address." }, { status: 404, headers });
+    }
+
+    const recentToken: any = await env.DB.prepare(
+      "SELECT created_at_ms FROM auth_tokens WHERE email = ? AND purpose = 'password_reset' ORDER BY created_at_ms DESC LIMIT 1"
+    ).bind(cleanEmail).first().catch(() => null);
+    const nowMs = Date.now();
+    if (recentToken && nowMs - Number(recentToken.created_at_ms || 0) < 60_000) {
+      const waitSec = Math.max(1, Math.ceil((60_000 - (nowMs - Number(recentToken.created_at_ms || 0))) / 1000));
+      return Response.json({ success: false, message: `Please wait ${waitSec}s before requesting another password reset code.` }, { status: 429, headers });
+    }
+
+    const codeBuf = new Uint32Array(1);
+    crypto.getRandomValues(codeBuf);
+    const resetCode = String(100000 + (codeBuf[0] % 900000));
+    const tokenId = `rst_${nowMs}_${crypto.randomUUID().slice(0, 8)}`;
+    const expiresAtMs = nowMs + 15 * 60_000;
+
+    await env.DB.prepare("UPDATE auth_tokens SET used = 1 WHERE email = ? AND purpose = 'password_reset' AND used = 0")
+      .bind(cleanEmail).run().catch(() => {});
+    await env.DB.prepare(
+      "INSERT INTO auth_tokens (id, email, purpose, code, expires_at_ms, used, created_at_ms) VALUES (?, ?, 'password_reset', ?, ?, 0, ?)"
+    ).bind(tokenId, cleanEmail, resetCode, expiresAtMs, nowMs).run();
+
+    const cfg = resolveResendConfig(env, "Cloudflare Worker");
+    const subject = `Tonygists Store Password Reset Code: ${resetCode}`;
+    const bodyText = `Hello ${userRow.display_name || "Customer"},\n\nUse this security code to reset your Tonygists Store password. The code expires in 15 minutes.\n\nIf you did not request a password reset, you can safely ignore this email.`;
+    const sendRes = await sendResendEmail({
+      config: cfg,
+      to: cleanEmail,
+      subject,
+      text: `${bodyText}\n\nReset Code: ${resetCode}`,
+      html: buildTransactionalEmailHtml({
+        title: "Reset Your Tonygists Store Password",
+        subtitle: "Password Recovery Security Code",
+        bodyText,
+        highlightCode: resetCode,
+        highlightTone: "rose",
+        footerText: "Expires in 15 minutes • Tonygists Security Team",
+      }),
+    });
+
+    await recordWorkerEmailLog(env.DB, {
+      emailType: "password_reset",
+      recipientEmail: cleanEmail,
+      senderEmail: cfg.senderAddress,
+      subject,
+      status: sendRes.ok ? "Sent" : "Failed",
+      resendEmailId: sendRes.resendEmailId,
+      errorCode: sendRes.errorCode || null,
+      errorMessage: sendRes.errorMessage || null,
+      relatedId: tokenId,
+      runtimeEnvironment: cfg.runtimeEnvironment,
+    });
+
+    if (!sendRes.ok) {
+      return Response.json({
+        success: false,
+        errorCode: sendRes.errorCode,
+        message: sendRes.errorMessage || "Failed to send password reset email."
+      }, { status: sendRes.httpStatus, headers });
+    }
+
+    return Response.json({ success: true, message: `Password reset code sent to ${cleanEmail}.` }, { headers });
+  }
+
+  if (path === "/api/auth/reset-password" && method === "POST") {
+    await ensureAuxTables(env.DB);
+    const body: any = await request.json().catch(() => ({}));
+    const cleanEmail = String(body.email || "").trim().toLowerCase();
+    const code = String(body.code || body.otp || "").trim();
+    const newPassword = String(body.newPassword || "");
+
+    if (!cleanEmail || !code || newPassword.length < 6) {
+      return Response.json({ success: false, message: "Valid email, verification code, and password (6+ chars) are required." }, { status: 400, headers });
+    }
+
+    const tokenRow: any = await env.DB.prepare(
+      "SELECT * FROM auth_tokens WHERE email = ? AND purpose = 'password_reset' AND used = 0 ORDER BY created_at_ms DESC LIMIT 1"
+    ).bind(cleanEmail).first().catch(() => null);
+
+    if (!tokenRow) {
+      return Response.json({ success: false, message: "No active password reset code found. Please request a new one." }, { status: 404, headers });
+    }
+    if (Date.now() > Number(tokenRow.expires_at_ms || 0)) {
+      return Response.json({ success: false, message: "This reset code has expired. Please request a new code." }, { status: 400, headers });
+    }
+    if (String(tokenRow.code) !== code) {
+      return Response.json({ success: false, message: "Invalid password reset verification code." }, { status: 400, headers });
+    }
+
+    const userRow: any = await env.DB.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1")
+      .bind(cleanEmail).first().catch(() => null);
+    if (!userRow) {
+      return Response.json({ success: false, message: "User account not found." }, { status: 404, headers });
+    }
+
+    const newHash = await hashWorkerPassword(newPassword);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+      .bind(newHash, nowIso, userRow.id).run();
+    await env.DB.prepare("UPDATE auth_tokens SET used = 1 WHERE id = ?")
+      .bind(tokenRow.id).run().catch(() => {});
+
+    return Response.json({ success: true, message: "Password reset successful. You may now sign in with your new password." }, { headers });
   }
 
   // 11. AUTHORITATIVE USER ROLE & PERMISSIONS UPDATE + R2 SYNC/MIGRATION
@@ -1823,26 +2818,50 @@ export async function handleExtendedWorkerRoutes(
     try {
       await ensureAuxTables(env.DB);
       const payload: any = await request.json().catch(() => ({}));
-      const id = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const now = new Date();
-      const tsIso = now.toISOString();
-      const reportingDate = tsIso.slice(0, 10);
-      const evType = payload.eventType || payload.type || "page_view";
+      const timestampMs = Date.now();
+      const tsIso = new Date(timestampMs).toISOString();
+      const reportingDate = getLagosDateString(timestampMs);
+      const evType = String(payload.eventType || payload.type || "page_view").trim();
+      const visitorId = String(payload.visitorId || "anon").trim();
+      const sessionId = String(payload.sessionId || "").trim();
+      const appId = String(payload.appId || "").trim();
       const ip = request.headers.get("CF-Connecting-IP") || "";
       const country = payload.country || request.headers.get("CF-IPCountry") || "Unknown";
 
+      // Deduplicate rapid duplicate download events within 25s
+      if ((evType === "app_download" || evType === "download" || evType === "download_served") && appId) {
+        const dedupCutoff = timestampMs - 25_000;
+        const existingDup: any = sessionId
+          ? await env.DB.prepare(
+              `SELECT id FROM analytics_events
+               WHERE LOWER(app_id) = LOWER(?) AND event_type IN ('app_download', 'download', 'download_served')
+                 AND (session_id = ? OR (visitor_id = ? AND timestamp_ms >= ?))
+               LIMIT 1`
+            ).bind(appId, sessionId, visitorId, dedupCutoff).first().catch(() => null)
+          : await env.DB.prepare(
+              `SELECT id FROM analytics_events
+               WHERE LOWER(app_id) = LOWER(?) AND event_type IN ('app_download', 'download', 'download_served')
+                 AND visitor_id = ? AND timestamp_ms >= ?
+               LIMIT 1`
+            ).bind(appId, visitorId, dedupCutoff).first().catch(() => null);
+        if (existingDup) {
+          return Response.json({ success: true, deduplicated: true, id: existingDup.id }, { headers });
+        }
+      }
+
+      const id = `ev_${timestampMs}_${Math.random().toString(36).slice(2, 7)}`;
       await env.DB.prepare(`
         INSERT INTO analytics_events (
           id, event_type, timestamp, timestamp_ms, reporting_date, visitor_id, session_id, user_id,
           app_id, app_name, page_url, country, device_type, os, browser, network, ip_address, referrer, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
-        id, evType, tsIso, Date.now(), reportingDate,
-        payload.visitorId || "anon", payload.sessionId || "", payload.userId || "",
-        payload.appId || "", payload.appName || "", payload.pageUrl || payload.path || "/",
-        country, payload.deviceType || payload.device || "Mobile",
-        payload.operatingSystem || payload.platform || "Android", payload.browser || "Chrome",
-        payload.network || "Unknown", ip, payload.referrer || "", tsIso
+        id, evType, tsIso, timestampMs, reportingDate,
+        visitorId, sessionId, String(payload.userId || ""),
+        appId, String(payload.appName || ""), String(payload.pageUrl || payload.path || "/"),
+        String(country), String(payload.deviceType || payload.device || "Mobile"),
+        String(payload.operatingSystem || payload.platform || "Android"), String(payload.browser || "Chrome"),
+        String(payload.network || "Unknown"), ip, String(payload.referrer || ""), tsIso
       ).run().catch(() => {});
 
       return Response.json({ success: true, id }, { headers });
@@ -1881,133 +2900,375 @@ export async function handleExtendedWorkerRoutes(
   }
 
   if ((path === "/api/analytics/stats" || path === "/api/analytics/overview") && method === "GET") {
-    const now = Date.now();
-    const dayAgo = now - 24 * 60 * 60 * 1000;
-    const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
-    const monthAgo = now - 30 * 24 * 60 * 60 * 1000;
+    const timeRangeParam = url.searchParams.get("timeRange") || "all";
+    const startDateParam = url.searchParams.get("startDate");
+    const endDateParam = url.searchParams.get("endDate");
+    const range = resolveLagosDateRange(timeRangeParam, startDateParam, endDateParam);
+    const quick = getLagosQuickBoundaries();
 
-    if (analyticsOwnedIds !== null) {
-      if (analyticsOwnedIds.length === 0) {
-        return Response.json({
-          success: true,
-          scope: "own",
-          totalVisitors: 0,
-          uniqueVisitors: 0,
-          totalPageViews: 0,
-          totalAppDownloads: 0,
-          conversionRate: 0,
-          visitorsToday: 0,
-          downloadsToday: 0,
-          visitorsThisWeek: 0,
-          downloadsThisWeek: 0,
-          downloadsThisMonth: 0,
-          chartData: [],
-          lastUpdated: new Date().toISOString(),
-          r2StorageStats: { bucketName: "tonygists-apps", synced: true },
-        }, { headers });
-      }
-      const placeholders = analyticsOwnedIds.map(() => "?").join(",");
-      const totals: any = await env.DB.prepare(`
-        SELECT
-          count(*) as total_events,
-          count(DISTINCT visitor_id) as unique_visitors,
-          sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as page_views,
-          sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as event_downloads,
-          sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_today,
-          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_today,
-          sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_week,
-          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_week,
-          sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_month
-        FROM analytics_events WHERE app_id IN (${placeholders})
-      `).bind(dayAgo, dayAgo, weekAgo, weekAgo, monthAgo, ...analyticsOwnedIds).first().catch(() => ({}));
+    if (range.error) {
+      return Response.json({ success: false, message: range.error }, { status: 400, headers });
+    }
 
-      const appDownloads: any = await env.DB.prepare(
-        `SELECT COALESCE(SUM(downloads_count), 0) as total_dl FROM apps WHERE id IN (${placeholders})`
-      ).bind(...analyticsOwnedIds).first().catch(() => ({ total_dl: 0 }));
+    const noStoreHeaders = {
+      ...headers,
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    };
 
-      const dailyRes = await env.DB.prepare(`
-        SELECT reporting_date as date,
-          sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as pageViews,
-          sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads,
-          count(DISTINCT visitor_id) as visitors
-        FROM analytics_events
-        WHERE app_id IN (${placeholders})
-        GROUP BY reporting_date
-        ORDER BY reporting_date DESC
-        LIMIT 14
-      `).bind(...analyticsOwnedIds).all().catch(() => ({ results: [] }));
-
-      const totalAppDownloads = Math.max(Number(appDownloads?.total_dl || 0), Number(totals?.event_downloads || 0));
-      const totalPageViews = Number(totals?.page_views || 0);
-
+    if (analyticsOwnedIds !== null && analyticsOwnedIds.length === 0) {
       return Response.json({
         success: true,
         scope: "own",
-        totalVisitors: Number(totals?.total_events || 0),
-        uniqueVisitors: Number(totals?.unique_visitors || 0),
-        totalPageViews,
-        totalAppDownloads,
-        conversionRate: totalPageViews > 0 ? Number(((totalAppDownloads / totalPageViews) * 100).toFixed(1)) : 0,
-        visitorsToday: Number(totals?.visitors_today || 0),
-        downloadsToday: Number(totals?.downloads_today || 0),
-        visitorsThisWeek: Number(totals?.visitors_week || 0),
-        downloadsThisWeek: Number(totals?.downloads_week || 0),
-        downloadsThisMonth: Number(totals?.downloads_month || 0),
-        chartData: (dailyRes?.results || []).reverse(),
+        totalVisitors: 0,
+        uniqueVisitors: 0,
+        totalPageViews: 0,
+        totalAppDownloads: 0,
+        registeredUsers: 0,
+        newUserRegistrations: 0,
+        activeUsers: 0,
+        appInstallations: 0,
+        conversionRate: 0,
+        realtimeActiveVisitors: 0,
+        visitorsToday: 0,
+        downloadsToday: 0,
+        visitorsThisWeek: 0,
+        downloadsThisWeek: 0,
+        visitorsThisMonth: 0,
+        downloadsThisMonth: 0,
+        periodLabel: range.label,
+        timeRange: range.timeRange,
+        startDate: range.startDateStr,
+        endDate: range.endDateStr,
+        timezone: "Africa/Lagos (WAT, UTC+1)",
+        timeSeries: range.buckets.map((b) => ({ date: b.key, label: b.label, visitors: 0, pageViews: 0, downloads: 0 })),
+        chartData: range.buckets.map((b) => ({ date: b.key, label: b.label, visitors: 0, pageViews: 0, downloads: 0 })),
+        topCountries: [],
+        topDevices: [],
+        topOperatingSystems: [],
+        topBrowsers: [],
+        mostVisitedPages: [],
+        mostDownloadedApps: [],
+        networkBreakdown: [],
         lastUpdated: new Date().toISOString(),
-        r2StorageStats: { bucketName: "tonygists-apps", synced: true },
-      }, { headers });
+        r2StorageStats: { bucketName: "tonygists-apps", totalObjects: 0, totalSizeBytes: 0, totalSizeFormatted: "0 MB", apksCount: 0, mediaCount: 0, estimatedBandwidthFormatted: "0 MB", lastSynced: new Date().toISOString() },
+      }, { headers: noStoreHeaders });
     }
 
-    const totals: any = await env.DB.prepare(`
-      SELECT
-        count(*) as total_events,
-        count(DISTINCT visitor_id) as unique_visitors,
-        sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as page_views,
-        sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as event_downloads,
-        sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_today,
-        sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_today,
-        sum(CASE WHEN timestamp_ms >= ? THEN 1 ELSE 0 END) as visitors_week,
-        sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_week,
-        sum(CASE WHEN timestamp_ms >= ? AND event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads_month
+    const isOwnScope = analyticsOwnedIds !== null;
+    const ownedPh = isOwnScope ? analyticsOwnedIds!.map(() => "?").join(",") : "";
+    const appScopeSql = isOwnScope ? ` AND LOWER(app_id) IN (${ownedPh})` : "";
+    const appScopeArgs = isOwnScope ? analyticsOwnedIds!.map((id) => id.toLowerCase()) : [];
+
+    // 1. Fetch filtered period analytics events
+    const { results: periodEvents } = await env.DB.prepare(`
+      SELECT event_type, timestamp_ms, visitor_id, session_id, user_id, app_id, app_name,
+             page_url, country, device_type, os, browser, network
       FROM analytics_events
-    `).bind(dayAgo, dayAgo, weekAgo, weekAgo, monthAgo).first().catch(() => ({}));
+      WHERE timestamp_ms >= ? AND timestamp_ms < ? ${appScopeSql}
+    `).bind(range.startMs, range.endMs, ...appScopeArgs).all().catch(() => ({ results: [] }));
 
-    const appDownloads: any = await env.DB.prepare(
-      "SELECT COALESCE(SUM(downloads_count), 0) as total_dl FROM apps"
-    ).first().catch(() => ({ total_dl: 0 }));
+    // 2. Fetch Lagos Today/Week/Month reference counters + realtime 5m
+    const refSql = isOwnScope
+      ? `SELECT
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_today,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_today,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_week,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_week,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_month,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_month,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? THEN visitor_id END) as realtime_active
+        FROM analytics_events WHERE LOWER(app_id) IN (${ownedPh})`
+      : `SELECT
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_today,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_today,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_week,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_week,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? THEN visitor_id END) as visitors_month,
+          sum(CASE WHEN timestamp_ms >= ? AND timestamp_ms < ? AND event_type IN ('app_download', 'download', 'download_served') THEN 1 ELSE 0 END) as downloads_month,
+          count(DISTINCT CASE WHEN timestamp_ms >= ? THEN visitor_id END) as realtime_active
+        FROM analytics_events`;
 
-    const dailyRes = await env.DB.prepare(`
-      SELECT reporting_date as date,
-        sum(CASE WHEN event_type = 'page_view' THEN 1 ELSE 0 END) as pageViews,
-        sum(CASE WHEN event_type IN ('app_download', 'download') THEN 1 ELSE 0 END) as downloads,
-        count(DISTINCT visitor_id) as visitors
-      FROM analytics_events
-      GROUP BY reporting_date
-      ORDER BY reporting_date DESC
-      LIMIT 14
-    `).all().catch(() => ({ results: [] }));
+    const refStats: any = await env.DB.prepare(refSql).bind(
+      quick.todayStartMs, quick.todayEndMs,
+      quick.todayStartMs, quick.todayEndMs,
+      quick.weekStartMs, quick.todayEndMs,
+      quick.weekStartMs, quick.todayEndMs,
+      quick.monthStartMs, quick.todayEndMs,
+      quick.monthStartMs, quick.todayEndMs,
+      Date.now() - 5 * 60_000,
+      ...appScopeArgs
+    ).first().catch(() => ({}));
 
-    const totalAppDownloads = Math.max(Number(appDownloads?.total_dl || 0), Number(totals?.event_downloads || 0));
-    const totalPageViews = Number(totals?.page_views || 0);
+    // 3. Aggregate metrics strictly within resolved Lagos period
+    const uniqueVisitorSet = new Set<string>();
+    const activeUserSet = new Set<string>();
+    const sessionSet = new Set<string>();
+    const countryMap = new Map<string, number>();
+    const deviceMap = new Map<string, number>();
+    const osMap = new Map<string, number>();
+    const browserMap = new Map<string, number>();
+    const pageMap = new Map<string, { path: string; views: number; visitors: Set<string> }>();
+    const appDlMap = new Map<string, { appId: string; appName: string; downloads: number }>();
+    const networkMap = new Map<string, number>();
+    const bucketAcc = new Map<string, { visitors: Set<string>; pageViews: number; downloads: number }>();
+
+    for (const b of range.buckets) {
+      bucketAcc.set(b.key, { visitors: new Set<string>(), pageViews: 0, downloads: 0 });
+    }
+
+    let totalPageViews = 0;
+    let periodDownloads = 0;
+    let appInstallations = 0;
+
+    for (const ev of (periodEvents || []) as any[]) {
+      const evType = String(ev.event_type || "page_view");
+      const vid = String(ev.visitor_id || "anon");
+      const sid = String(ev.session_id || "");
+      const uid = String(ev.user_id || "");
+      const tsMs = Number(ev.timestamp_ms || 0);
+
+      uniqueVisitorSet.add(vid);
+      if (sid) sessionSet.add(sid);
+      if (uid) activeUserSet.add(uid);
+
+      const bKey = getBucketKeyForTimestamp(tsMs, range);
+      const bEntry = bucketAcc.get(bKey);
+      if (bEntry) bEntry.visitors.add(vid);
+
+      if (evType === "page_view") {
+        totalPageViews++;
+        if (bEntry) bEntry.pageViews++;
+        const p = String(ev.page_url || "/");
+        if (!pageMap.has(p)) pageMap.set(p, { path: p, views: 0, visitors: new Set() });
+        const pe = pageMap.get(p)!;
+        pe.views++;
+        pe.visitors.add(vid);
+      } else if (evType === "app_download" || evType === "download" || evType === "download_served") {
+        periodDownloads++;
+        if (bEntry) bEntry.downloads++;
+        const aid = String(ev.app_id || "").trim();
+        if (aid) {
+          const cur = appDlMap.get(aid) || { appId: aid, appName: String(ev.app_name || aid), downloads: 0 };
+          cur.downloads++;
+          appDlMap.set(aid, cur);
+        }
+      } else if (evType === "app_install") {
+        appInstallations++;
+      }
+
+      const c = String(ev.country || "Unknown").trim() || "Unknown";
+      countryMap.set(c, (countryMap.get(c) || 0) + 1);
+      const d = String(ev.device_type || "Mobile").trim() || "Mobile";
+      deviceMap.set(d, (deviceMap.get(d) || 0) + 1);
+      const os = String(ev.os || "Android").trim() || "Android";
+      osMap.set(os, (osMap.get(os) || 0) + 1);
+      const br = String(ev.browser || "Chrome").trim() || "Chrome";
+      browserMap.set(br, (browserMap.get(br) || 0) + 1);
+      const net = String(ev.network || "Unknown").trim() || "Unknown";
+      networkMap.set(net, (networkMap.get(net) || 0) + 1);
+    }
+
+    // Also include recorded rows in `downloads` table within period if not already counted in `analytics_events`
+    const { results: periodDlRows } = await env.DB.prepare(
+      isOwnScope
+        ? `SELECT app_id, app_name, created_at FROM downloads WHERE LOWER(app_id) IN (${ownedPh}) AND created_at IS NOT NULL`
+        : `SELECT app_id, app_name, created_at FROM downloads WHERE created_at IS NOT NULL`
+    ).bind(...appScopeArgs).all().catch(() => ({ results: [] }));
+
+    let dlTableCount = 0;
+    for (const dl of (periodDlRows || []) as any[]) {
+      const ms = Date.parse(String(dl.created_at || ""));
+      if (!Number.isFinite(ms) || ms < range.startMs || ms >= range.endMs) continue;
+      dlTableCount++;
+    }
+
+    // Apps table metadata (icons + baseline all-time counts ONLY when timeRange === "all")
+    const { results: appsMetaRows } = await env.DB.prepare(
+      isOwnScope
+        ? `SELECT id, name, icon, icon_url, downloads_count FROM apps WHERE LOWER(id) IN (${ownedPh})`
+        : `SELECT id, name, icon, icon_url, downloads_count FROM apps WHERE status IS NULL OR status != 'deleted'`
+    ).bind(...appScopeArgs).all().catch(() => ({ results: [] }));
+
+    const appMetaMap = new Map<string, any>();
+    let allTimeAppDlSum = 0;
+    for (const a of (appsMetaRows || []) as any[]) {
+      appMetaMap.set(String(a.id).toLowerCase(), a);
+      allTimeAppDlSum += Number(a.downloads_count || 0);
+    }
+
+    const totalAppDownloads =
+      range.timeRange === "all"
+        ? Math.max(allTimeAppDlSum, periodDownloads, dlTableCount)
+        : Math.max(periodDownloads, dlTableCount);
+
+    // Registered users & new registrations in period
+    let registeredUsers = 0;
+    let newUserRegistrations = 0;
+    if (!isOwnScope) {
+      const { results: userRows } = await env.DB.prepare("SELECT id, created_at, last_active FROM users").all().catch(() => ({ results: [] }));
+      registeredUsers = (userRows || []).length;
+      for (const u of (userRows || []) as any[]) {
+        const cMs = Date.parse(String(u.created_at || ""));
+        if (Number.isFinite(cMs) && cMs >= range.startMs && cMs < range.endMs) {
+          newUserRegistrations++;
+        }
+        const aMs = Date.parse(String(u.last_active || ""));
+        if (Number.isFinite(aMs) && aMs >= range.startMs && aMs < range.endMs) {
+          activeUserSet.add(String(u.id));
+        }
+      }
+    }
+
+    const timeSeries = range.buckets.map((b) => {
+      const acc = bucketAcc.get(b.key);
+      return {
+        date: b.key,
+        label: b.label,
+        visitors: acc ? acc.visitors.size : 0,
+        pageViews: acc ? acc.pageViews : 0,
+        downloads: acc ? acc.downloads : 0,
+      };
+    });
+
+    const totalEvCount = Math.max(1, (periodEvents || []).length);
+    const toRanked = (m: Map<string, number>) =>
+      Array.from(m.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8);
+
+    const topCountries = toRanked(countryMap).map(([country, count]) => ({
+      country,
+      countryCode: country.length === 2 ? country : country.slice(0, 2).toUpperCase(),
+      count,
+      percentage: Number(((count / totalEvCount) * 100).toFixed(1)),
+    }));
+    const topDevices = toRanked(deviceMap).map(([device, count]) => ({
+      device,
+      count,
+      percentage: Number(((count / totalEvCount) * 100).toFixed(1)),
+    }));
+    const topOperatingSystems = toRanked(osMap).map(([os, count]) => ({
+      os,
+      count,
+      percentage: Number(((count / totalEvCount) * 100).toFixed(1)),
+    }));
+    const topBrowsers = toRanked(browserMap).map(([browser, count]) => ({
+      browser,
+      count,
+      percentage: Number(((count / totalEvCount) * 100).toFixed(1)),
+    }));
+    const mostVisitedPages = Array.from(pageMap.values())
+      .sort((a, b) => b.views - a.views)
+      .slice(0, 10)
+      .map((p) => ({
+        path: p.path,
+        title: p.path === "/" ? "Storefront Home" : p.path,
+        views: p.views,
+        uniqueVisitors: p.visitors.size,
+      }));
+    const networkBreakdown = toRanked(networkMap).map(([network, count]) => ({ network, count }));
+
+    let mostDownloadedApps = Array.from(appDlMap.values())
+      .sort((a, b) => b.downloads - a.downloads)
+      .slice(0, 10)
+      .map((entry) => {
+        const meta = appMetaMap.get(entry.appId.toLowerCase());
+        return {
+          appId: entry.appId,
+          appName: meta?.name || entry.appName || entry.appId,
+          downloads: entry.downloads,
+          icon: meta?.icon_url || meta?.icon || "",
+        };
+      });
+
+    if (range.timeRange === "all" && mostDownloadedApps.length === 0) {
+      mostDownloadedApps = ((appsMetaRows || []) as any[])
+        .filter((a) => Number(a.downloads_count || 0) > 0)
+        .sort((a, b) => Number(b.downloads_count || 0) - Number(a.downloads_count || 0))
+        .slice(0, 10)
+        .map((a) => ({
+          appId: a.id,
+          appName: a.name || a.id,
+          downloads: Number(a.downloads_count || 0),
+          icon: a.icon_url || a.icon || "",
+        }));
+    }
+
+    // Real R2 storage summary from bucket binding when available
+    let r2StorageStats: any = {
+      totalObjects: 0,
+      totalSizeBytes: 0,
+      totalSizeFormatted: "0 MB",
+      apksCount: 0,
+      mediaCount: 0,
+      estimatedBandwidthFormatted: "0 MB",
+      bucketName: "tonygists-apps",
+      lastSynced: new Date().toISOString(),
+    };
+    try {
+      const bucket = env.APPS_BUCKET || env.BUCKET;
+      if (bucket) {
+        const objs = await listAllBucketObjectsPaginated(bucket, undefined, 5);
+        let bytes = 0;
+        let apksCount = 0;
+        let mediaCount = 0;
+        for (const o of objs) {
+          bytes += o.size;
+          if (o.key.toLowerCase().endsWith(".apk")) apksCount++;
+          else if (/\.(png|jpg|jpeg|webp|gif|svg)$/i.test(o.key)) mediaCount++;
+        }
+        r2StorageStats = {
+          totalObjects: objs.length,
+          totalSizeBytes: bytes,
+          totalSizeFormatted: `${(bytes / (1024 * 1024)).toFixed(2)} MB`,
+          apksCount,
+          mediaCount,
+          estimatedBandwidthFormatted: `${((bytes * Math.max(1, totalAppDownloads)) / (1024 * 1024 * Math.max(1, apksCount))).toFixed(1)} MB`,
+          bucketName: "tonygists-apps",
+          lastSynced: new Date().toISOString(),
+        };
+      }
+    } catch {}
+
+    const uniqueVisitors = uniqueVisitorSet.size;
+    const totalVisitors = sessionSet.size > 0 ? Math.max(uniqueVisitors, sessionSet.size) : (periodEvents || []).length;
 
     return Response.json({
       success: true,
-      scope: "all",
-      totalVisitors: Number(totals?.total_events || 0),
-      uniqueVisitors: Number(totals?.unique_visitors || 0),
+      scope: isOwnScope ? "own" : "all",
+      totalVisitors,
+      uniqueVisitors,
       totalPageViews,
       totalAppDownloads,
+      registeredUsers,
+      newUserRegistrations,
+      activeUsers: activeUserSet.size || uniqueVisitors,
+      appInstallations,
       conversionRate: totalPageViews > 0 ? Number(((totalAppDownloads / totalPageViews) * 100).toFixed(1)) : 0,
-      visitorsToday: Number(totals?.visitors_today || 0),
-      downloadsToday: Number(totals?.downloads_today || 0),
-      visitorsThisWeek: Number(totals?.visitors_week || 0),
-      downloadsThisWeek: Number(totals?.downloads_week || 0),
-      downloadsThisMonth: Number(totals?.downloads_month || 0),
-      chartData: (dailyRes?.results || []).reverse(),
+      realtimeActiveVisitors: Number(refStats?.realtime_active || 0),
+      visitorsToday: Number(refStats?.visitors_today || 0),
+      downloadsToday: Number(refStats?.downloads_today || 0),
+      visitorsThisWeek: Number(refStats?.visitors_week || 0),
+      downloadsThisWeek: Number(refStats?.downloads_week || 0),
+      visitorsThisMonth: Number(refStats?.visitors_month || 0),
+      downloadsThisMonth: Number(refStats?.downloads_month || 0),
+      periodLabel: range.label,
+      timeRange: range.timeRange,
+      startDate: range.startDateStr,
+      endDate: range.endDateStr,
+      timezone: `${LAGOS_TIMEZONE} (WAT, UTC+1)`,
+      timeSeries,
+      chartData: timeSeries,
+      topCountries,
+      topDevices,
+      topOperatingSystems,
+      topBrowsers,
+      mostVisitedPages,
+      mostDownloadedApps,
+      networkBreakdown,
+      r2StorageStats,
       lastUpdated: new Date().toISOString(),
-      r2StorageStats: { bucketName: "tonygists-apps", synced: true }
-    }, { headers });
+    }, { headers: noStoreHeaders });
   }
 
   if ((path === "/api/analytics/live" || path === "/api/analytics/realtime") && method === "GET") {
@@ -2033,27 +3294,54 @@ export async function handleExtendedWorkerRoutes(
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 25);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
-    if (analyticsOwnedIds !== null) {
-      if (analyticsOwnedIds.length === 0) {
-        return Response.json({ events: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
-      }
-      const ph = analyticsOwnedIds.map(() => "?").join(",");
-      const { results } = await env.DB.prepare(
-        `SELECT * FROM analytics_events WHERE app_id IN (${ph}) ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?`
-      ).bind(...analyticsOwnedIds, limit, offset).all().catch(() => ({ results: [] }));
-      const countRow: any = await env.DB.prepare(`SELECT count(*) as total FROM analytics_events WHERE app_id IN (${ph})`).bind(...analyticsOwnedIds).first().catch(() => ({ total: 0 }));
-      const total = Number(countRow?.total || 0);
-      return Response.json({
-        events: results || [],
-        total,
-        page: pageNum,
-        totalPages: Math.max(1, Math.ceil(total / limit))
-      }, { headers });
+    const timeRange = url.searchParams.get("timeRange") || "all";
+    const range = resolveLagosDateRange(timeRange, url.searchParams.get("startDate"), url.searchParams.get("endDate"));
+    const searchQ = (url.searchParams.get("search") || "").trim().toLowerCase();
+    const typeFilter = (url.searchParams.get("type") || "").trim();
+    const countryFilter = (url.searchParams.get("country") || "").trim();
+    const deviceFilter = (url.searchParams.get("device") || "").trim();
+    const appIdFilter = (url.searchParams.get("appId") || "").trim();
+
+    if (analyticsOwnedIds !== null && analyticsOwnedIds.length === 0) {
+      return Response.json({ events: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
     }
+
+    const whereParts: string[] = ["timestamp_ms >= ?", "timestamp_ms < ?"];
+    const params: any[] = [range.startMs, range.endMs];
+
+    if (analyticsOwnedIds !== null) {
+      whereParts.push(`LOWER(app_id) IN (${analyticsOwnedIds.map(() => "?").join(",")})`);
+      params.push(...analyticsOwnedIds.map((id) => id.toLowerCase()));
+    }
+    if (typeFilter && typeFilter !== "all") {
+      whereParts.push("event_type = ?");
+      params.push(typeFilter);
+    }
+    if (countryFilter && countryFilter !== "all") {
+      whereParts.push("country = ?");
+      params.push(countryFilter);
+    }
+    if (deviceFilter && deviceFilter !== "all") {
+      whereParts.push("device_type = ?");
+      params.push(deviceFilter);
+    }
+    if (appIdFilter && appIdFilter !== "all") {
+      whereParts.push("LOWER(app_id) = LOWER(?)");
+      params.push(appIdFilter);
+    }
+    if (searchQ) {
+      whereParts.push("(LOWER(visitor_id) LIKE ? OR LOWER(page_url) LIKE ? OR LOWER(app_name) LIKE ? OR LOWER(country) LIKE ?)");
+      const like = `%${searchQ}%`;
+      params.push(like, like, like, like);
+    }
+
+    const whereSql = `WHERE ${whereParts.join(" AND ")}`;
     const { results } = await env.DB.prepare(
-      "SELECT * FROM analytics_events ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?"
-    ).bind(limit, offset).all().catch(() => ({ results: [] }));
-    const countRow: any = await env.DB.prepare("SELECT count(*) as total FROM analytics_events").first().catch(() => ({ total: 0 }));
+      `SELECT * FROM analytics_events ${whereSql} ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?`
+    ).bind(...params, limit, offset).all().catch(() => ({ results: [] }));
+    const countRow: any = await env.DB.prepare(
+      `SELECT count(*) as total FROM analytics_events ${whereSql}`
+    ).bind(...params).first().catch(() => ({ total: 0 }));
     const total = Number(countRow?.total || 0);
     return Response.json({
       events: results || [],
@@ -2067,18 +3355,28 @@ export async function handleExtendedWorkerRoutes(
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 20);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
+    const range = resolveLagosDateRange(
+      url.searchParams.get("timeRange") || "all",
+      url.searchParams.get("startDate"),
+      url.searchParams.get("endDate")
+    );
     const { results } = await env.DB.prepare(`
       SELECT visitor_id as visitorId, count(*) as eventsCount, MAX(timestamp) as lastSeen, MAX(country) as country, MAX(device_type) as device
       FROM analytics_events
+      WHERE timestamp_ms >= ? AND timestamp_ms < ?
       GROUP BY visitor_id
       ORDER BY MAX(timestamp_ms) DESC
       LIMIT ? OFFSET ?
-    `).bind(limit, offset).all().catch(() => ({ results: [] }));
+    `).bind(range.startMs, range.endMs, limit, offset).all().catch(() => ({ results: [] }));
+    const countRow: any = await env.DB.prepare(
+      "SELECT count(DISTINCT visitor_id) as total FROM analytics_events WHERE timestamp_ms >= ? AND timestamp_ms < ?"
+    ).bind(range.startMs, range.endMs).first().catch(() => ({ total: 0 }));
+    const total = Number(countRow?.total || 0);
     return Response.json({
       visitors: results || [],
-      total: (results || []).length,
+      total,
       page: pageNum,
-      totalPages: 1
+      totalPages: Math.max(1, Math.ceil(total / limit))
     }, { headers });
   }
 
@@ -2094,20 +3392,34 @@ export async function handleExtendedWorkerRoutes(
     const limit = Math.min(100, Number(url.searchParams.get("limit")) || 25);
     const pageNum = Math.max(1, Number(url.searchParams.get("page")) || 1);
     const offset = (pageNum - 1) * limit;
-    if (analyticsOwnedIds !== null) {
-      if (analyticsOwnedIds.length === 0) {
-        return Response.json({ downloads: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
-      }
-      const ph = analyticsOwnedIds.map(() => "?").join(",");
-      const { results } = await env.DB.prepare(
-        `SELECT * FROM downloads WHERE app_id IN (${ph}) ORDER BY created_at DESC LIMIT ? OFFSET ?`
-      ).bind(...analyticsOwnedIds, limit, offset).all().catch(() => ({ results: [] }));
-      return Response.json({ downloads: results || [], total: (results || []).length, page: pageNum, totalPages: 1 }, { headers });
+    const range = resolveLagosDateRange(
+      url.searchParams.get("timeRange") || "all",
+      url.searchParams.get("startDate"),
+      url.searchParams.get("endDate")
+    );
+    if (analyticsOwnedIds !== null && analyticsOwnedIds.length === 0) {
+      return Response.json({ downloads: [], total: 0, page: pageNum, totalPages: 1 }, { headers });
     }
+    const whereSql = analyticsOwnedIds !== null
+      ? `WHERE LOWER(app_id) IN (${analyticsOwnedIds.map(() => "?").join(",")}) AND created_at >= ? AND created_at < ?`
+      : `WHERE created_at >= ? AND created_at < ?`;
+    const params = analyticsOwnedIds !== null
+      ? [...analyticsOwnedIds.map((id) => id.toLowerCase()), range.startIso, range.endIso]
+      : [range.startIso, range.endIso];
+
     const { results } = await env.DB.prepare(
-      "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ? OFFSET ?"
-    ).bind(limit, offset).all().catch(() => ({ results: [] }));
-    return Response.json({ downloads: results || [], total: (results || []).length, page: pageNum, totalPages: 1 }, { headers });
+      `SELECT * FROM downloads ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+    ).bind(...params, limit, offset).all().catch(() => ({ results: [] }));
+    const countRow: any = await env.DB.prepare(
+      `SELECT count(*) as total FROM downloads ${whereSql}`
+    ).bind(...params).first().catch(() => ({ total: 0 }));
+    const total = Number(countRow?.total || 0);
+    return Response.json({
+      downloads: results || [],
+      total,
+      page: pageNum,
+      totalPages: Math.max(1, Math.ceil(total / limit))
+    }, { headers });
   }
 
   if (path === "/api/analytics/retention" && method === "POST") {
