@@ -1175,6 +1175,561 @@ async function runTests() {
   assert.equal(orphanClass.safeToDelete, true);
   console.log("  ✓ R2 key collection, shared protection, and safe orphan APK classification verified.");
 
+  // Test 19: Cloudflare D1 SQL Parity Audit & Full Application Save Lifecycle (SQLite-backed Worker)
+  console.log("\n[Test 19] D1 SQL Column/Value Parity & End-to-End Application Save Lifecycle:");
+
+  // 19a. Static audit of parameterized SQL INSERT INTO apps statements in worker.ts & d1SchemaInitializer.ts
+  const auditParameterizedInserts = (filePath: string) => {
+    const src = fs.readFileSync(path.resolve(filePath), "utf-8");
+    const regex = /prepare\(`([\s\S]*?INSERT(?:\s+OR\s+(?:IGNORE|REPLACE))?\s+INTO\s+apps\s*\(([\s\S]*?)\)\s*VALUES\s*\(([\s\S]*?)\)[\s\S]*?)`\)\.bind\(/g;
+    let match: RegExpExecArray | null;
+    let count = 0;
+    while ((match = regex.exec(src)) !== null) {
+      count++;
+      const cols = match[2].split(",").map((c) => c.trim()).filter(Boolean);
+      const valsRaw = match[3].trim();
+      const vals: string[] = [];
+      let cur = "";
+      let inStr = false;
+      for (let i = 0; i < valsRaw.length; i++) {
+        const ch = valsRaw[i];
+        if (ch === "'" && valsRaw[i - 1] !== "\\") inStr = !inStr;
+        if (ch === "," && !inStr) {
+          if (cur.trim()) vals.push(cur.trim());
+          cur = "";
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) vals.push(cur.trim());
+
+      const placeholderCount = vals.filter((v) => v === "?").length;
+
+      // Scan .bind(...) with balanced parentheses
+      let idx = regex.lastIndex;
+      let depth = 1;
+      let bindInStr: string | null = null;
+      let bindArgs = 0;
+      let sawContent = false;
+      while (idx < src.length && depth > 0) {
+        const ch = src[idx];
+        if (bindInStr) {
+          if (ch === bindInStr && src[idx - 1] !== "\\") bindInStr = null;
+          idx++;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+          bindInStr = ch;
+          sawContent = true;
+        } else if (ch === "(" || ch === "[" || ch === "{") {
+          depth++;
+          sawContent = true;
+        } else if (ch === ")" || ch === "]" || ch === "}") {
+          depth--;
+        } else if (ch === "," && depth === 1) {
+          bindArgs++;
+        } else if (!/\s/.test(ch)) {
+          sawContent = true;
+        }
+        idx++;
+      }
+      if (sawContent) bindArgs++;
+
+      assert.equal(
+        cols.length,
+        vals.length,
+        `${filePath}: INSERT INTO apps column count (${cols.length}) != VALUES count (${vals.length})`
+      );
+      assert.equal(
+        placeholderCount,
+        bindArgs,
+        `${filePath}: INSERT INTO apps ? placeholder count (${placeholderCount}) != .bind() arg count (${bindArgs})`
+      );
+    }
+    assert(count > 0, `Expected at least one parameterized INSERT INTO apps in ${filePath}`);
+  };
+  auditParameterizedInserts("worker.ts");
+  auditParameterizedInserts("d1SchemaInitializer.ts");
+
+  // Audit server.ts inline SQL INSERT INTO apps column counts == value counts
+  const serverSrc = fs.readFileSync(path.resolve("server.ts"), "utf-8");
+  const serverInsertHeaderRegex = /INSERT\s+INTO\s+apps\s*\(/g;
+  let sHeader: RegExpExecArray | null;
+  let serverInsertCount = 0;
+  const extractBalancedParens = (src: string, openIdx: number) => {
+    let depth = 1;
+    let i = openIdx;
+    let inStr: string | null = null;
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (inStr) {
+        if (ch === inStr && src[i - 1] !== "\\") inStr = null;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        inStr = ch;
+      } else if (ch === "(" || ch === "[" || ch === "{") {
+        depth++;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth--;
+      }
+      i++;
+    }
+    return { content: src.slice(openIdx, i - 1), endIdx: i };
+  };
+  const countTopLevelArgs = (raw: string) => {
+    let depth = 0;
+    let inStr: string | null = null;
+    let count = raw.trim() ? 1 : 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (inStr) {
+        if (ch === inStr && raw[i - 1] !== "\\") inStr = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        inStr = ch;
+      } else if (ch === "(" || ch === "[" || ch === "{") {
+        depth++;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth--;
+      } else if (ch === "," && depth === 0) {
+        count++;
+      }
+    }
+    return count;
+  };
+  while ((sHeader = serverInsertHeaderRegex.exec(serverSrc)) !== null) {
+    const colBlock = extractBalancedParens(serverSrc, serverInsertHeaderRegex.lastIndex);
+    const afterCols = serverSrc.slice(colBlock.endIdx);
+    const valMatch = afterCols.match(/^\s*VALUES\s*\(/i);
+    if (!valMatch) continue;
+    serverInsertCount++;
+    const valStart = colBlock.endIdx + valMatch[0].length;
+    const valBlock = extractBalancedParens(serverSrc, valStart);
+    const colCount = colBlock.content.split(",").map((c) => c.trim()).filter(Boolean).length;
+    const valCount = countTopLevelArgs(valBlock.content);
+    assert.equal(
+      colCount,
+      valCount,
+      `server.ts: INSERT INTO apps column count (${colCount}) != value expressions (${valCount})`
+    );
+  }
+  assert(serverInsertCount >= 3, `Expected >=3 INSERT INTO apps statements in server.ts, found ${serverInsertCount}`);
+
+  // 19b. Live Worker tests backed by genuine SQLite (better-sqlite3) executing real SQL queries
+  const { default: BetterSqlite3 } = await import("better-sqlite3");
+  const { ensureD1DatabaseInitialized } = await import("./d1SchemaInitializer");
+  const realSqlite = new BetterSqlite3(":memory:");
+
+  const createD1Adapter = (sqliteDb: any) => {
+    const wrapStmt = (sql: string, boundArgs: any[] = []) => ({
+      bind(...args: any[]) {
+        return wrapStmt(sql, args);
+      },
+      async first(colName?: string) {
+        const stmt = sqliteDb.prepare(sql);
+        const row = stmt.get(...boundArgs);
+        if (!row) return null;
+        return colName ? row[colName] : row;
+      },
+      async all() {
+        const stmt = sqliteDb.prepare(sql);
+        const results = stmt.all(...boundArgs);
+        return { results, success: true };
+      },
+      async run() {
+        const stmt = sqliteDb.prepare(sql);
+        const info = stmt.run(...boundArgs);
+        return { success: true, meta: { changes: info.changes, last_row_id: info.lastInsertRowid } };
+      },
+    });
+
+    return {
+      prepare(sql: string) {
+        return wrapStmt(sql);
+      },
+      async exec(sql: string) {
+        sqliteDb.exec(sql);
+        return { count: 1, duration: 1 };
+      },
+      async batch(stmts: any[]) {
+        const out: any[] = [];
+        for (const s of stmts) {
+          out.push(await s.run());
+        }
+        return out;
+      },
+    };
+  };
+
+  const liveD1: any = createD1Adapter(realSqlite);
+  await ensureD1DatabaseInitialized(liveD1);
+
+  const devPerms = syncPermissionsToLegacy({
+    ...Object.fromEntries(ALL_PERMISSIONS.map((p) => [p.id, false])),
+    "apps.create": true,
+    "apps.edit_own": true,
+    "apps.upload_apk": true,
+  });
+
+  realSqlite
+    .prepare(
+      `INSERT INTO users (id, email, password_hash, role, display_name, permissions, admin_privileges, account_status, email_verified, is_premium, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)`
+    )
+    .run(
+      "user_super_owner",
+      PRIMARY_OWNER_EMAIL,
+      "hashed",
+      "super_admin",
+      "Tony GISTS Tv",
+      JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).permissions),
+      JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).adminPrivileges),
+      1,
+      isoSample,
+      isoSample
+    );
+
+  realSqlite
+    .prepare(
+      `INSERT INTO users (id, email, password_hash, role, display_name, permissions, admin_privileges, account_status, email_verified, is_premium, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)`
+    )
+    .run(
+      "user_dev_1",
+      "dev1@example.com",
+      "hashed",
+      "developer",
+      "Dev One",
+      JSON.stringify(devPerms.permissions),
+      JSON.stringify(devPerms.adminPrivileges),
+      0,
+      isoSample,
+      isoSample
+    );
+
+  const liveR2Store = new Map<string, { body: string; contentType: string }>();
+  let failMetadataBackup = false;
+  const liveR2Bucket: any = {
+    async put(key: string, value: any, opts?: any) {
+      if (failMetadataBackup && key.endsWith("metadata.json")) {
+        throw new Error("Simulated R2 metadata backup transient outage");
+      }
+      const text = typeof value === "string" ? value : new TextDecoder().decode(value);
+      liveR2Store.set(key, {
+        body: text,
+        contentType: opts?.httpMetadata?.contentType || "application/octet-stream",
+      });
+      return { key };
+    },
+    async get(key: string) {
+      const item = liveR2Store.get(key);
+      if (!item) return null;
+      return {
+        key,
+        size: item.body.length,
+        httpMetadata: { contentType: item.contentType },
+        async json() {
+          return JSON.parse(item.body);
+        },
+        async text() {
+          return item.body;
+        },
+        async arrayBuffer() {
+          return new TextEncoder().encode(item.body).buffer;
+        },
+      };
+    },
+    async head(key: string) {
+      const item = liveR2Store.get(key);
+      if (!item) return null;
+      return {
+        key,
+        size: item.body.length,
+        httpMetadata: { contentType: item.contentType },
+      };
+    },
+    async list(opts?: { prefix?: string }) {
+      const prefix = opts?.prefix || "";
+      return {
+        objects: Array.from(liveR2Store.entries())
+          .filter(([k]) => k.startsWith(prefix))
+          .map(([k, v]) => ({ key: k, size: v.body.length, uploaded: new Date() })),
+        truncated: false,
+      };
+    },
+    async delete(key: string) {
+      liveR2Store.delete(key);
+    },
+  };
+
+  const liveEnv: any = {
+    DB: liveD1,
+    APPS_BUCKET: liveR2Bucket,
+    R2_PUBLIC_URL: "https://download.tonygists.name.ng",
+  };
+
+  // Case 1: Save new app WITHOUT APK
+  const noApkSaveRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "no-apk-tool",
+        name: "No APK Utility",
+        packageName: "com.tonygists.noapktool",
+        version: "1.0.0",
+        versionCode: 1,
+        shortDescription: "Metadata-only app listing",
+        description: "Saved cleanly without an APK binary attached.",
+        screenshots: ["https://download.tonygists.name.ng/apps/no-apk-tool/sc1.png"],
+        icon: "https://download.tonygists.name.ng/apps/no-apk-tool/icon.png",
+        category: "Utilities",
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(noApkSaveRes.status, 200, "New app without APK must return HTTP 200");
+  const noApkJson: any = await noApkSaveRes.json();
+  assert.equal(noApkJson.success, true);
+  assert.equal(noApkJson.verifiedInD1, true);
+  assert.equal(noApkJson.app?.id, "no-apk-tool");
+  assert.equal(noApkJson.app?.screenshots?.length, 1);
+
+  // Case 2: Developer (apps.create + apps.edit_own + apps.upload_apk, NO apps.publish) uploads icon + 2 screenshots + APK then saves app
+  liveR2Store.set("apps/dev-notes/icon/icon.png", { body: "PNG_ICON", contentType: "image/png" });
+  liveR2Store.set("apps/dev-notes/screenshots/sc1.png", { body: "PNG_SC1", contentType: "image/png" });
+  liveR2Store.set("apps/dev-notes/screenshots/sc2.png", { body: "PNG_SC2", contentType: "image/png" });
+  liveR2Store.set("apps/dev-notes/apk/1/devnotes.apk", { body: "APK_V1_BYTES", contentType: "application/vnd.android.package-archive" });
+
+  for (const verifyBody of [
+    { appId: "dev-notes", key: "apps/dev-notes/icon/icon.png", fileType: "icon" },
+    { appId: "dev-notes", key: "apps/dev-notes/screenshots/sc1.png", fileType: "screenshot", slotIndex: 0 },
+    { appId: "dev-notes", key: "apps/dev-notes/screenshots/sc2.png", fileType: "screenshot", slotIndex: 1 },
+    { appId: "dev-notes", key: "apps/dev-notes/apk/1/devnotes.apk", fileType: "apk", versionName: "1.0.0", versionCode: 1, sha256: "sha_v1" },
+  ]) {
+    const vRes = await worker.fetch(
+      new Request("https://tonygists.test/api/admin/r2/verify-and-save", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_dev_1",
+        },
+        body: JSON.stringify(verifyBody),
+      }),
+      liveEnv
+    );
+    assert.equal(vRes.status, 200, `verify-and-save for ${verifyBody.fileType} must succeed for developer`);
+  }
+
+  const devSaveRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_dev_1",
+      },
+      body: JSON.stringify({
+        id: "dev-notes",
+        name: "Dev Notes",
+        packageName: "com.dev.notes",
+        version: "1.0.0",
+        versionCode: 1,
+        shortDescription: "Developer created app",
+        description: "Full description for Dev Notes",
+        icon: "https://download.tonygists.name.ng/apps/dev-notes/icon/icon.png",
+        iconUrl: "https://download.tonygists.name.ng/apps/dev-notes/icon/icon.png",
+        screenshots: [
+          "https://download.tonygists.name.ng/apps/dev-notes/screenshots/sc1.png",
+          "https://download.tonygists.name.ng/apps/dev-notes/screenshots/sc2.png",
+        ],
+        apkObjectKey: "apps/dev-notes/apk/1/devnotes.apk",
+        apkStoragePath: "apps/dev-notes/apk/1/devnotes.apk",
+        apkSha256: "sha_v1",
+        published: true,
+        status: "published",
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(devSaveRes.status, 200, "Developer POST /api/apps after R2 stub creation must succeed (not 403)");
+  const devSaveJson: any = await devSaveRes.json();
+  assert.equal(devSaveJson.success, true);
+  assert.equal(devSaveJson.app?.status, "unpublished", "Developer without apps.publish must remain unpublished");
+  assert.equal(devSaveJson.app?.published, false);
+  assert.equal(devSaveJson.app?.creatorId, "user_dev_1");
+  assert.equal(devSaveJson.app?.screenshots?.length, 2);
+
+  // Case 3: Super Admin saves app with APK + 3 screenshots, updates metadata, replaces APK, retries without duplicate rows
+  liveR2Store.set("apps/super-cam/apk/1/cam-v1.apk", { body: "CAM_APK_V1", contentType: "application/vnd.android.package-archive" });
+  liveR2Store.set("apps/super-cam/apk/2/cam-v2.apk", { body: "CAM_APK_V2_LARGER", contentType: "application/vnd.android.package-archive" });
+
+  const superCreateRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "super-cam",
+        name: "Super Cam",
+        packageName: "com.tonygists.supercam",
+        version: "1.0.0",
+        versionCode: 1,
+        shortDescription: "Pro camera",
+        description: "Initial v1 description",
+        screenshots: [
+          "https://download.tonygists.name.ng/apps/super-cam/s1.png",
+          "https://download.tonygists.name.ng/apps/super-cam/s2.png",
+          "https://download.tonygists.name.ng/apps/super-cam/s3.png",
+        ],
+        apkObjectKey: "apps/super-cam/apk/1/cam-v1.apk",
+        apkStoragePath: "apps/super-cam/apk/1/cam-v1.apk",
+        fileSizeBytes: 10,
+        apkSha256: "cam_sha_1",
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(superCreateRes.status, 200);
+  const superCreateJson: any = await superCreateRes.json();
+  assert.equal(superCreateJson.app?.screenshots?.length, 3);
+  assert.equal(superCreateJson.app?.status, "published");
+
+  // Case 4: Update existing app metadata without changing APK -> APK & version preserved
+  const metaUpdateRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "super-cam",
+        name: "Super Cam Pro",
+        packageName: "com.tonygists.supercam",
+        description: "Updated metadata description",
+        screenshots: [
+          "https://download.tonygists.name.ng/apps/super-cam/s1.png",
+          "https://download.tonygists.name.ng/apps/super-cam/s2.png",
+          "https://download.tonygists.name.ng/apps/super-cam/s3.png",
+        ],
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(metaUpdateRes.status, 200);
+  const metaUpdateJson: any = await metaUpdateRes.json();
+  assert.equal(metaUpdateJson.app?.name, "Super Cam Pro");
+  assert.equal(metaUpdateJson.app?.apkObjectKey, "apps/super-cam/apk/1/cam-v1.apk");
+  assert.equal(metaUpdateJson.app?.versionCode, 1);
+
+  // Case 5: Replace APK binary (v2.0.0, versionCode 2) -> preserves v1 in releaseItems & switches active key
+  const replaceApkRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "super-cam",
+        name: "Super Cam Pro",
+        packageName: "com.tonygists.supercam",
+        version: "2.0.0",
+        versionCode: 2,
+        apkObjectKey: "apps/super-cam/apk/2/cam-v2.apk",
+        apkStoragePath: "apps/super-cam/apk/2/cam-v2.apk",
+        fileSizeBytes: 17,
+        apkSha256: "cam_sha_2",
+        changelog: "Upgraded to v2",
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(replaceApkRes.status, 200);
+  const replaceApkJson: any = await replaceApkRes.json();
+  assert.equal(replaceApkJson.app?.version, "2.0.0");
+  assert.equal(replaceApkJson.app?.versionCode, 2);
+  assert.equal(replaceApkJson.app?.apkObjectKey, "apps/super-cam/apk/2/cam-v2.apk");
+  assert.equal(replaceApkJson.app?.releaseItems?.length, 2, "Release history must preserve both v1 and v2");
+
+  // Case 6: Retry save does not create duplicate records & persists across GET /api/apps
+  const countBeforeRetry = (realSqlite.prepare("SELECT COUNT(*) as cnt FROM apps").get() as any).cnt;
+  const retryRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "super-cam",
+        name: "Super Cam Pro",
+        packageName: "com.tonygists.supercam",
+        version: "2.0.0",
+        versionCode: 2,
+        apkObjectKey: "apps/super-cam/apk/2/cam-v2.apk",
+        apkStoragePath: "apps/super-cam/apk/2/cam-v2.apk",
+      }),
+    }),
+    liveEnv
+  );
+  assert.equal(retryRes.status, 200);
+  const countAfterRetry = (realSqlite.prepare("SELECT COUNT(*) as cnt FROM apps").get() as any).cnt;
+  assert.equal(countAfterRetry, countBeforeRetry, "Retrying save must never insert duplicate app records");
+
+  // Case 7: Secondary R2 metadata backup failure still reports primary D1 save success with secondaryWarnings
+  failMetadataBackup = true;
+  const secFailRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer user_super_owner",
+      },
+      body: JSON.stringify({
+        id: "super-cam",
+        name: "Super Cam Pro",
+        packageName: "com.tonygists.supercam",
+        shortDescription: "Updated with R2 backup temporarily offline",
+      }),
+    }),
+    liveEnv
+  );
+  failMetadataBackup = false;
+  assert.equal(secFailRes.status, 200, "Secondary R2 backup failure must not cause false 500 failure when D1 write succeeded");
+  const secFailJson: any = await secFailRes.json();
+  assert.equal(secFailJson.success, true);
+  assert.equal(secFailJson.verifiedInD1, true);
+  assert.equal(secFailJson.verifiedInR2, false);
+  assert(Array.isArray(secFailJson.secondaryWarnings) && secFailJson.secondaryWarnings.length > 0, "Secondary failure must be accurately reported in secondaryWarnings");
+
+  // Case 8: Persistence check via GET /api/apps (all 3 apps persisted, updated metadata intact)
+  const listRes = await worker.fetch(
+    new Request("https://tonygists.test/api/apps?includeUnpublished=true", {
+      method: "GET",
+      headers: { Authorization: "Bearer user_super_owner" },
+    }),
+    liveEnv
+  );
+  assert.equal(listRes.status, 200);
+  const listJson: any = await listRes.json();
+  const appsList: any[] = Array.isArray(listJson) ? listJson : (listJson.apps || []);
+  const persistedSuperCam = appsList.find((a: any) => a.id === "super-cam");
+  assert(persistedSuperCam, "Saved app must persist across GET /api/apps");
+  assert.equal(persistedSuperCam.shortDescription, "Updated with R2 backup temporarily offline");
+  assert.equal(persistedSuperCam.screenshots?.length, 3);
+  assert.equal(persistedSuperCam.apkObjectKey, "apps/super-cam/apk/2/cam-v2.apk");
+  realSqlite.close();
+  console.log("  ✓ Static SQL parity, no-APK save, developer R2 stub ownership, multi-screenshot upload, APK replacement, retry dedup, and secondary warning isolation verified.");
+
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");
   console.log("==========================================");

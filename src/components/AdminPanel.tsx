@@ -1010,8 +1010,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [forceUpdateLastUpdated, setForceUpdateLastUpdated] = useState(false);
   const [detectedLastUpdated, setDetectedLastUpdated] = useState<string | null>(null);
 
-  // Explicit Real-Time Action Statuses
+  // Explicit Real-Time Action Statuses & R2 upload deduplication cache for save retries
   const [actionStatus, setActionStatus] = useState<"saving" | "uploading" | "saved" | "save_failed" | "deleting" | "deleted" | "duplicate_detected" | null>(null);
+  const uploadedAssetCacheRef = useRef<Map<string, any>>(new Map());
   const [isFormDirty, setIsFormDirty] = useState(false);
   const [duplicateModal, setDuplicateModal] = useState<{
     isOpen: boolean;
@@ -2367,10 +2368,12 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setPromoBannerFileName(null);
     setUploadProgress({ apk: 0, icon: 0, screenshots: 0, banner: 0 });
     setPublishedAppLink(null);
+    uploadedAssetCacheRef.current.clear();
 
     setIsEditing(true);
     setEditingAppId(target.id);
     setIsFormDirty(false);
+    setActionStatus(null);
     setActiveTab("add-app");
     setSuccessMsg(null);
     setErrorMsg(null);
@@ -2500,6 +2503,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setPromoBannerFileName(null);
     setUploadProgress({ apk: 0, icon: 0, screenshots: 0, banner: 0 });
     setPublishedAppLink(null);
+    uploadedAssetCacheRef.current.clear();
 
     setIsEditing(false);
     setEditingAppId(null);
@@ -3389,28 +3393,42 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setR2DetailedProgress(null);
 
 
+    let savedInDb = false;
     try {
       const existingApp = targetExistingApp || (isEditing ? apps.find(a => a.id === editingAppId || a.id === cleanAppId) : null);
       const oldIconKey = (isEditing && existingApp) ? (existingApp.iconStoragePath || existingApp.iconObjectKey || extractR2KeyFromInput(existingApp.icon) || extractR2KeyFromInput(existingApp.iconUrl)) : "";
       const oldPromoBannerKey = (isEditing && existingApp) ? (existingApp.promoBannerStoragePath || extractR2KeyFromInput(existingApp.promoBanner)) : "";
       const oldFeatureGraphicKey = (isEditing && existingApp) ? (existingApp.featureGraphicStoragePath || extractR2KeyFromInput(existingApp.featureGraphic)) : "";
-      const oldApkKey = (isEditing && existingApp) ? (existingApp.apkObjectKey || existingApp.apkStoragePath || extractR2KeyFromInput(existingApp.apkUrl)) : "";
       const oldScreenshotsList = (isEditing && existingApp && Array.isArray(existingApp.screenshots)) ? [...existingApp.screenshots] : [];
 
-      // 1. Upload Icon if a file is attached
+      const buildAssetSig = (file: File, fileType: string, slotKey: string = "") =>
+        `${cleanAppId}|${fileType}|${slotKey}|${file.name}|${file.size}|${file.lastModified}`;
+
+      // 1. Upload Icon if a file is attached (reusing cached result on DB save retry)
       let newUploadedIconUrl = "";
       let newUploadedIconStoragePath = "";
       if (iconFile) {
-        setUploadProgress(p => ({ ...p, icon: 10 }));
-        const res = await uploadFileDirectToR2(iconFile, {
-          appId: cleanAppId,
-          fileType: "icon",
-          fileName: iconFile.name,
-          onProgress: (p) => setUploadProgress(prev => ({ ...prev, icon: p.percentage }))
-        });
-        newUploadedIconUrl = res.url;
-        newUploadedIconStoragePath = res.key;
-        setUploadProgress(p => ({ ...p, icon: 100 }));
+        const iconSig = buildAssetSig(iconFile, "icon");
+        const cachedIcon = uploadedAssetCacheRef.current.get(iconSig);
+        if (cachedIcon?.url) {
+          newUploadedIconUrl = cachedIcon.url;
+          newUploadedIconStoragePath = cachedIcon.key || "";
+          setUploadProgress(p => ({ ...p, icon: 100 }));
+        } else {
+          setUploadProgress(p => ({ ...p, icon: 10 }));
+          const res = await uploadFileDirectToR2(iconFile, {
+            appId: cleanAppId,
+            fileType: "icon",
+            fileName: iconFile.name,
+            onProgress: (p) => setUploadProgress(prev => ({ ...prev, icon: p.percentage }))
+          });
+          newUploadedIconUrl = res.url;
+          newUploadedIconStoragePath = res.key;
+          if (res.url) {
+            uploadedAssetCacheRef.current.set(iconSig, res);
+          }
+          setUploadProgress(p => ({ ...p, icon: 100 }));
+        }
       } else {
         setUploadProgress(p => ({ ...p, icon: 100 }));
       }
@@ -3421,26 +3439,35 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         existingApp?.icon ||
         "";
 
-      // 2. Upload Screenshots if files are attached
-      let newUploadedScreenshotUrls: string[] = [];
+      // 2. Upload Screenshots if files are attached (reusing cached results on retry)
+      const newUploadedScreenshotUrls: string[] = [];
       if (screenshotFiles.length > 0) {
         setUploadProgress(p => ({ ...p, screenshots: 5 }));
         const baseSlot = screenshotsList.length;
         for (let i = 0; i < screenshotFiles.length; i++) {
           const file = screenshotFiles[i];
           const slotNum = baseSlot + i + 1;
-          const res = await uploadFileDirectToR2(file, {
-            appId: cleanAppId,
-            fileType: "screenshot",
-            slotIndex: slotNum,
-            fileName: file.name,
-            onProgress: (p) => {
-              const totalProg = Math.round(((i / screenshotFiles.length) * 100) + (p.percentage / screenshotFiles.length));
-              setUploadProgress(prev => ({ ...prev, screenshots: totalProg }));
+          const scSig = buildAssetSig(file, "screenshot", String(slotNum));
+          const cachedSc = uploadedAssetCacheRef.current.get(scSig);
+          if (cachedSc?.url) {
+            newUploadedScreenshotUrls.push(cachedSc.url);
+            const totalProg = Math.round(((i + 1) / screenshotFiles.length) * 100);
+            setUploadProgress(prev => ({ ...prev, screenshots: totalProg }));
+          } else {
+            const res = await uploadFileDirectToR2(file, {
+              appId: cleanAppId,
+              fileType: "screenshot",
+              slotIndex: slotNum,
+              fileName: file.name,
+              onProgress: (p) => {
+                const totalProg = Math.round(((i / screenshotFiles.length) * 100) + (p.percentage / screenshotFiles.length));
+                setUploadProgress(prev => ({ ...prev, screenshots: totalProg }));
+              }
+            });
+            if (res.url) {
+              uploadedAssetCacheRef.current.set(scSig, res);
+              newUploadedScreenshotUrls.push(res.url);
             }
-          });
-          if (res.url) {
-            newUploadedScreenshotUrls.push(res.url);
           }
         }
         setUploadProgress(p => ({ ...p, screenshots: 100 }));
@@ -3470,20 +3497,31 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         throw new Error("Please provide at least 1 valid screenshot URL or image file.");
       }
 
-      // 3. Upload Promo Banner if a file is attached
+      // 3. Upload Promo Banner if a file is attached (reusing cached result on retry)
       let newUploadedBannerUrl = "";
       let newUploadedBannerStoragePath = "";
       if (promoBannerFile) {
-        setUploadProgress(p => ({ ...p, banner: 10 }));
-        const res = await uploadFileDirectToR2(promoBannerFile, {
-          appId: cleanAppId,
-          fileType: "banner",
-          fileName: promoBannerFile.name,
-          onProgress: (p) => setUploadProgress(prev => ({ ...prev, banner: p.percentage }))
-        });
-        newUploadedBannerUrl = res.url;
-        newUploadedBannerStoragePath = res.key;
-        setUploadProgress(p => ({ ...p, banner: 100 }));
+        const bannerSig = buildAssetSig(promoBannerFile, "banner");
+        const cachedBanner = uploadedAssetCacheRef.current.get(bannerSig);
+        if (cachedBanner?.url) {
+          newUploadedBannerUrl = cachedBanner.url;
+          newUploadedBannerStoragePath = cachedBanner.key || "";
+          setUploadProgress(p => ({ ...p, banner: 100 }));
+        } else {
+          setUploadProgress(p => ({ ...p, banner: 10 }));
+          const res = await uploadFileDirectToR2(promoBannerFile, {
+            appId: cleanAppId,
+            fileType: "banner",
+            fileName: promoBannerFile.name,
+            onProgress: (p) => setUploadProgress(prev => ({ ...prev, banner: p.percentage }))
+          });
+          newUploadedBannerUrl = res.url;
+          newUploadedBannerStoragePath = res.key;
+          if (res.url) {
+            uploadedAssetCacheRef.current.set(bannerSig, res);
+          }
+          setUploadProgress(p => ({ ...p, banner: 100 }));
+        }
       } else {
         setUploadProgress(p => ({ ...p, banner: 100 }));
       }
@@ -3513,13 +3551,24 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       let newUploadedApkUrl = "";
       let newUploadedApkStoragePath = "";
       if (apkFile && storageType !== "r2") {
-        setUploadProgress(p => ({ ...p, apk: 5 }));
-        const path = `apps/${cleanAppId}/apk/${apkFile.name}`;
-        newUploadedApkUrl = await uploadFileToStorage(path, apkFile, (prog) => {
-          setUploadProgress(p => ({ ...p, apk: Math.round(prog) }));
-        });
-        newUploadedApkStoragePath = path;
-        setUploadProgress(p => ({ ...p, apk: 100 }));
+        const localApkSig = buildAssetSig(apkFile, "apk-local", String(effectiveVersionCode));
+        const cachedLocalApk = uploadedAssetCacheRef.current.get(localApkSig);
+        if (cachedLocalApk?.url) {
+          newUploadedApkUrl = cachedLocalApk.url;
+          newUploadedApkStoragePath = cachedLocalApk.key || "";
+          setUploadProgress(p => ({ ...p, apk: 100 }));
+        } else {
+          setUploadProgress(p => ({ ...p, apk: 5 }));
+          const path = `apps/${cleanAppId}/apk/${apkFile.name}`;
+          newUploadedApkUrl = await uploadFileToStorage(path, apkFile, (prog) => {
+            setUploadProgress(p => ({ ...p, apk: Math.round(prog) }));
+          });
+          newUploadedApkStoragePath = path;
+          if (newUploadedApkUrl) {
+            uploadedAssetCacheRef.current.set(localApkSig, { url: newUploadedApkUrl, key: path });
+          }
+          setUploadProgress(p => ({ ...p, apk: 100 }));
+        }
       } else if (!apkFile) {
         setUploadProgress(p => ({ ...p, apk: 100 }));
       }
@@ -3542,7 +3591,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         ? dataSafetyText.split("\n").map(d => d.trim())
         : ["No user data collected", "Encrypted transit"];
 
-      // 4. STEP 1: CREATE / REGISTER APP METADATA IN DATABASE FIRST
+      // 4. STEP 1: PREPARE APP METADATA RECORD
       const newApp: AppDetails = {
         id: cleanAppId,
         name: appName.trim(),
@@ -3586,7 +3635,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         initialReleaseDate: existingApp?.initialReleaseDate || (existingApp ? getInitialReleaseDate(existingApp) : new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })),
         releaseItems: existingApp?.releaseItems || [],
         isFeatured: isFeatured,
-        
+
         // Store-specific APK & Storage fields
         packageName: cleanPackageName,
         isWebApk,
@@ -3607,38 +3656,44 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       newApp.storageType = storageType;
       newApp.forceUpdateLastUpdated = forceUpdateLastUpdated;
 
-      // 5. STEP 2: DIRECT BROWSER-TO-CLOUDFLARE R2 UPLOAD FOR APK
+      // 5. STEP 2: DIRECT BROWSER-TO-CLOUDFLARE R2 UPLOAD FOR APK (reusing cached upload on DB save retry)
       if (storageType === "r2" && apkFile) {
         setIsProcessingApk(true);
         setActionStatus("uploading");
         try {
-          const directRes = await uploadFileDirectToR2(apkFile, {
-            appId: cleanAppId,
-            fileType: "apk",
-            fileName: apkFileName || apkFile.name,
-            versionName: version.trim() || "1.0.0",
-            versionCode: effectiveVersionCode,
-            packageName: cleanPackageName,
-            onProgress: (p) => {
-              setR2DetailedProgress(p);
-              setUploadProgress(prev => ({ ...prev, apk: p.percentage }));
+          const apkSig = buildAssetSig(apkFile, "apk", String(effectiveVersionCode));
+          let directRes = uploadedAssetCacheRef.current.get(apkSig);
+          if (directRes?.success && directRes?.key) {
+            setUploadProgress(prev => ({ ...prev, apk: 100 }));
+          } else {
+            directRes = await uploadFileDirectToR2(apkFile, {
+              appId: cleanAppId,
+              fileType: "apk",
+              fileName: apkFileName || apkFile.name,
+              versionName: version.trim() || "1.0.0",
+              versionCode: effectiveVersionCode,
+              packageName: cleanPackageName,
+              onProgress: (p) => {
+                setR2DetailedProgress(p);
+                setUploadProgress(prev => ({ ...prev, apk: p.percentage }));
+              }
+            });
+            if (directRes && directRes.success && directRes.key) {
+              uploadedAssetCacheRef.current.set(apkSig, directRes);
             }
-          });
+          }
 
           if (!directRes || !directRes.success || !directRes.key) {
             throw new Error(directRes?.message || "Direct Cloudflare R2 APK upload failed.");
           }
 
-          // 1 & 2: Capture actual URL, object key, byte size, sha256, and server-generated publication timestamp
           const returnedKey = directRes.key;
           const returnedUrl = `/api/apps/${cleanAppId}/download`;
           const returnedSize = directRes.size || apkFile.size;
           const returnedSha256 = directRes.sha256 || currentApkSha256 || "";
-          // Server-generated publication time
           const serverPublicationDate = directRes.lastUpdated || new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
           const serverPublicationIso = directRes.updatedAt || new Date().toISOString();
 
-          // 3 & 4: Update the app record with the new APK URL, object key, storage path, and server timestamp
           newApp.apkUrl = returnedUrl;
           newApp.apkStoragePath = returnedKey;
           newApp.apkObjectKey = returnedKey;
@@ -3652,7 +3707,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           newApp.lastUpdated = serverPublicationDate;
           newApp.updatedAt = serverPublicationIso;
 
-          // Construct new release item referencing the newly uploaded APK
           const newReleaseItem: AppReleaseItem = {
             id: `v-${newApp.versionCode}-${cleanAppId}-${Date.now()}`,
             appId: cleanAppId,
@@ -3669,7 +3723,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
             changelog: changelog.trim() || "• Official store update.\n• Performance optimizations and latest security patches."
           };
 
-          // Filter out existing releases with this same versionCode to prevent stale duplicates, and prepend new release
           const existingReleases = (existingApp?.releaseItems || []).filter((r: any) => Number(r.versionCode) !== Number(newApp.versionCode));
           newApp.releaseItems = [newReleaseItem, ...existingReleases];
         } catch (r2Err: any) {
@@ -3678,13 +3731,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           setErrorMsg(`Direct Cloudflare R2 APK upload failed: ${r2Err.message}. The app record was not updated and previous release was preserved.`);
           setIsProcessingApk(false);
           setIsPublishing(false);
-          await loadData();
           return;
         } finally {
           setIsProcessingApk(false);
         }
       } else if (!apkFile && isEditing && existingApp) {
-        // Preserving existing APK if no new file uploaded
         newApp.apkUrl = existingApp.apkUrl || "";
         newApp.apkStoragePath = existingApp.apkStoragePath || "";
         newApp.apkObjectKey = existingApp.apkObjectKey || existingApp.apkStoragePath || "";
@@ -3697,27 +3748,34 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         newApp.updatedAt = new Date().toISOString();
       }
 
-      // 5 & 6: Register the app record in database and ensure upload is not marked successful until database update succeeds
+      // 6. STEP 3: SAVE AUTHORITATIVE RECORD TO DATABASE
       setActionStatus("saving");
+      let saveRes: any = null;
       try {
-        await addOrUpdateApp(newApp);
-
-        const appUrlLink = `${window.location.origin}/?app=${newApp.id}`;
-        setPublishedAppLink(appUrlLink);
-        setActionStatus("saved");
-        setIsFormDirty(false);
-        setSuccessMsg("App saved permanently.");
+        saveRes = await addOrUpdateApp(newApp);
+        savedInDb = true;
       } catch (saveErr: any) {
         console.error("Database save failed:", saveErr);
         setActionStatus("save_failed");
-        setErrorMsg(`Failed to save updated app record to database: ${saveErr?.message || String(saveErr)}. Previous working release preserved.`);
+        setErrorMsg(`Failed to save application record to database: ${saveErr?.message || String(saveErr)}.`);
         setIsPublishing(false);
-        await loadData();
         return;
       }
 
+      // Primary DB save succeeded: clear retry cache and confirm success immediately
+      uploadedAssetCacheRef.current.clear();
+      const appUrlLink = `${window.location.origin}/?app=${newApp.id}`;
+      setPublishedAppLink(appUrlLink);
+      setActionStatus("saved");
+      setIsFormDirty(false);
+      const secWarnings: string[] = Array.isArray(saveRes?.secondaryWarnings) ? saveRes.secondaryWarnings : [];
+      setSuccessMsg(
+        secWarnings.length > 0
+          ? `Application saved successfully. Secondary sync note: ${secWarnings.join("; ")}`
+          : "Application saved successfully."
+      );
 
-      // 6. Delete old replaced R2 objects if successful
+      // 7. SECONDARY OPERATIONS (non-fatal cleanup & UI state refresh — never revert saved status)
       if (isEditing && existingApp) {
         try {
           const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
@@ -3736,27 +3794,21 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
             }
           };
 
-          // Old Icon
           const currentFinalIconKey = newUploadedIconStoragePath || extractR2KeyFromInput(finalIconUrl);
           if (oldIconKey && currentFinalIconKey && oldIconKey !== currentFinalIconKey) {
             await callDeleteR2("icon", oldIconKey);
           }
 
-          // Old Promo Banner
           const currentFinalBannerKey = newUploadedBannerStoragePath || extractR2KeyFromInput(finalPromoBannerUrl);
           if (oldPromoBannerKey && currentFinalBannerKey && oldPromoBannerKey !== currentFinalBannerKey) {
             await callDeleteR2("banner", oldPromoBannerKey);
           }
 
-          // Old Feature Graphic
           const currentFinalFeatureKey = extractR2KeyFromInput(finalFeatureGraphicUrl);
           if (oldFeatureGraphicKey && currentFinalFeatureKey && oldFeatureGraphicKey !== currentFinalFeatureKey && oldFeatureGraphicKey !== oldPromoBannerKey) {
             await callDeleteR2("featureGraphic", oldFeatureGraphicKey);
           }
 
-          // Preserve previous APK binaries in Cloudflare R2 to maintain full release history integrity
-
-          // Old Screenshots: delete any screenshot no longer present in finalScreenshotUrls
           for (const oldSc of oldScreenshotsList) {
             const oldScKey = extractR2KeyFromInput(oldSc);
             if (oldScKey && !finalScreenshotUrls.some(s => s === oldSc || extractR2KeyFromInput(s) === oldScKey)) {
@@ -3767,8 +3819,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           console.warn("[R2 Replacement Cleanup Error]", cleanupErr);
         }
       }
-      
-      // Clear app form elements & reset edit state (but keep publishedAppLink visible)
+
+      // Clear app form elements & reset edit state (but keep publishedAppLink & saved status visible)
       setIsEditing(false);
       setEditingAppId(null);
       setGoogleDriveFileId("");
@@ -3791,7 +3843,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         console.warn("loadData error:", e);
       }
 
-      // Reload app from database to ensure fresh state
       try {
         const reloadedApps = await getApps(true, true);
         const verifiedApp = reloadedApps.find(a => a.id === cleanAppId);
@@ -3801,13 +3852,14 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       } catch (e) {
         console.warn("Reload apps error:", e);
       }
-      
-      // Redirect to the Published Apps page
+
       setActiveTab("apps-manager");
     } catch (err: any) {
       console.error("Failed to save app:", err);
-      setActionStatus("save_failed");
-      setErrorMsg("Save failed. Your information was not saved: " + (err?.message || "Verify connection to Cloudflare R2 permanent storage."));
+      if (!savedInDb) {
+        setActionStatus("save_failed");
+        setErrorMsg(err?.message || "Save failed. Verify connection to Cloudflare R2 and database.");
+      }
     } finally {
       setIsPublishing(false);
     }
@@ -4049,13 +4101,13 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       {actionStatus === "saved" && (
         <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/40 rounded-2xl flex items-center gap-2.5 text-xs font-bold" id="admin-saved-status">
           <CheckCircle className="h-5 w-5 text-emerald-500 shrink-0" />
-          <span>App saved permanently. Complete App Store record verified in Cloudflare R2.</span>
+          <span>{successMsg || "Application saved successfully."}</span>
         </div>
       )}
       {actionStatus === "save_failed" && (
         <div className="p-4 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-900/40 rounded-2xl flex items-center gap-2.5 text-xs font-bold" id="admin-save-failed-status">
           <ShieldAlert className="h-5 w-5 text-rose-500 shrink-0" />
-          <span>Save failed. Your information was not saved.</span>
+          <span>{errorMsg || "Save failed. Your information was not saved."}</span>
         </div>
       )}
       {actionStatus === "deleting" && (

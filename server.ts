@@ -6876,234 +6876,232 @@ async function startServer() {
       const merged = mergeAndProtectApp(existing, cleanData);
 
       // Authoritative Save to Cloudflare D1 Database (Database: tonygists_db, ID: cad68148-e8f4-414b-b8d8-4734bdd6def0)
+      const cleanId = appData.id;
+      const nowIso = new Date().toISOString();
+      const serverFormattedDate = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+
+      const d1UpsertSql = `
+        INSERT INTO apps (
+          id, name, slug, package_name, version, version_code, short_description, description,
+          full_description, long_description, icon, icon_url, promo_banner, feature_graphic,
+          screenshots, key_features, release_items, permissions_required, data_safety,
+          developer, verified_developer, developer_email, contact_email, website_link,
+          privacy_policy, terms_conditions, apk_object_key, apk_storage_path, apk_url,
+          apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
+          last_updated, updated_at, created_at, initial_release_date, downloads_count,
+          average_rating, reviews_count, price, price_currency, is_free, is_featured,
+          published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
+        ) VALUES (
+          ${escapeSqlString(cleanId)},
+          ${escapeSqlString(merged.name || cleanId)},
+          ${escapeSqlString(merged.slug || cleanId)},
+          ${escapeSqlString(merged.packageName || "")},
+          ${escapeSqlString(merged.version || "1.0.0")},
+          ${Number(merged.versionCode || 1)},
+          ${escapeSqlString(merged.shortDescription || "")},
+          ${escapeSqlString(merged.description || "")},
+          ${escapeSqlString(merged.fullDescription || merged.description || "")},
+          ${escapeSqlString(merged.longDescription || merged.description || "")},
+          ${escapeSqlString(merged.icon || merged.iconUrl || "")},
+          ${escapeSqlString(merged.iconUrl || merged.icon || "")},
+          ${escapeSqlString(merged.promoBanner || "")},
+          ${escapeSqlString(merged.featureGraphic || "")},
+          ${escapeSqlString(JSON.stringify(Array.isArray(merged.screenshots) ? merged.screenshots : []))},
+          ${escapeSqlString(JSON.stringify(Array.isArray(merged.keyFeatures) ? merged.keyFeatures : []))},
+          ${escapeSqlString(JSON.stringify(Array.isArray(merged.releaseItems) ? merged.releaseItems : []))},
+          ${escapeSqlString(JSON.stringify(Array.isArray(merged.permissionsRequired) ? merged.permissionsRequired : []))},
+          ${escapeSqlString(JSON.stringify(Array.isArray(merged.dataSafety) ? merged.dataSafety : []))},
+          ${escapeSqlString(merged.developer || "Tonygists")},
+          ${merged.verifiedDeveloper ? 1 : 0},
+          ${escapeSqlString(merged.developerEmail || "")},
+          ${escapeSqlString(merged.contactEmail || "")},
+          ${escapeSqlString(merged.websiteLink || "")},
+          ${escapeSqlString(merged.privacyPolicy || "")},
+          ${escapeSqlString(merged.termsConditions || "")},
+          ${escapeSqlString(merged.apkObjectKey || "")},
+          ${escapeSqlString(merged.apkStoragePath || "")},
+          ${escapeSqlString(merged.apkUrl || `/api/apps/${cleanId}/download`)},
+          ${escapeSqlString(merged.apkSize || "25 MB")},
+          ${Number(merged.fileSizeBytes || 0)},
+          ${escapeSqlString(merged.apkSha256 || "")},
+          ${escapeSqlString(merged.apkMimeType || "application/vnd.android.package-archive")},
+          ${escapeSqlString(merged.storageType || "r2")},
+          ${escapeSqlString(merged.apkSource || "r2")},
+          ${escapeSqlString(merged.lastUpdated || serverFormattedDate)},
+          ${escapeSqlString(merged.updatedAt || nowIso)},
+          ${escapeSqlString(merged.createdAt || nowIso)},
+          ${escapeSqlString(merged.initialReleaseDate || serverFormattedDate)},
+          ${Number(merged.downloadsCount || 0)},
+          ${Number(merged.averageRating || 5.0)},
+          ${Number(merged.reviewsCount || 0)},
+          ${Number(merged.price || 0.0)},
+          ${escapeSqlString(merged.priceCurrency || "USD")},
+          ${merged.isFree !== false ? 1 : 0},
+          ${merged.isFeatured ? 1 : 0},
+          ${(merged.published === 1 || merged.published === true || merged.published === "1") ? 1 : 0},
+          ${escapeSqlString(merged.status || "published")},
+          ${escapeSqlString(merged.visibility || (merged.published === 1 || merged.published === true ? "public" : "private"))},
+          ${escapeSqlString(merged.category || "Utilities")},
+          ${escapeSqlString(merged.pricing || "free")},
+          ${escapeSqlString(merged.creatorId || "")},
+          ${escapeSqlString(merged.uploadedBy || "")},
+          ${escapeSqlString(merged.ownerId || "")},
+          ${escapeSqlString(String(merged.minAndroid || merged.min_android || "").trim() || "Android 8.0 (Oreo)")},
+          ${escapeSqlString(String(merged.targetAndroid || merged.target_android || "").trim() || "Android 14 (U)")}
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          slug = excluded.slug,
+          package_name = excluded.package_name,
+          version = excluded.version,
+          version_code = excluded.version_code,
+          short_description = excluded.short_description,
+          description = excluded.description,
+          full_description = excluded.full_description,
+          long_description = excluded.long_description,
+          icon = excluded.icon,
+          icon_url = excluded.icon_url,
+          promo_banner = excluded.promo_banner,
+          feature_graphic = excluded.feature_graphic,
+          screenshots = excluded.screenshots,
+          key_features = excluded.key_features,
+          release_items = excluded.release_items,
+          permissions_required = excluded.permissions_required,
+          data_safety = excluded.data_safety,
+          developer = excluded.developer,
+          verified_developer = excluded.verified_developer,
+          developer_email = excluded.developer_email,
+          contact_email = excluded.contact_email,
+          website_link = excluded.website_link,
+          privacy_policy = excluded.privacy_policy,
+          terms_conditions = excluded.terms_conditions,
+          apk_object_key = excluded.apk_object_key,
+          apk_storage_path = excluded.apk_storage_path,
+          apk_url = excluded.apk_url,
+          apk_file_size = excluded.apk_file_size,
+          file_size_bytes = excluded.file_size_bytes,
+          apk_sha256 = excluded.apk_sha256,
+          apk_mime_type = excluded.apk_mime_type,
+          storage_type = excluded.storage_type,
+          apk_source = excluded.apk_source,
+          last_updated = excluded.last_updated,
+          updated_at = excluded.updated_at,
+          initial_release_date = excluded.initial_release_date,
+          downloads_count = excluded.downloads_count,
+          average_rating = excluded.average_rating,
+          reviews_count = excluded.reviews_count,
+          price = excluded.price,
+          price_currency = excluded.price_currency,
+          is_free = excluded.is_free,
+          is_featured = excluded.is_featured,
+          published = excluded.published,
+          status = excluded.status,
+          visibility = excluded.visibility,
+          category = excluded.category,
+          pricing = excluded.pricing,
+          creator_id = excluded.creator_id,
+          uploaded_by = excluded.uploaded_by,
+          owner_id = excluded.owner_id,
+          min_android = excluded.min_android,
+          target_android = excluded.target_android;
+      `;
+
+      let verifiedD1Record: any = null;
       try {
-        const cleanId = appData.id;
-        const nowIso = new Date().toISOString();
-        const serverFormattedDate = new Date().toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
-
-        const d1UpsertSql = `
-          INSERT INTO apps (
-            id, name, slug, package_name, version, version_code, short_description, description,
-            full_description, long_description, icon, icon_url, promo_banner, feature_graphic,
-            screenshots, key_features, release_items, permissions_required, data_safety,
-            developer, verified_developer, developer_email, contact_email, website_link,
-            privacy_policy, terms_conditions, apk_object_key, apk_storage_path, apk_url,
-            apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
-            last_updated, updated_at, created_at, initial_release_date, downloads_count,
-            average_rating, reviews_count, price, price_currency, is_free, is_featured,
-            published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
-          ) VALUES (
-            ${escapeSqlString(cleanId)},
-            ${escapeSqlString(merged.name || cleanId)},
-            ${escapeSqlString(merged.slug || cleanId)},
-            ${escapeSqlString(merged.packageName || "")},
-            ${escapeSqlString(merged.version || "1.0.0")},
-            ${Number(merged.versionCode || 1)},
-            ${escapeSqlString(merged.shortDescription || "")},
-            ${escapeSqlString(merged.description || "")},
-            ${escapeSqlString(merged.fullDescription || merged.description || "")},
-            ${escapeSqlString(merged.longDescription || merged.description || "")},
-            ${escapeSqlString(merged.icon || merged.iconUrl || "")},
-            ${escapeSqlString(merged.iconUrl || merged.icon || "")},
-            ${escapeSqlString(merged.promoBanner || "")},
-            ${escapeSqlString(merged.featureGraphic || "")},
-            ${escapeSqlString(JSON.stringify(Array.isArray(merged.screenshots) ? merged.screenshots : []))},
-            ${escapeSqlString(JSON.stringify(Array.isArray(merged.keyFeatures) ? merged.keyFeatures : []))},
-            ${escapeSqlString(JSON.stringify(Array.isArray(merged.releaseItems) ? merged.releaseItems : []))},
-            ${escapeSqlString(JSON.stringify(Array.isArray(merged.permissionsRequired) ? merged.permissionsRequired : []))},
-            ${escapeSqlString(JSON.stringify(Array.isArray(merged.dataSafety) ? merged.dataSafety : []))},
-            ${escapeSqlString(merged.developer || "Tonygists")},
-            ${merged.verifiedDeveloper ? 1 : 0},
-            ${escapeSqlString(merged.developerEmail || "")},
-            ${escapeSqlString(merged.contactEmail || "")},
-            ${escapeSqlString(merged.websiteLink || "")},
-            ${escapeSqlString(merged.privacyPolicy || "")},
-            ${escapeSqlString(merged.termsConditions || "")},
-            ${escapeSqlString(merged.apkObjectKey || "")},
-            ${escapeSqlString(merged.apkStoragePath || "")},
-            ${escapeSqlString(merged.apkUrl || `/api/apps/${cleanId}/download`)},
-            ${escapeSqlString(merged.apkSize || "25 MB")},
-            ${Number(merged.fileSizeBytes || 0)},
-            ${escapeSqlString(merged.apkSha256 || "")},
-            ${escapeSqlString(merged.apkMimeType || "application/vnd.android.package-archive")},
-            ${escapeSqlString(merged.storageType || "r2")},
-            ${escapeSqlString(merged.apkSource || "r2")},
-            ${escapeSqlString(merged.lastUpdated || serverFormattedDate)},
-            ${escapeSqlString(merged.updatedAt || nowIso)},
-            ${escapeSqlString(merged.createdAt || nowIso)},
-            ${escapeSqlString(merged.initialReleaseDate || serverFormattedDate)},
-            ${Number(merged.downloadsCount || 0)},
-            ${Number(merged.averageRating || 5.0)},
-            ${Number(merged.reviewsCount || 0)},
-            ${Number(merged.price || 0.0)},
-            ${escapeSqlString(merged.priceCurrency || "USD")},
-            ${merged.isFree !== false ? 1 : 0},
-            ${merged.isFeatured ? 1 : 0},
-            ${(merged.published === 1 || merged.published === true || merged.published === "1") ? 1 : 0},
-            ${escapeSqlString(merged.status || "published")},
-            ${escapeSqlString(merged.visibility || (merged.published === 1 || merged.published === true ? "public" : "private"))},
-            ${escapeSqlString(merged.category || "Utilities")},
-            ${escapeSqlString(merged.pricing || "free")},
-            ${escapeSqlString(merged.creatorId || "")},
-            ${escapeSqlString(merged.uploadedBy || "")},
-            ${escapeSqlString(merged.ownerId || "")},
-            ${escapeSqlString(String(merged.minAndroid || merged.min_android || "").trim() || "Android 8.0 (Oreo)")},
-            ${escapeSqlString(String(merged.targetAndroid || merged.target_android || "").trim() || "Android 14 (U)")}
-          )
-          ON CONFLICT(id) DO UPDATE SET
-            name = excluded.name,
-            slug = excluded.slug,
-            package_name = excluded.package_name,
-            version = excluded.version,
-            version_code = excluded.version_code,
-            short_description = excluded.short_description,
-            description = excluded.description,
-            full_description = excluded.full_description,
-            long_description = excluded.long_description,
-            icon = excluded.icon,
-            icon_url = excluded.icon_url,
-            promo_banner = excluded.promo_banner,
-            feature_graphic = excluded.feature_graphic,
-            screenshots = excluded.screenshots,
-            key_features = excluded.key_features,
-            release_items = excluded.release_items,
-            permissions_required = excluded.permissions_required,
-            data_safety = excluded.data_safety,
-            developer = excluded.developer,
-            verified_developer = excluded.verified_developer,
-            developer_email = excluded.developer_email,
-            contact_email = excluded.contact_email,
-            website_link = excluded.website_link,
-            privacy_policy = excluded.privacy_policy,
-            terms_conditions = excluded.terms_conditions,
-            apk_object_key = excluded.apk_object_key,
-            apk_storage_path = excluded.apk_storage_path,
-            apk_url = excluded.apk_url,
-            apk_file_size = excluded.apk_file_size,
-            file_size_bytes = excluded.file_size_bytes,
-            apk_sha256 = excluded.apk_sha256,
-            apk_mime_type = excluded.apk_mime_type,
-            storage_type = excluded.storage_type,
-            apk_source = excluded.apk_source,
-            last_updated = excluded.last_updated,
-            updated_at = excluded.updated_at,
-            initial_release_date = excluded.initial_release_date,
-            downloads_count = excluded.downloads_count,
-            average_rating = excluded.average_rating,
-            reviews_count = excluded.reviews_count,
-            price = excluded.price,
-            price_currency = excluded.price_currency,
-            is_free = excluded.is_free,
-            is_featured = excluded.is_featured,
-            published = excluded.published,
-            status = excluded.status,
-            visibility = excluded.visibility,
-            category = excluded.category,
-            pricing = excluded.pricing,
-            creator_id = excluded.creator_id,
-            uploaded_by = excluded.uploaded_by,
-            owner_id = excluded.owner_id,
-            min_android = excluded.min_android,
-            target_android = excluded.target_android;
-        `;
-
-        // 1. Execute D1 write
+        // 1. Execute D1 write + clear deleted status
         await executeD1Sql(d1UpsertSql);
-
-        // 2. Clear any deleted status in D1
         await executeD1Sql(`DELETE FROM deleted_apps WHERE id = ${escapeSqlString(cleanId)}`).catch(() => {});
 
-        // 3. Strict verification: retrieve saved record from D1 and verify ID and publication status
+        // 2. Strict verification: retrieve saved record from D1 and verify ID and publication status
         const verifyRows = await executeD1Sql(`SELECT * FROM apps WHERE id = ${escapeSqlString(cleanId)} LIMIT 1`);
         if (!verifyRows || verifyRows.length === 0 || !verifyRows[0].id) {
           throw new Error(`D1 write verification failed: Could not retrieve saved app "${cleanId}" from Cloudflare D1.`);
         }
 
-        const verifiedD1Record = formatD1AppRow(verifyRows[0]);
+        verifiedD1Record = formatD1AppRow(verifyRows[0]);
         console.log(`[POST /api/apps Publish Audit - ${new Date().toISOString()}] App ID: "${cleanId}" successfully published & verified in D1. Status: "${verifiedD1Record.status}" | Published: ${verifiedD1Record.published} | Visibility: "${verifiedD1Record.visibility}" | Listing Eligible: ${verifiedD1Record.status !== 'deleted'}`);
-
-        // Update in-memory local caches and mirrors only after D1 confirms success
-        col[appData.id] = verifiedD1Record;
-        saveLocalCollection(colName);
-
-        // Immediately invalidate server cache so fresh D1 queries are served
-        serverAppsCache = null;
-        serverAppsCacheTime = 0;
-
-        // Clean up old overwritten assets
-        if (existing && existing.id) {
-          await deleteOldAppAssets(existing, verifiedD1Record);
-        }
-
-        // Save metadata snapshot to Cloudflare R2 asynchronously
-        let r2SaveVerified = true;
-        let r2KeySaved = `appstore/apps/${appData.id}/metadata.json`;
-        if (r2Client) {
-          saveAppMetadataToR2(verifiedD1Record).catch(r2Err => {
-            console.warn("[POST /api/apps] Background Cloudflare R2 backup warning:", r2Err?.message || r2Err);
-          });
-        }
-
-        // Keep local backup json updated as secondary mirror - DISABLED to ensure authoritative D1 write
-        /*
-        try {
-          const localDbPath = path.join(process.cwd(), "data", "local_db.json");
-          if (fs.existsSync(localDbPath)) {
-            const localDbData = JSON.parse(fs.readFileSync(localDbPath, "utf-8") || "{}");
-            if (!Array.isArray(localDbData.apps)) localDbData.apps = [];
-            const existingIdx = localDbData.apps.findIndex((a: any) => a.id === appData.id);
-            if (existingIdx >= 0) {
-              localDbData.apps[existingIdx] = verifiedD1Record;
-            } else {
-              localDbData.apps.unshift(verifiedD1Record);
-            }
-            fs.writeFileSync(localDbPath, JSON.stringify(localDbData, null, 2), "utf-8");
-          }
-        } catch (dbErr) {}
-        */
-
-        // Create automatic metadata backup
-        try {
-          const adminEmail = cleanData.developerEmail || cleanData.supportEmail || "admin-tony";
-          await createAppBackup(verifiedD1Record, adminEmail);
-        } catch (backupErr) {}
-
-        // Record publishing audit log
-        await recordPublishingAuditLog({
-          action: (existing && existing.id) ? "update" : "create",
-          appId: cleanId,
-          packageName: verifiedD1Record.packageName,
-          appName: verifiedD1Record.name,
-          previousVersion: existing?.version,
-          newVersion: verifiedD1Record.version,
-          previousVersionCode: existing?.versionCode,
-          newVersionCode: verifiedD1Record.versionCode,
-          actorId: (req as any).email || verifiedD1Record.uploadedBy || "admin",
-          r2ApkKey: verifiedD1Record.apkObjectKey,
-          r2ApkSize: verifiedD1Record.fileSizeBytes,
-          r2UploadResult: verifiedD1Record.apkObjectKey ? "success" : "none",
-          d1DatabaseResult: "success",
-          metadataBackupResult: "success",
-          cacheInvalidationResult: "success",
-          publicationStatus: verifiedD1Record.status || "published"
-        }).catch(() => {});
-
-        return res.json({ 
-          success: true, 
-          verifiedInD1: true,
-          verifiedInR2: r2SaveVerified,
-          r2Key: r2KeySaved,
-          message: "App saved permanently to Cloudflare D1 database.",
-          app: verifiedD1Record 
-        });
       } catch (d1SaveErr: any) {
         console.error("[POST /api/apps] Cloudflare D1 save failed:", d1SaveErr.message || d1SaveErr);
         return res.status(500).json({
           success: false,
+          verifiedInD1: false,
           message: `Publication failed: Cloudflare D1 database write could not be verified (${d1SaveErr.message || String(d1SaveErr)}).`,
           error: d1SaveErr.message || String(d1SaveErr)
         });
       }
+
+      // Primary D1 save succeeded and is verified; secondary operations emit non-fatal warnings if they fail.
+      const secondaryWarnings: string[] = [];
+
+      // Update in-memory local caches and mirrors only after D1 confirms success
+      try {
+        col[appData.id] = verifiedD1Record;
+        saveLocalCollection(colName);
+      } catch (cacheErr: any) {
+        secondaryWarnings.push(`Local cache mirror warning: ${cacheErr?.message || String(cacheErr)}`);
+      }
+
+      // Immediately invalidate server cache so fresh D1 queries are served
+      serverAppsCache = null;
+      serverAppsCacheTime = 0;
+
+      // Clean up old overwritten assets (non-fatal)
+      if (existing && existing.id) {
+        try {
+          await deleteOldAppAssets(existing, verifiedD1Record);
+        } catch (cleanupErr: any) {
+          secondaryWarnings.push(`Old asset cleanup warning: ${cleanupErr?.message || String(cleanupErr)}`);
+        }
+      }
+
+      // Save metadata snapshot to Cloudflare R2 asynchronously
+      let r2SaveVerified = true;
+      const r2KeySaved = `appstore/apps/${appData.id}/metadata.json`;
+      if (r2Client) {
+        saveAppMetadataToR2(verifiedD1Record).catch(r2Err => {
+          console.warn("[POST /api/apps] Background Cloudflare R2 backup warning:", r2Err?.message || r2Err);
+        });
+      }
+
+      // Create automatic metadata backup (non-fatal)
+      try {
+        const adminEmail = cleanData.developerEmail || cleanData.supportEmail || "admin-tony";
+        await createAppBackup(verifiedD1Record, adminEmail);
+      } catch (backupErr: any) {
+        secondaryWarnings.push(`Version backup warning: ${backupErr?.message || String(backupErr)}`);
+      }
+
+      // Record publishing audit log (non-fatal)
+      await recordPublishingAuditLog({
+        action: (existing && existing.id) ? "update" : "create",
+        appId: cleanId,
+        packageName: verifiedD1Record.packageName,
+        appName: verifiedD1Record.name,
+        previousVersion: existing?.version,
+        newVersion: verifiedD1Record.version,
+        previousVersionCode: existing?.versionCode,
+        newVersionCode: verifiedD1Record.versionCode,
+        actorId: (req as any).email || verifiedD1Record.uploadedBy || "admin",
+        r2ApkKey: verifiedD1Record.apkObjectKey,
+        r2ApkSize: verifiedD1Record.fileSizeBytes,
+        r2UploadResult: verifiedD1Record.apkObjectKey ? "success" : "none",
+        d1DatabaseResult: "success",
+        metadataBackupResult: "success",
+        cacheInvalidationResult: "success",
+        publicationStatus: verifiedD1Record.status || "published"
+      }).catch((auditErr: any) => {
+        secondaryWarnings.push(`Publishing audit log warning: ${auditErr?.message || String(auditErr)}`);
+      });
+
+      return res.json({
+        success: true,
+        verifiedInD1: true,
+        verifiedInR2: r2SaveVerified,
+        r2Key: r2KeySaved,
+        secondaryWarnings,
+        message: "App saved permanently to Cloudflare D1 database.",
+        app: verifiedD1Record
+      });
     } catch (err: any) {
       console.error("[POST /api/apps] Error saving app:", err?.message || err);
       return res.status(500).json({ success: false, message: "Save failed. Your information was not saved." });
