@@ -86,6 +86,7 @@ import {
   onSnapshot 
 } from "./firebase";
 import { AppDetails, UserProfile, SystemNotification, AboutInfoSettings, HtmlBlock } from "./types";
+import { resolveBestAppImage, isGenericPlaceholderImage } from "./lib/seoMeta";
 import {
   ALL_PERMISSIONS,
   isProtectedOwnerEmail,
@@ -892,31 +893,39 @@ function AppContent() {
       if (selectedApp) {
         const titleText = `${selectedApp.name} - Download Android APK | TonyGists App Store`;
         const descText = `${selectedApp.shortDescription || selectedApp.description || ''} Download ${selectedApp.name} APK safely on TonyGists App Store.`.trim();
-        let appImg = selectedApp.iconUrl || selectedApp.icon;
-        if (!appImg || typeof appImg !== "string" || !appImg.trim()) {
+        let appForImage: any = selectedApp;
+        if (
+          isGenericPlaceholderImage(selectedApp.promoBanner) &&
+          isGenericPlaceholderImage((selectedApp as any).featureGraphic) &&
+          isGenericPlaceholderImage(selectedApp.iconUrl || selectedApp.icon)
+        ) {
           const defaultApp = DEFAULT_APPS.find(a => a.id === selectedApp.id || a.slug === selectedApp.slug);
-          appImg = defaultApp?.iconUrl || defaultApp?.icon || `${host}/android-chrome-512x512.png`;
+          if (defaultApp) {
+            appForImage = { ...defaultApp, ...selectedApp, iconUrl: selectedApp.iconUrl || defaultApp.iconUrl || defaultApp.icon };
+          }
         }
-
-        if (appImg.startsWith('data:')) {
-          appImg = `${host}/api/app-icon/${encodeURIComponent((selectedApp as any).slug || selectedApp.id)}`;
-        } else if (appImg.startsWith('/')) {
-          appImg = `${host}${appImg}`;
-        } else if (appImg.startsWith('http://')) {
-          appImg = appImg.replace(/^http:/, 'https:');
-        }
+        const resolved = resolveBestAppImage(appForImage, host, "preview");
+        const appImg = resolved.url;
 
         document.title = titleText;
         updateMetaTag('meta[name="description"]', 'content', descText);
+        updateMetaTag('link[rel="canonical"]', 'href', window.location.href);
+        updateMetaTag('meta[property="og:type"]', 'content', 'website');
+        updateMetaTag('meta[property="og:site_name"]', 'content', 'TonyGists App Store');
         updateMetaTag('meta[property="og:title"]', 'content', titleText);
         updateMetaTag('meta[property="og:description"]', 'content', descText);
         updateMetaTag('meta[property="og:image"]', 'content', appImg);
         updateMetaTag('meta[property="og:image:secure_url"]', 'content', appImg);
+        updateMetaTag('meta[property="og:image:width"]', 'content', '1200');
+        updateMetaTag('meta[property="og:image:height"]', 'content', '630');
+        updateMetaTag('meta[property="og:image:alt"]', 'content', resolved.alt);
         updateMetaTag('meta[property="og:url"]', 'content', window.location.href);
-        updateMetaTag('meta[property="twitter:title"]', 'content', titleText);
-        updateMetaTag('meta[property="twitter:description"]', 'content', descText);
-        updateMetaTag('meta[property="twitter:image"]', 'content', appImg);
+        updateMetaTag('meta[name="twitter:card"]', 'content', 'summary_large_image');
+        updateMetaTag('meta[name="twitter:title"]', 'content', titleText);
+        updateMetaTag('meta[name="twitter:description"]', 'content', descText);
         updateMetaTag('meta[name="twitter:image"]', 'content', appImg);
+        updateMetaTag('meta[name="twitter:image:alt"]', 'content', resolved.alt);
+        updateMetaTag('meta[name="twitter:url"]', 'content', window.location.href);
         updateMetaTag('link[rel="image_src"]', 'href', appImg);
         updateMetaTag('link[rel="apple-touch-icon"]', 'href', appImg);
       }

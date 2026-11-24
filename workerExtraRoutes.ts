@@ -57,7 +57,9 @@ export interface WorkerEnv {
   RESEND_SENDER_EMAIL?: string;
   EMAIL_API_KEY?: string;
   EMAIL_FROM?: string;
-  ASSETS?: Fetcher;
+  ASSETS?: Fetcher | {
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  };
 }
 
 const FIREBASE_PROJECT_ID = "tonygists-app-store-ad00c";

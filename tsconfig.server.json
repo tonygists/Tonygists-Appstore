@@ -16,6 +16,7 @@
     "server/**/*",
     "src/types.ts",
     "src/localData.ts",
-    "src/data/initialApps.ts"
+    "src/data/initialApps.ts",
+    "src/lib/seoMeta.ts"
   ]
 }

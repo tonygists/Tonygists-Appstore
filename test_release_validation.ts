@@ -1727,8 +1727,219 @@ async function runTests() {
   assert.equal(persistedSuperCam.shortDescription, "Updated with R2 backup temporarily offline");
   assert.equal(persistedSuperCam.screenshots?.length, 3);
   assert.equal(persistedSuperCam.apkObjectKey, "apps/super-cam/apk/2/cam-v2.apk");
-  realSqlite.close();
   console.log("  ✓ Static SQL parity, no-APK save, developer R2 stub ownership, multi-screenshot upload, APK replacement, retry dedup, and secondary warning isolation verified.");
+
+  // Test 20: Social Media Link Preview SSR (Facebook & WhatsApp Crawlers, Worker + Pages Middleware, Dynamic D1 Sync)
+  console.log("\n[Test 20] Social Media Preview SSR (Open Graph, Twitter Cards, Promo/Icon Fallback & Cache Sync):");
+  const indexTemplateHtml = fs.readFileSync(path.resolve("index.html"), "utf-8");
+  const base64TinyPng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X8sAAAAASUVORK5CYII=";
+
+  // Seed diverse test apps directly into SQLite-backed D1 for SSR verification
+  const seedSeoApps = [
+    {
+      id: "tg-word-pdf",
+      slug: "tg-word-pdf",
+      name: "TonyGists Word PDF",
+      shortDescription: "Create, edit, read, and manage Word documents and PDF files with ease.",
+      iconUrl: "https://download.tonygists.name.ng/apps/tg-word-pdf/icon.jpg",
+      promoBanner: "https://download.tonygists.name.ng/apps/tg-word-pdf/banner.jpg",
+      featureGraphic: "https://download.tonygists.name.ng/apps/tg-word-pdf/banner.jpg",
+    },
+    {
+      id: "tg-music-player",
+      slug: "tg-music-player",
+      name: "TG Music Player",
+      shortDescription: "Offline lossless audio player with equalizer.",
+      iconUrl: "https://download.tonygists.name.ng/apps/tg-music-player/icon.png",
+      // Generic Unsplash placeholder must be ignored in favor of the app's own icon
+      promoBanner: "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1200&auto=format&fit=crop&q=80",
+      featureGraphic: "",
+    },
+    {
+      id: "tg-base64-app",
+      slug: "tg-base64-app",
+      name: "Base64 Preview App",
+      shortDescription: "App storing promotional graphic as base64 data URI.",
+      iconUrl: base64TinyPng,
+      promoBanner: base64TinyPng,
+      featureGraphic: "",
+    },
+    {
+      id: "smes",
+      slug: "smes",
+      name: "SMES",
+      shortDescription: "Empowering Small and Medium Enterprises.",
+      iconUrl: "https://download.tonygists.name.ng/appstore/apps/smes/icon/icon.png",
+      promoBanner: "https://download.tonygists.name.ng/apps/smes/banner/SMES FEATURE GRAPHICS.png",
+      featureGraphic: "https://download.tonygists.name.ng/apps/smes/banner/SMES FEATURE GRAPHICS.png",
+    },
+  ];
+
+  for (const sa of seedSeoApps) {
+    const r = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_super_owner",
+        },
+        body: JSON.stringify({
+          ...sa,
+          packageName: `com.tonygists.${sa.id.replace(/-/g, "")}`,
+          version: "1.0.0",
+          versionCode: 1,
+          status: "published",
+          published: true,
+        }),
+      }),
+      liveEnv
+    );
+    assert.equal(r.status, 200);
+  }
+
+  const seoEnv = {
+    ...liveEnv,
+    ASSETS: {
+      fetch: async (input: RequestInfo | URL) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl.endsWith("/android-chrome-512x512.png")) {
+          const pngBytes = fs.readFileSync(path.resolve("public/android-chrome-512x512.png"));
+          return new Response(pngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        return new Response(indexTemplateHtml, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+      },
+    },
+  };
+
+  const getMetaContent = (html: string, attr: string, key: string): string => {
+    const rx1 = new RegExp(`<meta\\s+[^>]*${attr}=["']${key}["'][^>]*content=["']([^"']*)["'][^>]*>`, "i");
+    const rx2 = new RegExp(`<meta\\s+[^>]*content=["']([^"']*)["'][^>]*${attr}=["']${key}["'][^>]*>`, "i");
+    return (html.match(rx1)?.[1] || html.match(rx2)?.[1] || "").trim();
+  };
+
+  // 20a. Facebook & WhatsApp crawler checks on /app/tg-word-pdf
+  for (const crawlerUa of ["facebookexternalhit/1.1", "WhatsApp/2.23.20.0"]) {
+    const res = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/app/tg-word-pdf", {
+        method: "GET",
+        headers: { "User-Agent": crawlerUa },
+      }),
+      seoEnv
+    );
+    assert.equal(res.status, 200, `Expected 200 for ${crawlerUa}`);
+    assert.equal(res.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+    const html = await res.text();
+    assert(getMetaContent(html, "property", "og:title").includes("TonyGists Word PDF"), `${crawlerUa} missing app og:title`);
+    assert(getMetaContent(html, "property", "og:description").includes("Word documents and PDF files"), `${crawlerUa} missing app og:description`);
+    assert.equal(getMetaContent(html, "property", "og:type"), "website");
+    assert.equal(getMetaContent(html, "property", "og:url"), "https://appstore.tonygists.name.ng/app/tg-word-pdf");
+    assert.equal(getMetaContent(html, "property", "og:image:width"), "1200");
+    assert.equal(getMetaContent(html, "property", "og:image:height"), "630");
+    assert(getMetaContent(html, "property", "og:image:alt").includes("TonyGists Word PDF"));
+    const ogImg = getMetaContent(html, "property", "og:image");
+    assert(ogImg.startsWith("https://download.tonygists.name.ng/apps/tg-word-pdf/banner.jpg"), `Expected promo banner, got ${ogImg}`);
+    assert(!ogImg.includes("android-chrome-512x512.png"), "Must never use store default when app banner exists");
+    assert.equal(getMetaContent(html, "name", "twitter:card"), "summary_large_image");
+    assert.equal(getMetaContent(html, "name", "twitter:image"), ogImg);
+  }
+
+  // 20b. Icon fallback when promoBanner is missing/generic placeholder (tg-music-player)
+  const musicRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/app/tg-music-player", {
+      headers: { "User-Agent": "WhatsApp/2.23.20.0" },
+    }),
+    seoEnv
+  );
+  const musicHtml = await musicRes.text();
+  const musicOgImg = getMetaContent(musicHtml, "property", "og:image");
+  assert(musicOgImg.startsWith("https://download.tonygists.name.ng/apps/tg-music-player/icon.png"), `Expected icon fallback, got ${musicOgImg}`);
+
+  // 20c. Base64 image routes to public /api/app-preview/:slug and serves valid image bytes without auth
+  const b64HtmlRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/app/tg-base64-app", {
+      headers: { "User-Agent": "facebookexternalhit/1.1" },
+    }),
+    seoEnv
+  );
+  const b64Html = await b64HtmlRes.text();
+  const b64OgImg = getMetaContent(b64Html, "property", "og:image");
+  assert(b64OgImg.startsWith("https://appstore.tonygists.name.ng/api/app-preview/tg-base64-app"), `Expected /api/app-preview URL, got ${b64OgImg}`);
+  const imgEndpointRes = await worker.fetch(new Request(b64OgImg), seoEnv);
+  assert.equal(imgEndpointRes.status, 200);
+  assert.equal(imgEndpointRes.headers.get("content-type"), "image/png");
+  const imgBytes = new Uint8Array(await imgEndpointRes.arrayBuffer());
+  assert(imgBytes.length > 20, "Decoded PNG bytes must be non-empty");
+
+  // 20d. Space-containing URLs are encoded as %20
+  const smesHtml = await (
+    await worker.fetch(new Request("https://appstore.tonygists.name.ng/app/smes"), seoEnv)
+  ).text();
+  const smesImg = getMetaContent(smesHtml, "property", "og:image");
+  assert(smesImg.includes("SMES%20FEATURE%20GRAPHICS.png"), `Spaces must be percent-encoded, got ${smesImg}`);
+
+  // 20e. Homepage uses general Store image
+  const homeHtml = await (
+    await worker.fetch(new Request("https://appstore.tonygists.name.ng/"), seoEnv)
+  ).text();
+  assert.equal(getMetaContent(homeHtml, "property", "og:image"), "https://appstore.tonygists.name.ng/android-chrome-512x512.png");
+
+  // 20f. Dynamic DB update synchronization & ETag revalidation
+  const firstHtmlRes = await worker.fetch(new Request("https://appstore.tonygists.name.ng/app/tg-word-pdf"), seoEnv);
+  const etag1 = firstHtmlRes.headers.get("etag") || "";
+  assert(etag1.length > 0);
+  const notModifiedRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/app/tg-word-pdf", { headers: { "If-None-Match": etag1 } }),
+    seoEnv
+  );
+  assert.equal(notModifiedRes.status, 304);
+
+  await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/apps", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer user_super_owner" },
+      body: JSON.stringify({
+        id: "tg-word-pdf",
+        name: "TonyGists Word & PDF Editor Pro",
+        shortDescription: "Updated editor for DOCX and PDF conversion.",
+        promoBanner: "https://download.tonygists.name.ng/apps/tg-word-pdf/banner-v2.jpg",
+      }),
+    }),
+    liveEnv
+  );
+  const updatedHtmlRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/app/tg-word-pdf", {
+      headers: { "User-Agent": "WhatsApp/2.23.20.0", "If-None-Match": etag1 },
+    }),
+    seoEnv
+  );
+  assert.equal(updatedHtmlRes.status, 200, "Updated app in D1 must bypass stale ETag");
+  const updatedHtml = await updatedHtmlRes.text();
+  assert(
+    getMetaContent(updatedHtml, "property", "og:title").includes("TonyGists Word &amp; PDF Editor Pro"),
+    `Expected escaped updated title in og:title, got: ${getMetaContent(updatedHtml, "property", "og:title")}`
+  );
+  assert(getMetaContent(updatedHtml, "property", "og:description").includes("Updated editor for DOCX and PDF conversion."));
+  assert(getMetaContent(updatedHtml, "property", "og:image").includes("banner-v2.jpg"));
+
+  // 20g. Cloudflare Pages _middleware.ts integration check
+  const pagesMiddleware = await import("./functions/_middleware");
+  const mwRes = await pagesMiddleware.onRequest({
+    request: new Request("https://appstore.tonygists.name.ng/app/tg-word-pdf", {
+      headers: { "User-Agent": "facebookexternalhit/1.1" },
+    }),
+    env: seoEnv,
+    next: async () => new Response(indexTemplateHtml, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }),
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  });
+  assert.equal(mwRes.status, 200);
+  assert.equal(mwRes.headers.get("x-seo-rendered"), "cloudflare-pages-ssr");
+  const mwHtml = await mwRes.text();
+  assert(getMetaContent(mwHtml, "property", "og:image").includes("banner-v2.jpg"));
+
+  realSqlite.close();
+  console.log("  ✓ Worker SSR, Pages middleware, Facebook/WhatsApp crawler meta tags, promo->icon fallback, base64 /api/app-preview, and dynamic cache sync verified.");
 
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");

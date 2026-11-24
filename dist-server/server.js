@@ -55,6 +55,7 @@ const auth_1 = require("firebase-admin/auth");
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const r2AssetManager_1 = require("./src/lib/r2AssetManager");
 const analyticsService_1 = require("./server/analyticsService");
+const seoMeta_1 = require("./src/lib/seoMeta");
 const dateFormat_1 = require("./src/lib/dateFormat");
 const permissions_1 = require("./src/lib/permissions");
 const emailService_1 = require("./src/lib/emailService");
@@ -13442,15 +13443,15 @@ async function startServer() {
     <atom:link href="${baseUrl}/rss.xml" rel="self" type="application/rss+xml" />`;
         appsList.forEach((app) => {
             const appUrl = `${baseUrl}/apps/${app.slug || app.id}`;
-            const desc = escapeHtml(app.shortDescription || app.description || `Download ${app.name} on TonyGists App Store.`);
+            const desc = (0, seoMeta_1.escapeHtml)(app.shortDescription || app.description || `Download ${app.name} on TonyGists App Store.`);
             rss += `
     <item>
-      <title>${escapeHtml(app.name)} - Download Android APK</title>
+      <title>${(0, seoMeta_1.escapeHtml)(app.name)} - Download Android APK</title>
       <link>${appUrl}</link>
       <guid>${appUrl}</guid>
       <pubDate>${now}</pubDate>
       <description>${desc}</description>
-      <category>${escapeHtml(app.category || "Apps")}</category>
+      <category>${(0, seoMeta_1.escapeHtml)(app.category || "Apps")}</category>
     </item>`;
         });
         rss += `
@@ -14236,7 +14237,7 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
             fullAppsList.forEach((app) => {
                 const appSlug = app.slug || app.id;
                 const appImg = getBestAppImage(app, baseUrl);
-                const appTitle = escapeHtml(app.name || "Android App");
+                const appTitle = (0, seoMeta_1.escapeHtml)(app.name || "Android App");
                 let lastModDate = now;
                 if (app.lastUpdated) {
                     try {
@@ -14254,7 +14255,7 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
     <changefreq>daily</changefreq>
     <priority>0.9</priority>
     <image:image>
-      <image:loc>${escapeHtml(appImg)}</image:loc>
+      <image:loc>${(0, seoMeta_1.escapeHtml)(appImg)}</image:loc>
       <image:title>${appTitle}</image:title>
     </image:image>
   </url>
@@ -14264,7 +14265,7 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
     <changefreq>daily</changefreq>
     <priority>0.9</priority>
     <image:image>
-      <image:loc>${escapeHtml(appImg)}</image:loc>
+      <image:loc>${(0, seoMeta_1.escapeHtml)(appImg)}</image:loc>
       <image:title>${appTitle}</image:title>
     </image:image>
   </url>`;
@@ -14287,7 +14288,7 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
     // Helper function to fetch app details for SEO & OpenGraph previews
     let appsCache = null;
     let lastCacheTime = 0;
-    const APPS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+    const APPS_CACHE_TTL_MS = 30 * 1000; // 30s fallback cache only when D1 is unreachable
     async function getCachedAppsList() {
         if (appsCache && (Date.now() - lastCacheTime < APPS_CACHE_TTL_MS)) {
             return appsCache;
@@ -14300,13 +14301,54 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
         lastCacheTime = Date.now();
         return appsCache;
     }
+    async function getPublicAppsListFromD1() {
+        try {
+            const rows = await executeD1Sql(`SELECT * FROM apps
+         WHERE (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
+           AND (published = 1 OR published = '1' OR published IS NULL)
+           AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+           AND id NOT IN (SELECT id FROM deleted_apps)
+         ORDER BY updated_at DESC, created_at DESC`);
+            if (Array.isArray(rows) && rows.length > 0) {
+                return rows.map(formatD1AppRow).filter(Boolean);
+            }
+        }
+        catch (e) {
+            console.warn("[SEO D1 list fallback]:", e);
+        }
+        return [];
+    }
     async function getAppDetailsForSEO(appIdOrSlug) {
         const cleanId = appIdOrSlug.trim();
         if (!cleanId)
             return null;
         const cleanLower = cleanId.toLowerCase();
         const cleanWords = cleanLower.replace(/-/g, " ");
-        // 1. Try direct Firestore lookup by ID
+        // 1. Authoritative D1 / SQLite lookup first (strictly up to date with admin saves)
+        try {
+            const directRows = await executeD1Sql(`SELECT * FROM apps
+         WHERE (id = ? OR LOWER(id) = ? OR LOWER(slug) = ? OR package_name = ?)
+           AND (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
+           AND (published = 1 OR published = '1' OR published IS NULL)
+           AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+           AND id NOT IN (SELECT id FROM deleted_apps)
+         LIMIT 1`, [cleanId, cleanLower, cleanLower, cleanId]);
+            if (directRows && directRows.length > 0 && directRows[0]) {
+                return formatD1AppRow(directRows[0]);
+            }
+            const d1List = await getPublicAppsListFromD1();
+            if (d1List.length > 0) {
+                const slugMatch = d1List.find((a) => (a.slug && (0, seoMeta_1.slugifyAppName)(a.slug) === cleanLower) ||
+                    (a.name && (0, seoMeta_1.slugifyAppName)(a.name) === cleanLower) ||
+                    (a.name && a.name.toLowerCase() === cleanWords));
+                if (slugMatch)
+                    return slugMatch;
+            }
+        }
+        catch (d1Err) {
+            console.warn("[SEO D1 lookup warning]:", d1Err);
+        }
+        // 2. Fallback to Firestore cache if not present in D1
         try {
             const docRef = doc(db, "apps", cleanId);
             const docSnap = await getDoc(docRef);
@@ -14314,43 +14356,23 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                 return { id: docSnap.id, ...docSnap.data() };
             }
         }
-        catch (e) {
-            console.warn("SEO fetch by doc ID error:", e);
-        }
-        // 2. Scan Firestore apps collection with strict prioritized matching
+        catch { }
         try {
             const appsList = await getCachedAppsList();
-            // Priority 1: Exact docId match
             let match = appsList.find((a) => a.id && a.id.toLowerCase() === cleanLower);
             if (match)
                 return match;
-            // Priority 2: Exact custom slug match
             match = appsList.find((a) => a.slug && a.slug.toLowerCase() === cleanLower);
             if (match)
                 return match;
-            // Priority 3: Exact generated slug from name
             match = appsList.find((a) => a.name && slugify(a.name).toLowerCase() === cleanLower);
             if (match)
                 return match;
-            // Priority 4: Exact name match
             match = appsList.find((a) => a.name && a.name.toLowerCase() === cleanWords);
             if (match)
                 return match;
-            // Priority 5: Partial slug or name match (filtering out empty strings)
-            match = appsList.find((a) => {
-                const gSlug = a.name ? slugify(a.name).toLowerCase() : "";
-                const aSlug = a.slug ? a.slug.toLowerCase() : "";
-                const aName = a.name ? a.name.toLowerCase() : "";
-                return ((gSlug.length >= 3 && (cleanLower.includes(gSlug) || gSlug.includes(cleanLower))) ||
-                    (aSlug.length >= 3 && (cleanLower.includes(aSlug) || aSlug.includes(cleanLower))) ||
-                    (aName.length >= 3 && (cleanWords.includes(aName) || aName.includes(cleanWords))));
-            });
-            if (match)
-                return match;
         }
-        catch (e) {
-            console.warn("SEO scan apps collection error:", e);
-        }
+        catch { }
         // 3. Fallback to DEFAULT_APPS
         const defaultApp = firebase_1.DEFAULT_APPS.find((a) => {
             const gSlug = slugify(a.name || a.id).toLowerCase();
@@ -14360,24 +14382,21 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
             return (aId === cleanLower ||
                 aSlug === cleanLower ||
                 gSlug === cleanLower ||
-                aName === cleanWords ||
-                (gSlug.length >= 3 && (cleanLower.includes(gSlug) || gSlug.includes(cleanLower))) ||
-                (aSlug.length >= 3 && (cleanLower.includes(aSlug) || aSlug.includes(cleanLower))));
+                aName === cleanWords);
         });
         if (defaultApp)
             return defaultApp;
         return null;
     }
-    // Helper to pick the app's exact app icon image for social sharing & OpenGraph link previews (WhatsApp, Facebook, Telegram, Messenger, X, etc.)
-    function getBestAppImage(app, baseUrl) {
+    // Pick each app's promotional banner first, falling back to its icon when no promo banner exists
+    function getBestAppImage(app, baseUrl, mode = "preview") {
         const cleanBaseUrl = baseUrl.replace(/^http:/, "https:");
-        const DEFAULT_STORE_ICON = `${cleanBaseUrl}/android-chrome-512x512.png`;
         if (!app)
-            return DEFAULT_STORE_ICON;
-        // Direct app icon candidate from app object
-        let iconCandidate = app.iconUrl || app.icon;
-        // Fallback: search DEFAULT_APPS for matching app icon
-        if (!iconCandidate || typeof iconCandidate !== "string" || !iconCandidate.trim()) {
+            return `${cleanBaseUrl}/android-chrome-512x512.png`;
+        let hydratedApp = { ...app };
+        if ((0, seoMeta_1.isGenericPlaceholderImage)(hydratedApp.promoBanner || hydratedApp.promo_banner) &&
+            (0, seoMeta_1.isGenericPlaceholderImage)(hydratedApp.featureGraphic || hydratedApp.feature_graphic) &&
+            (0, seoMeta_1.isGenericPlaceholderImage)(hydratedApp.iconUrl || hydratedApp.icon_url || hydratedApp.icon)) {
             const appIdLower = (app.id || "").toLowerCase();
             const appSlugLower = (app.slug || "").toLowerCase();
             const appNameLower = (app.name || "").toLowerCase();
@@ -14385,335 +14404,100 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                 (a.slug && a.slug.toLowerCase() === appSlugLower) ||
                 (a.name && a.name.toLowerCase() === appNameLower));
             if (defaultApp) {
-                iconCandidate = defaultApp.iconUrl || defaultApp.icon;
+                hydratedApp = { ...defaultApp, ...hydratedApp, iconUrl: hydratedApp.iconUrl || defaultApp.iconUrl || defaultApp.icon };
             }
         }
-        if (iconCandidate && typeof iconCandidate === "string" && iconCandidate.trim().length > 0) {
-            let trimmed = iconCandidate.trim();
-            // Base64 data URIs are routed through the public /api/app-icon/:appIdentifier endpoint for social media crawlers
-            if (trimmed.startsWith("data:")) {
-                const identifier = encodeURIComponent(app.slug || app.id || "app");
-                return `${cleanBaseUrl}/api/app-icon/${identifier}`;
-            }
-            if (trimmed.startsWith("http://")) {
-                trimmed = trimmed.replace(/^http:/, "https:");
-            }
-            if (trimmed.startsWith("https://")) {
-                return trimmed;
-            }
-            if (trimmed.startsWith("/")) {
-                return `${cleanBaseUrl}${trimmed}`;
-            }
-            return `${cleanBaseUrl}/${trimmed}`;
-        }
-        return DEFAULT_STORE_ICON;
-    }
-    function escapeHtml(str) {
-        return str
-            .replace(/&/g, "&amp;")
-            .replace(/"/g, "&quot;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;");
+        return (0, seoMeta_1.resolveBestAppImage)(hydratedApp, cleanBaseUrl, mode, R2_PUBLIC_URL || "https://download.tonygists.name.ng").url;
     }
     // Dynamic SEO HTML Transformer helper for crawlers & browsers
     async function transformHtmlForSEO(rawHtml, reqPath, query, baseUrl) {
         const cleanBaseUrl = baseUrl.replace(/^http:/, "https:");
-        let title = "TonyGists App Store | Download APKs, MFM & Olukoya Devotional, Davido, Burna Boy News";
-        let description = "TonyGists App Store - Discover, download, and publish verified Android applications. Access MFM Prayer Rain & Dr. D.K. Olukoya devotionals, Afrobeats news (Davido, Burna Boy, Asaba Odogwu), Twitter trends, games, and direct APK play & downloads.";
-        let keywords = "olukoya, app, downloads, play, mfm, news, davido, twitter, burna boy, asaba odogwu, TonyGists, Android App Store, APK Download, Free APK, MFM Devotional, Prayer Rain, Mountain of Fire, Afrobeats Music, Nigeria News, Verified Developers";
-        let imageUrl = `${cleanBaseUrl}/android-chrome-512x512.png`;
-        let fullUrl = `${cleanBaseUrl}${reqPath}`;
-        let jsonLdSchemas = [];
-        // Base Website & Organization Schema for all pages
-        jsonLdSchemas.push({
-            "@context": "https://schema.org",
-            "@type": "WebSite",
-            "name": "TonyGists App Store",
-            "url": "https://appstore.tonygists.name.ng/",
-            "description": "Discover, play, and download verified Android APKs, MFM & Dr. Olukoya devotionals, Afrobeats news (Davido, Burna Boy, Asaba Odogwu), and Twitter trends.",
-            "potentialAction": {
-                "@type": "SearchAction",
-                "target": "https://appstore.tonygists.name.ng/search?q={search_term_string}",
-                "query-input": "required name=search_term_string"
+        const extracted = (0, seoMeta_1.extractTargetAppIdentifier)(reqPath, query || {});
+        const targetApp = extracted.identifier ? await getAppDetailsForSEO(extracted.identifier) : null;
+        let fullAppsList = await getPublicAppsListFromD1();
+        if (fullAppsList.length === 0) {
+            try {
+                fullAppsList = await getCachedAppsList();
             }
-        });
-        jsonLdSchemas.push({
-            "@context": "https://schema.org",
-            "@type": "Organization",
-            "name": "TonyGists",
-            "url": "https://appstore.tonygists.name.ng/",
-            "logo": `${cleanBaseUrl}/android-chrome-512x512.png`,
-            "sameAs": [
-                "https://twitter.com/tonygists",
-                "https://facebook.com/tonygists"
-            ]
-        });
-        const q = (query.search || query.q || "").toString().toLowerCase();
-        const targetAppQuery = (query.app || query.appId || query.id || query.slug || query.package || "").toString().trim();
-        if (targetAppQuery || reqPath.startsWith("/apps/") || reqPath.startsWith("/app/")) {
-            const appIdOrSlug = targetAppQuery || reqPath.replace(/^\/(apps|app)\//, "").replace(/\/$/, "").trim();
-            if (appIdOrSlug.includes("olukoya") || appIdOrSlug.includes("mfm")) {
-                title = "App Removed / Not Found - TonyGists App Store";
-                description = "This application has been deleted by store administrators and is no longer available on TonyGists App Store.";
-                keywords = "app store, removed app, 404, TonyGists";
+            catch {
+                fullAppsList = firebase_1.DEFAULT_APPS;
             }
-            else {
-                const app = await getAppDetailsForSEO(appIdOrSlug);
-                if (app) {
-                    title = `${app.name} - Download Android APK | TonyGists App Store`;
-                    const rawDesc = app.shortDescription || app.description || `Download ${app.name} on TonyGists App Store. Verified safe APK download, latest updates, and developer details.`;
-                    description = rawDesc.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
-                    if (description.length > 250) {
-                        description = description.substring(0, 247) + "...";
-                    }
-                    keywords = `${app.name}, ${app.category || "App"}, ${app.developer || "TonyGists"}, download ${app.name} apk, android app, TonyGists`;
-                    imageUrl = getBestAppImage(app, cleanBaseUrl);
-                    if (targetAppQuery) {
-                        fullUrl = `${cleanBaseUrl}/?app=${encodeURIComponent(app.slug || app.id)}`;
-                    }
-                    else {
-                        const pathPrefix = reqPath.startsWith("/app/") ? "app" : "apps";
-                        fullUrl = `${cleanBaseUrl}/${pathPrefix}/${app.slug || app.id}`;
-                    }
-                    // Rich MobileApplication & SoftwareApplication Schema for Google / Bing / Yandex rich results
-                    jsonLdSchemas.push({
-                        "@context": "https://schema.org",
-                        "@type": "SoftwareApplication",
-                        "name": app.name,
-                        "operatingSystem": "ANDROID",
-                        "applicationCategory": app.category || "UtilitiesApplication",
-                        "description": description,
-                        "image": imageUrl,
-                        "datePublished": app.createdAt || "2026-07-30",
-                        "dateModified": app.lastUpdated || app.createdAt || "2026-07-30",
-                        "offers": {
-                            "@type": "Offer",
-                            "price": app.isFree ? "0.00" : String(app.price || "0.00"),
-                            "priceCurrency": "USD",
-                            "availability": "https://schema.org/InStock"
-                        },
-                        "aggregateRating": {
-                            "@type": "AggregateRating",
-                            "ratingValue": String(app.averageRating || 4.8),
-                            "reviewCount": String(app.reviewsCount || 15),
-                            "bestRating": "5",
-                            "worstRating": "1"
-                        },
-                        "fileSize": app.apkSize || "15MB",
-                        "softwareVersion": app.version || "1.0.0",
-                        "author": {
-                            "@type": "Organization",
-                            "name": app.developer || "TonyGists"
-                        }
-                    });
-                    jsonLdSchemas.push({
-                        "@context": "https://schema.org",
-                        "@type": "BreadcrumbList",
-                        "itemListElement": [
-                            { "@type": "ListItem", "position": 1, "name": "Home", "item": cleanBaseUrl },
-                            { "@type": "ListItem", "position": 2, "name": app.category || "Apps", "item": `${cleanBaseUrl}/category/${(app.category || "apps").toLowerCase()}` },
-                            { "@type": "ListItem", "position": 3, "name": app.name, "item": fullUrl }
-                        ]
-                    });
-                }
-                else {
-                    title = "App Not Found - TonyGists App Store";
-                    description = "The requested application could not be found or has been removed from the TonyGists App Store.";
-                    fullUrl = targetAppQuery ? `${cleanBaseUrl}/?app=${encodeURIComponent(targetAppQuery)}` : `${cleanBaseUrl}/app/${appIdOrSlug}`;
-                }
-            }
-        }
-        else if (q) {
-            title = `${q.toUpperCase()} Apps, News & Play Downloads | TonyGists App Store`;
-            description = `Find and download top-rated ${q} Android apps, news, play tracks, and direct APKs on TonyGists App Store. Verified safe downloads for ${q}.`;
-            keywords = `${q}, ${q} app, ${q} downloads, ${q} play, ${q} news, olukoya, mfm, davido, burna boy, asaba odogwu, twitter, TonyGists`;
-            jsonLdSchemas.push({
-                "@context": "https://schema.org",
-                "@type": "BreadcrumbList",
-                "itemListElement": [
-                    { "@type": "ListItem", "position": 1, "name": "Home", "item": cleanBaseUrl },
-                    { "@type": "ListItem", "position": 2, "name": `Search: ${q}`, "item": fullUrl }
-                ]
-            });
-        }
-        else if (reqPath.startsWith("/category/")) {
-            const cat = reqPath.replace("/category/", "").toUpperCase();
-            title = `${cat} Android Apps & Play Downloads | TonyGists App Store`;
-            description = `Explore top-rated ${cat} apps and games on TonyGists App Store. Safe APK downloads, user reviews, and instant installation.`;
-            jsonLdSchemas.push({
-                "@context": "https://schema.org",
-                "@type": "BreadcrumbList",
-                "itemListElement": [
-                    { "@type": "ListItem", "position": 1, "name": "Home", "item": cleanBaseUrl },
-                    { "@type": "ListItem", "position": 2, "name": `${cat} Apps`, "item": fullUrl }
-                ]
-            });
-        }
-        else if (reqPath === "/sitemap") {
-            title = "HTML Sitemap - All Apps, Categories & APK Downloads | TonyGists App Store";
-            description = "Full directory index of all verified Android APK applications, categories, Afrobeats news, daily devotionals, and resources on TonyGists App Store.";
-            jsonLdSchemas.push({
-                "@context": "https://schema.org",
-                "@type": "BreadcrumbList",
-                "itemListElement": [
-                    { "@type": "ListItem", "position": 1, "name": "Home", "item": cleanBaseUrl },
-                    { "@type": "ListItem", "position": 2, "name": "HTML Sitemap", "item": fullUrl }
-                ]
-            });
-        }
-        else if (reqPath === "/terms") {
-            title = "Terms of Service & License Agreement | TonyGists App Store";
-            description = "Review the terms of service, developer distribution rules, and software licenses for TonyGists App Store.";
-        }
-        else if (reqPath === "/privacy") {
-            title = "Privacy Policy & Data Security Disclosures | TonyGists App Store";
-            description = "Learn how TonyGists App Store protects your personal data, transaction security, and device privacy.";
-        }
-        let html = rawHtml;
-        // 1. Title
-        html = html.replace(/<title>.*?<\/title>/gi, `<title>${escapeHtml(title)}</title>`);
-        // 2. Meta description & keywords
-        html = html.replace(/<meta name="description" content=".*?" \/>/gi, `<meta name="description" content="${escapeHtml(description)}" />`);
-        html = html.replace(/<meta name="keywords" content=".*?" \/>/gi, `<meta name="keywords" content="${escapeHtml(keywords)}" />`);
-        // 3. Open Graph (Facebook / WhatsApp / Google Keep / LinkedIn)
-        html = html.replace(/<meta property="og:title" content=".*?" \/>/gi, `<meta property="og:title" content="${escapeHtml(title)}" />`);
-        html = html.replace(/<meta property="og:description" content=".*?" \/>/gi, `<meta property="og:description" content="${escapeHtml(description)}" />`);
-        html = html.replace(/<meta property="og:image" content=".*?" \/>/gi, `<meta property="og:image" content="${escapeHtml(imageUrl)}" />`);
-        html = html.replace(/<meta property="og:url" content=".*?" \/>/gi, `<meta property="og:url" content="${escapeHtml(fullUrl)}" />`);
-        if (html.includes('og:image:secure_url')) {
-            html = html.replace(/<meta property="og:image:secure_url" content=".*?" \/>/gi, `<meta property="og:image:secure_url" content="${escapeHtml(imageUrl)}" />`);
-        }
-        else {
-            html = html.replace(/<\/head>/i, `  <meta property="og:image:secure_url" content="${escapeHtml(imageUrl)}" />\n</head>`);
-        }
-        // 4. Twitter / Google Keep
-        html = html.replace(/<meta property="twitter:title" content=".*?" \/>/gi, `<meta property="twitter:title" content="${escapeHtml(title)}" />`);
-        html = html.replace(/<meta name="twitter:title" content=".*?" \/>/gi, `<meta name="twitter:title" content="${escapeHtml(title)}" />`);
-        html = html.replace(/<meta property="twitter:description" content=".*?" \/>/gi, `<meta property="twitter:description" content="${escapeHtml(description)}" />`);
-        html = html.replace(/<meta name="twitter:description" content=".*?" \/>/gi, `<meta name="twitter:description" content="${escapeHtml(description)}" />`);
-        html = html.replace(/<meta property="twitter:image" content=".*?" \/>/gi, `<meta property="twitter:image" content="${escapeHtml(imageUrl)}" />`);
-        html = html.replace(/<meta name="twitter:image" content=".*?" \/>/gi, `<meta name="twitter:image" content="${escapeHtml(imageUrl)}" />`);
-        html = html.replace(/<meta property="twitter:url" content=".*?" \/>/gi, `<meta property="twitter:url" content="${escapeHtml(fullUrl)}" />`);
-        html = html.replace(/<meta name="twitter:url" content=".*?" \/>/gi, `<meta name="twitter:url" content="${escapeHtml(fullUrl)}" />`);
-        // 5. Canonical Link, RSS Alternate Link & Google Keep Image Src Link
-        html = html.replace(/<link rel="canonical" href=".*?" \/>/gi, `<link rel="canonical" href="${escapeHtml(fullUrl)}" />`);
-        if (html.includes('rel="image_src"')) {
-            html = html.replace(/<link rel="image_src" href=".*?" \/>/gi, `<link rel="image_src" href="${escapeHtml(imageUrl)}" />`);
-        }
-        else {
-            html = html.replace(/<\/head>/i, `  <link rel="image_src" href="${escapeHtml(imageUrl)}" />\n</head>`);
-        }
-        if (html.includes('rel="apple-touch-icon"')) {
-            html = html.replace(/<link rel="apple-touch-icon" .*?\/>/gi, `<link rel="apple-touch-icon" sizes="180x180" href="${escapeHtml(imageUrl)}" />`);
-        }
-        else {
-            html = html.replace(/<\/head>/i, `  <link rel="apple-touch-icon" href="${escapeHtml(imageUrl)}" />\n</head>`);
-        }
-        if (!html.includes('rel="alternate" type="application/rss+xml"')) {
-            html = html.replace(/<\/head>/i, `  <link rel="alternate" type="application/rss+xml" title="TonyGists App Store RSS Feed" href="${cleanBaseUrl}/rss.xml" />\n</head>`);
-        }
-        // 6. Inject dynamic JSON-LD Schemas before </head>
-        if (jsonLdSchemas.length > 0) {
-            const jsonLdBlocks = jsonLdSchemas.map(s => `  <script type="application/ld+json">\n${JSON.stringify(s, null, 2)}\n  </script>`).join("\n");
-            html = html.replace(/<\/head>/i, `${jsonLdBlocks}\n</head>`);
-        }
-        // 7. Inject Server Pre-Rendered Semantic HTML Content inside <body> for Search Engines (Google, Bing, Yandex, DuckDuckGo, Baidu)
-        let fullAppsList = [];
-        try {
-            const appsSnap = await getDocs(collection(db, "apps"));
-            appsSnap.forEach((docSnap) => {
-                fullAppsList.push({ id: docSnap.id, ...docSnap.data() });
-            });
-        }
-        catch (e) {
-            fullAppsList = firebase_1.DEFAULT_APPS;
         }
         if (fullAppsList.length === 0)
             fullAppsList = firebase_1.DEFAULT_APPS;
-        let prerenderedHtml = `\n<article id="seo-prerender-content" style="position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); border:0;">`;
-        prerenderedHtml += `<h1>${escapeHtml(title)}</h1>`;
-        prerenderedHtml += `<p>${escapeHtml(description)}</p>`;
-        // Direct HTML links to all applications
-        prerenderedHtml += `<section><h2>Verified Android Applications & Direct APK Downloads</h2><ul>`;
-        fullAppsList.forEach((app) => {
-            const appUrl = `${cleanBaseUrl}/apps/${app.slug || app.id}`;
-            const name = escapeHtml(app.name || "Android App");
-            const desc = escapeHtml((app.shortDescription || app.description || "").replace(/<[^>]*>/g, " "));
-            const cat = escapeHtml(app.category || "Utilities");
-            const downloads = app.downloadsCount || 0;
-            prerenderedHtml += `<li><a href="${appUrl}"><strong>${name}</strong></a> (${cat}) - ${desc} [${downloads} downloads]</li>`;
+        const seo = (0, seoMeta_1.buildSeoMetadata)({
+            reqPath,
+            query: query || {},
+            baseUrl: cleanBaseUrl,
+            app: targetApp,
+            r2PublicUrl: R2_PUBLIC_URL || "https://download.tonygists.name.ng",
         });
-        prerenderedHtml += `</ul></section>`;
-        // Direct HTML links to all categories
-        const categoriesList = ["Entertainment", "Utilities", "Social", "Productivity", "Games", "News", "Tools"];
-        prerenderedHtml += `<section><h2>App Store Categories</h2><ul>`;
-        categoriesList.forEach((cat) => {
-            prerenderedHtml += `<li><a href="${cleanBaseUrl}/category/${cat.toLowerCase()}">${cat} Applications</a></li>`;
-        });
-        prerenderedHtml += `</ul></section>`;
-        // Popular topics and landing pages
-        const topicList = [
-            { name: "Dr. D.K. Olukoya & MFM Devotionals", query: "olukoya" },
-            { name: "MFM Prayer Rain & Sermons", query: "mfm" },
-            { name: "Afrobeats News (Davido & Burna Boy)", query: "davido" },
-            { name: "Asaba Odogwu & Social Trends", query: "asaba odogwu" },
-            { name: "Twitter Social Media Feeds", query: "twitter" },
-            { name: "High-Speed Browser & VPN Tools", query: "vpn" },
-            { name: "Android Games & Whot Play", query: "whot" }
-        ];
-        prerenderedHtml += `<section><h2>Popular Topics & Search Queries</h2><ul>`;
-        topicList.forEach((t) => {
-            prerenderedHtml += `<li><a href="${cleanBaseUrl}/search?q=${encodeURIComponent(t.query)}">${escapeHtml(t.name)}</a></li>`;
-        });
-        prerenderedHtml += `</ul></section>`;
-        // System links
-        prerenderedHtml += `<section><h2>Site Navigation & Resources</h2><ul>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/">Store Homepage</a></li>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/sitemap">HTML Sitemap Index</a></li>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/sitemap.xml">XML Sitemap for Search Engines</a></li>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/rss.xml">RSS News Feed</a></li>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/terms">Terms of Service</a></li>`;
-        prerenderedHtml += `<li><a href="${cleanBaseUrl}/privacy">Privacy Policy</a></li>`;
-        prerenderedHtml += `</ul></section>`;
-        prerenderedHtml += `</article>\n`;
-        if (html.includes("<body>")) {
-            html = html.replace(/<body>/i, `<body>${prerenderedHtml}`);
-        }
-        else if (html.includes("<body ")) {
-            html = html.replace(/<body.*?>/i, (match) => `${match}${prerenderedHtml}`);
-        }
-        else {
-            html = html.replace(/<\/head>/i, `</head>\n<body>${prerenderedHtml}`);
-        }
-        return html;
+        return (0, seoMeta_1.injectSeoIntoHtml)(rawHtml, seo, fullAppsList, cleanBaseUrl);
     }
-    // Publicly accessible app icon route for client fallbacks and social media link previews
-    app.get(["/api/app-icon/:appIdOrSlug", "/api/apps/:appIdOrSlug/icon"], async (req, res) => {
+    // Publicly accessible app preview & app icon routes for social media link previews (Facebook, WhatsApp, X, Telegram)
+    async function handlePublicAppImageRequest(req, res, mode) {
         try {
             const appIdOrSlug = (req.params.appIdOrSlug || "").trim();
             const host = req.get("x-forwarded-host") || req.get("host") || "appstore.tonygists.name.ng";
             const cleanHost = host.replace(/^https?:\/\//, "");
             const cleanBaseUrl = `https://${cleanHost}`;
             const app = await getAppDetailsForSEO(appIdOrSlug);
-            let icon = app?.iconUrl || app?.icon;
-            if (!icon) {
+            const rawPromo = String(app?.promoBanner || "").trim();
+            const rawFeature = String(app?.featureGraphic || "").trim();
+            let rawIcon = String(app?.iconUrl || app?.icon || "").trim();
+            const rawScreens = Array.isArray(app?.screenshots)
+                ? app.screenshots.map((s) => String(s || "").trim()).filter(Boolean)
+                : [];
+            if (!rawIcon) {
                 const defaultApp = firebase_1.DEFAULT_APPS.find((a) => a.id.toLowerCase() === appIdOrSlug.toLowerCase() ||
                     (a.slug && a.slug.toLowerCase() === appIdOrSlug.toLowerCase()));
                 if (defaultApp) {
-                    icon = defaultApp.iconUrl || defaultApp.icon;
+                    rawIcon = String(defaultApp.iconUrl || defaultApp.icon || "").trim();
                 }
             }
-            // 1. Direct R2 streaming if r2Client is available
+            const candidates = mode === "preview"
+                ? [rawPromo, rawFeature, rawIcon, ...rawScreens].filter((c) => !(0, seoMeta_1.isGenericPlaceholderImage)(c))
+                : [rawIcon].filter((c) => !(0, seoMeta_1.isGenericPlaceholderImage)(c));
+            const cacheHeader = req.query?.v ? "public, max-age=3600" : "public, max-age=60, must-revalidate";
+            // 1. Base64 Data URI
+            for (const cand of candidates) {
+                if (cand.startsWith("data:")) {
+                    const matches = cand.match(/^data:(image\/[a-zA-Z0-9+\-]+);base64,(.+)$/);
+                    if (matches && matches[2]) {
+                        const mimeType = matches[1];
+                        const buffer = Buffer.from(matches[2], "base64");
+                        res.setHeader("Content-Type", mimeType);
+                        res.setHeader("Content-Length", buffer.length);
+                        res.setHeader("Cache-Control", cacheHeader);
+                        res.setHeader("Access-Control-Allow-Origin", "*");
+                        return res.status(200).send(buffer);
+                    }
+                }
+            }
+            // 2. Direct R2 streaming if r2Client is available
             if (r2Client) {
                 const cleanId = (app?.id || appIdOrSlug).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-                const candidateKeys = [
-                    `apps/${cleanId}/icon.jpg`,
-                    `apps/${cleanId}/icon.png`,
-                    app?.iconStoragePath,
-                    app?.iconObjectKey,
-                    extractR2KeyFromInput(icon)
-                ].filter(Boolean);
-                for (const key of candidateKeys) {
+                const candidateKeys = [];
+                for (const cand of candidates) {
+                    if (!cand.startsWith("data:")) {
+                        const k = extractR2KeyFromInput(cand);
+                        if (k) {
+                            candidateKeys.push(k);
+                            if (k.startsWith("uploads/"))
+                                candidateKeys.push(k.replace(/^uploads\//, ""));
+                        }
+                    }
+                }
+                if (mode === "preview") {
+                    candidateKeys.push(`apps/${cleanId}/banner/banner.jpg`, `apps/${cleanId}/banner/banner.png`, `apps/${cleanId}/banner.jpg`, `apps/${cleanId}/banner.png`);
+                }
+                candidateKeys.push(`appstore/apps/${cleanId}/icon/icon.png`, `appstore/apps/${cleanId}/icon/icon.jpg`, `apps/${cleanId}/icon/icon.png`, `apps/${cleanId}/icon/icon.jpg`, `apps/${cleanId}/icon.jpg`, `apps/${cleanId}/icon.png`, app?.iconStoragePath, app?.iconObjectKey);
+                const seen = new Set();
+                for (const rawKey of candidateKeys) {
+                    const key = String(rawKey || "").replace(/^\/+/, "");
+                    if (!key || seen.has(key))
+                        continue;
+                    seen.add(key);
                     try {
                         const meta = await getR2FileMetadata(key);
                         if (meta && (meta.ContentLength || 0) > 0) {
@@ -14726,7 +14510,7 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                             if (r2Res.Body) {
                                 const mime = key.endsWith(".png") ? "image/png" : (key.endsWith(".webp") ? "image/webp" : "image/jpeg");
                                 res.setHeader("Content-Type", r2Res.ContentType || mime);
-                                res.setHeader("Cache-Control", "public, max-age=86400");
+                                res.setHeader("Cache-Control", cacheHeader);
                                 res.setHeader("Access-Control-Allow-Origin", "*");
                                 if (r2Res.ContentLength)
                                     res.setHeader("Content-Length", r2Res.ContentLength);
@@ -14737,39 +14521,24 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                     catch { }
                 }
             }
-            if (icon && typeof icon === "string") {
-                const trimmed = icon.trim();
-                // Base64 Data URI
-                if (trimmed.startsWith("data:")) {
-                    const matches = trimmed.match(/^data:(image\/[a-zA-Z0-9+\-]+);base64,(.+)$/);
-                    if (matches && matches[2]) {
-                        const mimeType = matches[1];
-                        const buffer = Buffer.from(matches[2], "base64");
-                        res.setHeader("Content-Type", mimeType);
-                        res.setHeader("Content-Length", buffer.length);
-                        res.setHeader("Cache-Control", "public, max-age=86400");
-                        res.setHeader("Access-Control-Allow-Origin", "*");
-                        return res.status(200).send(buffer);
-                    }
-                }
-                // Relative upload or asset path
-                if (trimmed.startsWith("/") || trimmed.startsWith("uploads/")) {
-                    const relativePath = trimmed.startsWith("/") ? trimmed.substring(1) : trimmed;
+            // 3. Relative upload or asset path on disk, or external HTTPS URL
+            for (const cand of candidates) {
+                if (cand.startsWith("/") || cand.startsWith("uploads/")) {
+                    const relativePath = cand.startsWith("/") ? cand.substring(1) : cand;
                     const diskPath = path_1.default.join(process.cwd(), relativePath);
                     if (fs_1.default.existsSync(diskPath)) {
-                        res.setHeader("Cache-Control", "public, max-age=86400");
+                        res.setHeader("Cache-Control", cacheHeader);
                         res.setHeader("Access-Control-Allow-Origin", "*");
                         return res.sendFile(diskPath);
                     }
                     return res.redirect(302, `${cleanBaseUrl}/${relativePath}`);
                 }
-                // Absolute HTTP/HTTPS URL
-                if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                    const targetUrl = trimmed.replace(/^http:/, "https:");
+                if (cand.startsWith("http://") || cand.startsWith("https://")) {
+                    const targetUrl = cand.replace(/^http:/, "https:").replace(/ /g, "%20");
                     return res.redirect(302, targetUrl);
                 }
             }
-            // Default fallback store icon
+            // 4. Default fallback store icon
             const defaultIconPath = path_1.default.join(process.cwd(), "public", "android-chrome-512x512.png");
             if (fs_1.default.existsSync(defaultIconPath)) {
                 res.setHeader("Content-Type", "image/png");
@@ -14780,10 +14549,12 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
             return res.redirect(302, `${cleanBaseUrl}/android-chrome-512x512.png`);
         }
         catch (err) {
-            console.error("Error serving app icon endpoint:", err);
-            return res.status(404).send("App icon not found");
+            console.error("Error serving app image endpoint:", err);
+            return res.status(404).send("App image not found");
         }
-    });
+    }
+    app.get("/api/app-preview/:appIdOrSlug", (req, res) => handlePublicAppImageRequest(req, res, "preview"));
+    app.get(["/api/app-icon/:appIdOrSlug", "/api/apps/:appIdOrSlug/icon"], (req, res) => handlePublicAppImageRequest(req, res, "icon"));
     // Catch any unmatched /api/* requests and return JSON instead of HTML
     app.all("/api/*", (req, res) => {
         return res.status(404).json({
@@ -14828,7 +14599,11 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                     html = html.replace("<head>", `<head>\n${preamble}`);
                 }
                 html = await transformHtmlForSEO(html, req.path, req.query, baseUrl);
-                res.status(200).set({ "Content-Type": "text/html" }).end(html);
+                res.status(200).set({
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "public, max-age=0, must-revalidate",
+                    "X-SEO-Rendered": "express-dev-ssr"
+                }).end(html);
             }
             catch (e) {
                 next(e);
@@ -14846,7 +14621,11 @@ Feed: https://appstore.tonygists.name.ng/rss.xml
                 const baseUrl = `https://${cleanHost}`;
                 const template = fs_1.default.readFileSync(path_1.default.join(distPath, "index.html"), "utf-8");
                 const html = await transformHtmlForSEO(template, req.path, req.query, baseUrl);
-                res.status(200).set({ "Content-Type": "text/html" }).end(html);
+                res.status(200).set({
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "public, max-age=0, must-revalidate",
+                    "X-SEO-Rendered": "express-prod-ssr"
+                }).end(html);
             }
             catch (e) {
                 res.sendFile(path_1.default.join(distPath, "index.html"));

@@ -28,11 +28,23 @@ import {
   getLagosDateString,
   resolveLagosDateRange,
 } from "./src/lib/lagosTime";
+import {
+  buildSeoMetadata,
+  injectSeoIntoHtml,
+  extractTargetAppIdentifier,
+  isGenericPlaceholderImage,
+  safeEncodeImageUrl,
+  inferImageMimeType,
+  slugifyAppName,
+} from "./src/lib/seoMeta";
 
 export interface Env {
   DB: D1Database;
   APPS_BUCKET?: R2Bucket;
   BUCKET?: R2Bucket;
+  ASSETS?: Fetcher | {
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  };
   R2_PUBLIC_URL?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
   RESEND_API_KEY?: string;
@@ -679,6 +691,415 @@ async function dispatchFcmBroadcast(
   }
 }
 
+export async function findWorkerAppByIdOrSlug(env: Env, rawIdentifier: string): Promise<any | null> {
+  const cleanId = String(rawIdentifier || "").trim();
+  if (!cleanId || !env.DB) return null;
+  const cleanLower = cleanId.toLowerCase();
+
+  try {
+    await ensureWorkerDatabaseReady(env);
+  } catch {
+    // Proceed cleanly even if schema init throws
+  }
+
+  try {
+    const directRow: any = await env.DB.prepare(`
+      SELECT * FROM apps
+      WHERE (id = ? OR LOWER(id) = ? OR LOWER(slug) = ? OR package_name = ?)
+        AND (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
+        AND (published = 1 OR published = '1' OR published IS NULL)
+        AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+        AND id NOT IN (SELECT id FROM deleted_apps)
+      LIMIT 1
+    `).bind(cleanId, cleanLower, cleanLower, cleanId).first();
+
+    if (directRow) {
+      return formatAppRow(directRow);
+    }
+
+    // Fallback scan for generated slug matches (e.g. slugified app name)
+    const { results } = await env.DB.prepare(`
+      SELECT * FROM apps
+      WHERE (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
+        AND (published = 1 OR published = '1' OR published IS NULL)
+        AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+        AND id NOT IN (SELECT id FROM deleted_apps)
+      ORDER BY updated_at DESC
+    `).all();
+
+    for (const r of results || []) {
+      const app = formatAppRow(r);
+      if (!app) continue;
+      const gSlug = slugifyAppName(app.name || "");
+      const aSlug = slugifyAppName(app.slug || "");
+      if (gSlug === cleanLower || aSlug === cleanLower) {
+        return app;
+      }
+    }
+  } catch (err) {
+    console.warn("[Worker SEO App Lookup Warning]:", err);
+  }
+  return null;
+}
+
+export async function listWorkerPublicAppsForSeo(env: Env): Promise<any[]> {
+  if (!env.DB) return [];
+  try {
+    const { results } = await env.DB.prepare(`
+      SELECT id, name, slug, short_description, description, category, updated_at
+      FROM apps
+      WHERE (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
+        AND (published = 1 OR published = '1' OR published IS NULL)
+        AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+        AND id NOT IN (SELECT id FROM deleted_apps)
+      ORDER BY updated_at DESC
+      LIMIT 80
+    `).all();
+    return (results || []).map(formatAppRow).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function isWorkerHtmlRoute(pathname: string, request: Request): boolean {
+  const path = pathname.endsWith("/") && pathname.length > 1 ? pathname.slice(0, -1) : pathname;
+  if (path.startsWith("/api/") || path.startsWith("/assets/") || path.startsWith("/locales/")) {
+    return false;
+  }
+  if (
+    path === "/" ||
+    path.startsWith("/app/") ||
+    path.startsWith("/apps/") ||
+    path.startsWith("/category/") ||
+    path === "/search" ||
+    path === "/sitemap" ||
+    path === "/site-directory" ||
+    path === "/seo-directory" ||
+    path === "/terms" ||
+    path === "/privacy" ||
+    path === "/gdpr" ||
+    path === "/gdpr-privacy-policy" ||
+    path === "/wishlist" ||
+    path === "/downloads" ||
+    path === "/purchases" ||
+    path === "/admin" ||
+    path.startsWith("/admin/")
+  ) {
+    return true;
+  }
+  if (/\.[a-z0-9]{1,8}$/i.test(path)) {
+    return false;
+  }
+  const accept = (request.headers.get("Accept") || "").toLowerCase();
+  const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+  const isSocialOrSearchCrawler =
+    /facebookexternalhit|facebot|whatsapp|twitterbot|linkedinbot|slackbot|discordbot|telegrambot|pinterest|googlebot|bingbot|applebot|yandex/i.test(ua);
+  return isSocialOrSearchCrawler || accept.includes("text/html");
+}
+
+export async function renderWorkerSeoHtmlResponse(
+  request: Request,
+  env: Env,
+  rawHtml: string,
+  rendererTag: string = "cloudflare-worker-ssr"
+): Promise<Response> {
+  const url = new URL(request.url);
+  const queryObj: Record<string, string> = {};
+  url.searchParams.forEach((v, k) => {
+    queryObj[k] = v;
+  });
+
+  const baseUrl = `https://${url.host}`;
+  const extracted = extractTargetAppIdentifier(url.pathname, queryObj);
+  const targetApp = extracted.identifier
+    ? await findWorkerAppByIdOrSlug(env, extracted.identifier)
+    : null;
+  const appsList = await listWorkerPublicAppsForSeo(env);
+
+  const seo = buildSeoMetadata({
+    reqPath: url.pathname,
+    query: queryObj,
+    baseUrl,
+    app: targetApp,
+    r2PublicUrl: env.R2_PUBLIC_URL || "https://download.tonygists.name.ng",
+  });
+
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "public, max-age=0, must-revalidate",
+    "ETag": seo.etag,
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "index, follow",
+    "X-SEO-Rendered": rendererTag,
+    "Access-Control-Allow-Origin": "*",
+  };
+
+  if (ifNoneMatch && ifNoneMatch === seo.etag) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+
+  const transformedHtml = injectSeoIntoHtml(rawHtml, seo, appsList, baseUrl);
+  return new Response(request.method === "HEAD" ? null : transformedHtml, {
+    status: 200,
+    headers: baseHeaders,
+  });
+}
+
+function decodeBase64DataUri(dataUri: string): { mimeType: string; bytes: Uint8Array } | null {
+  const m = dataUri.match(/^data:(image\/[a-zA-Z0-9+\-]+);base64,(.+)$/);
+  if (!m || !m[2]) return null;
+  try {
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { mimeType: m[1], bytes };
+  } catch {
+    return null;
+  }
+}
+
+async function serveWorkerPublicAppImage(
+  request: Request,
+  env: Env,
+  rawIdentifier: string,
+  mode: "preview" | "icon",
+  baseHeaders: Record<string, string>
+): Promise<Response> {
+  const url = new URL(request.url);
+  const identifier = decodeURIComponent(rawIdentifier || "").trim();
+  const app = await findWorkerAppByIdOrSlug(env, identifier);
+
+  const rawPromo = String(app?.promoBanner || "").trim();
+  const rawFeature = String(app?.featureGraphic || "").trim();
+  const rawIcon = String(app?.iconUrl || app?.icon || "").trim();
+  const rawScreens: string[] = Array.isArray(app?.screenshots)
+    ? app.screenshots.map((s: any) => String(s || "").trim()).filter(Boolean)
+    : [];
+
+  const candidates =
+    mode === "preview"
+      ? [rawPromo, rawFeature, rawIcon, ...rawScreens].filter((c) => !isGenericPlaceholderImage(c))
+      : [rawIcon].filter((c) => !isGenericPlaceholderImage(c));
+
+  const cacheHeader = url.searchParams.has("v")
+    ? "public, max-age=3600, s-maxage=3600"
+    : "public, max-age=60, must-revalidate";
+
+  // 1. Direct Base64 Data URI decode
+  for (const cand of candidates) {
+    if (cand.startsWith("data:image/")) {
+      const decoded = decodeBase64DataUri(cand);
+      if (decoded && decoded.bytes.byteLength > 0) {
+        return new Response(request.method === "HEAD" ? null : decoded.bytes, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            "Content-Type": decoded.mimeType,
+            "Content-Length": String(decoded.bytes.byteLength),
+            "Cache-Control": cacheHeader,
+          },
+        });
+      }
+    }
+  }
+
+  // 2. Direct Cloudflare R2 Bucket Lookup (candidate keys + app_assets table + conventional paths)
+  try {
+    const bucket = env.APPS_BUCKET || env.BUCKET;
+    if (bucket) {
+      const cleanAppId = String(app?.id || identifier).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+      const keyCandidates: string[] = [];
+
+      for (const cand of candidates) {
+        if (!cand.startsWith("data:")) {
+          const cleaned = cleanR2Key(cand);
+          if (cleaned) {
+            keyCandidates.push(cleaned);
+            if (cleaned.startsWith("uploads/")) {
+              keyCandidates.push(cleaned.replace(/^uploads\//, ""));
+            }
+            try {
+              const decodedKey = decodeURIComponent(cleaned);
+              if (decodedKey !== cleaned) keyCandidates.push(decodedKey);
+            } catch {}
+          }
+        }
+      }
+
+      if (env.DB && cleanAppId) {
+        try {
+          const assetTypes = mode === "preview" ? "('banner', 'feature', 'icon', 'screenshot')" : "('icon')";
+          const { results } = await env.DB.prepare(
+            `SELECT r2_key FROM app_assets WHERE LOWER(app_id) = ? AND asset_type IN ${assetTypes} ORDER BY updated_at DESC LIMIT 8`
+          ).bind(cleanAppId).all();
+          for (const row of results || []) {
+            if ((row as any)?.r2_key) keyCandidates.push(String((row as any).r2_key));
+          }
+        } catch {}
+      }
+
+      if (mode === "preview") {
+        keyCandidates.push(
+          `apps/${cleanAppId}/banner/banner.jpg`,
+          `apps/${cleanAppId}/banner/banner.png`,
+          `apps/${cleanAppId}/banner.jpg`,
+          `apps/${cleanAppId}/banner.png`
+        );
+      }
+      keyCandidates.push(
+        `appstore/apps/${cleanAppId}/icon/icon.png`,
+        `appstore/apps/${cleanAppId}/icon/icon.jpg`,
+        `apps/${cleanAppId}/icon/icon.png`,
+        `apps/${cleanAppId}/icon/icon.jpg`,
+        `apps/${cleanAppId}/icon.png`,
+        `apps/${cleanAppId}/icon.jpg`
+      );
+
+      const tried = new Set<string>();
+      for (const rawKey of keyCandidates) {
+        const key = rawKey.replace(/^\/+/, "");
+        if (!key || tried.has(key)) continue;
+        tried.add(key);
+        const obj = request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
+        if (obj && obj.size > 0) {
+          const ct = obj.httpMetadata?.contentType || inferImageMimeType(key) || "image/jpeg";
+          return new Response(request.method === "HEAD" ? null : (obj as R2ObjectBody).body, {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              "Content-Type": ct,
+              "Content-Length": String(obj.size),
+              "Cache-Control": cacheHeader,
+              "ETag": obj.httpEtag || "",
+            },
+          });
+        }
+      }
+    }
+  } catch (r2Err) {
+    console.warn("[Worker Public App Image R2 Error]:", r2Err);
+  }
+
+  // 3. Fetch valid external HTTPS candidate directly (avoiding recursion into /api/app-preview or /api/app-icon)
+  for (const cand of candidates) {
+    if (/^https?:\/\//i.test(cand) && !/\/api\/(app-preview|app-icon)\//i.test(cand)) {
+      const targetUrl = safeEncodeImageUrl(cand);
+      try {
+        const upstream = await fetch(targetUrl, { method: request.method === "HEAD" ? "HEAD" : "GET" });
+        const ct = upstream.headers.get("content-type") || "";
+        if (upstream.ok && ct.toLowerCase().startsWith("image/")) {
+          const outHeaders: Record<string, string> = {
+            ...baseHeaders,
+            "Content-Type": ct,
+            "Cache-Control": cacheHeader,
+          };
+          const cl = upstream.headers.get("content-length");
+          if (cl) outHeaders["Content-Length"] = cl;
+          return new Response(request.method === "HEAD" ? null : upstream.body, {
+            status: 200,
+            headers: outHeaders,
+          });
+        }
+      } catch {}
+    }
+  }
+
+  // 4. Fallback to store icon asset
+  if (env.ASSETS) {
+    try {
+      const assetRes = await env.ASSETS.fetch(new Request(new URL("/android-chrome-512x512.png", url.origin)));
+      if (assetRes.ok) {
+        return new Response(request.method === "HEAD" ? null : assetRes.body, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=3600",
+          },
+        });
+      }
+    } catch {}
+  }
+
+  return Response.redirect(`${url.origin}/android-chrome-512x512.png`, 302);
+}
+
+async function serveWorkerUploadFromR2(
+  request: Request,
+  env: Env,
+  rawPathname: string,
+  baseHeaders: Record<string, string>
+): Promise<Response | null> {
+  const bucket = env.APPS_BUCKET || env.BUCKET;
+  if (!bucket) return null;
+
+  const cleanRel = rawPathname.replace(/^\/+/, "");
+  const withoutUploads = cleanRel.replace(/^uploads\//, "");
+  let decodedRel = cleanRel;
+  let decodedWithout = withoutUploads;
+  try {
+    decodedRel = decodeURIComponent(cleanRel);
+    decodedWithout = decodeURIComponent(withoutUploads);
+  } catch {}
+
+  const candidateKeys = Array.from(
+    new Set([cleanRel, decodedRel, withoutUploads, decodedWithout].filter(Boolean))
+  );
+
+  for (const key of candidateKeys) {
+    try {
+      const obj = request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
+      if (obj && obj.size > 0) {
+        const ct = obj.httpMetadata?.contentType || inferImageMimeType(key) || "application/octet-stream";
+        return new Response(request.method === "HEAD" ? null : (obj as R2ObjectBody).body, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            "Content-Type": ct,
+            "Content-Length": String(obj.size),
+            "Cache-Control": "public, max-age=86400",
+            "ETag": obj.httpEtag || "",
+          },
+        });
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function invalidateWorkerSeoCache(
+  requestUrl: string,
+  identifiers: Array<string | undefined | null>,
+  ctx?: ExecutionContext
+): void {
+  try {
+    const cacheStorage = typeof caches !== "undefined" ? (caches as any).default : null;
+    if (!cacheStorage || typeof cacheStorage.delete !== "function") return;
+    const origin = new URL(requestUrl).origin;
+    const urlsToPurge = new Set<string>([`${origin}/`, `${origin}/sitemap`]);
+    for (const rawId of identifiers) {
+      const clean = String(rawId || "").trim();
+      if (!clean) continue;
+      const enc = encodeURIComponent(clean);
+      urlsToPurge.add(`${origin}/app/${enc}`);
+      urlsToPurge.add(`${origin}/apps/${enc}`);
+      urlsToPurge.add(`${origin}/?app=${enc}`);
+      urlsToPurge.add(`${origin}/api/app-preview/${enc}`);
+      urlsToPurge.add(`${origin}/api/app-icon/${enc}`);
+    }
+    const purgePromise = Promise.all(
+      Array.from(urlsToPurge).map((u) => cacheStorage.delete(new Request(u)).catch(() => false))
+    );
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(purgePromise);
+    }
+  } catch {}
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -693,6 +1114,43 @@ export default {
     }
 
     try {
+      // 0A. PUBLIC APP PREVIEW & ICON ROUTES FOR SOCIAL CRAWLERS (Facebook, WhatsApp, X, Telegram)
+      if ((method === "GET" || method === "HEAD") && path.match(/^\/api\/app-preview\/[^\/]+$/)) {
+        const idOrSlug = path.slice("/api/app-preview/".length);
+        return serveWorkerPublicAppImage(request, env, idOrSlug, "preview", headers);
+      }
+      if ((method === "GET" || method === "HEAD") && (path.match(/^\/api\/app-icon\/[^\/]+$/) || path.match(/^\/api\/apps\/[^\/]+\/icon$/))) {
+        const parts = path.split("/");
+        const idOrSlug = path.endsWith("/icon") ? parts[3] : parts[3];
+        return serveWorkerPublicAppImage(request, env, idOrSlug, "icon", headers);
+      }
+
+      // 0B. STATIC /uploads/* R2 FALLBACK
+      if ((method === "GET" || method === "HEAD") && rawPath.startsWith("/uploads/")) {
+        if (env.ASSETS) {
+          const assetRes = await env.ASSETS.fetch(request).catch(() => null);
+          const ct = (assetRes?.headers.get("content-type") || "").toLowerCase();
+          if (assetRes && assetRes.ok && !ct.includes("text/html")) {
+            return assetRes;
+          }
+        }
+        const r2Res = await serveWorkerUploadFromR2(request, env, rawPath, headers);
+        if (r2Res) return r2Res;
+      }
+
+      // 0C. SSR HTML METADATA INJECTION FOR APP & STORE ROUTES (when served via Worker Assets)
+      if ((method === "GET" || method === "HEAD") && !path.startsWith("/api/") && env.ASSETS) {
+        if (isWorkerHtmlRoute(rawPath, request)) {
+          const indexReq = new Request(new URL("/index.html", url.origin), { method: "GET" });
+          const indexRes = await env.ASSETS.fetch(indexReq);
+          if (indexRes.ok) {
+            const rawHtml = await indexRes.text();
+            return renderWorkerSeoHtmlResponse(request, env, rawHtml, "cloudflare-worker-ssr");
+          }
+        }
+        return env.ASSETS.fetch(request);
+      }
+
       // 1. HEALTH CHECK & AUTO SCHEMA VERIFICATION: GET /api/health
       if (path === "/api/health" && method === "GET") {
         let d1Ok = false;
@@ -1406,6 +1864,8 @@ export default {
           secondaryWarnings.push(`Publishing audit log warning: ${auditErr?.message || String(auditErr)}`);
         }
 
+        invalidateWorkerSeoCache(request.url, [cleanId, updatedApp.slug, slugifyAppName(updatedApp.name)], ctx);
+
         return Response.json({
           success: true,
           verifiedInD1: true,
@@ -1480,6 +1940,8 @@ export default {
           }
         } catch (_) {}
 
+        invalidateWorkerSeoCache(request.url, [appId], ctx);
+
         return Response.json({
           success: true,
           appId,
@@ -1510,6 +1972,7 @@ export default {
             uid: permAuth.uid,
             email: permAuth.email,
           });
+          invalidateWorkerSeoCache(request.url, [appId], ctx);
           return Response.json(result, { status: result.status, headers });
         } else {
           await env.DB.prepare(`
@@ -1522,6 +1985,7 @@ export default {
             "UPDATE apps SET status = 'deleted', published = 0, updated_at = ? WHERE id = ? OR LOWER(id) = ?"
           ).bind(now, appId, appId).run();
 
+          invalidateWorkerSeoCache(request.url, [appId], ctx);
           return Response.json({
             success: true,
             message: `App ${appId} marked as deleted in D1 database.`
@@ -1546,6 +2010,7 @@ export default {
           "UPDATE apps SET status = 'published', published = 1, updated_at = ? WHERE id = ?"
         ).bind(new Date().toISOString(), appId).run();
 
+        invalidateWorkerSeoCache(request.url, [appId], ctx);
         return Response.json({
           success: true,
           message: `App ${appId} restored successfully.`
@@ -2544,6 +3009,8 @@ export default {
         } catch (auditErr: any) {
           secondaryWarnings.push(`Publishing audit log warning: ${auditErr?.message || String(auditErr)}`);
         }
+
+        invalidateWorkerSeoCache(request.url, [targetId, updatedApp?.slug, slugifyAppName(updatedApp?.name)], ctx);
 
         return Response.json({
           success: true,
