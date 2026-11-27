@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -42,6 +42,8 @@ export const REQUIRED_TABLES = [
   "r2_cleanup_queue",
   "r2_cleanup_audit_logs",
   "kv_documents",
+  "user_two_factor",
+  "mfa_challenges",
 ] as const;
 
 export interface D1InitReport {
@@ -490,6 +492,39 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     updated_at TEXT,
     PRIMARY KEY (collection, id)
   )`,
+
+  user_two_factor: `CREATE TABLE IF NOT EXISTS user_two_factor (
+    user_id TEXT PRIMARY KEY,
+    email TEXT,
+    enabled INTEGER DEFAULT 0,
+    method TEXT DEFAULT 'totp',
+    firebase_mfa_uid TEXT,
+    active_secret_enc TEXT,
+    pending_secret_enc TEXT,
+    pending_expires_at TEXT,
+    pending_created_at TEXT,
+    last_used_step INTEGER DEFAULT -1,
+    pending_last_used_step INTEGER DEFAULT -1,
+    recovery_codes_json TEXT DEFAULT '[]',
+    recovery_codes_remaining INTEGER DEFAULT 0,
+    failed_attempts INTEGER DEFAULT 0,
+    locked_until TEXT,
+    last_reauth_at TEXT,
+    enrolled_at TEXT,
+    updated_at TEXT
+  )`,
+
+  mfa_challenges: `CREATE TABLE IF NOT EXISTS mfa_challenges (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    email TEXT,
+    challenge_type TEXT DEFAULT 'login',
+    expires_at TEXT NOT NULL,
+    used INTEGER DEFAULT 0,
+    attempts INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    verified_at TEXT
+  )`,
 };
 
 const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string }>> = {
@@ -680,6 +715,25 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "admin_email", definition: "TEXT" },
     { name: "sent_at", definition: "TEXT" },
   ],
+  user_two_factor: [
+    { name: "email", definition: "TEXT" },
+    { name: "enabled", definition: "INTEGER DEFAULT 0" },
+    { name: "method", definition: "TEXT DEFAULT 'totp'" },
+    { name: "firebase_mfa_uid", definition: "TEXT" },
+    { name: "active_secret_enc", definition: "TEXT" },
+    { name: "pending_secret_enc", definition: "TEXT" },
+    { name: "pending_expires_at", definition: "TEXT" },
+    { name: "pending_created_at", definition: "TEXT" },
+    { name: "last_used_step", definition: "INTEGER DEFAULT -1" },
+    { name: "pending_last_used_step", definition: "INTEGER DEFAULT -1" },
+    { name: "recovery_codes_json", definition: "TEXT DEFAULT '[]'" },
+    { name: "recovery_codes_remaining", definition: "INTEGER DEFAULT 0" },
+    { name: "failed_attempts", definition: "INTEGER DEFAULT 0" },
+    { name: "locked_until", definition: "TEXT" },
+    { name: "last_reauth_at", definition: "TEXT" },
+    { name: "enrolled_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+  ],
 };
 
 const CREATE_INDEX_STATEMENTS = [
@@ -716,6 +770,9 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_queue_status ON r2_cleanup_queue(status)",
   "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_queue_app ON r2_cleanup_queue(app_id)",
   "CREATE INDEX IF NOT EXISTS idx_r2_cleanup_audit_created ON r2_cleanup_audit_logs(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_user_two_factor_email ON user_two_factor(email)",
+  "CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id)",
+  "CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {

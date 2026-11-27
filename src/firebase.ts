@@ -10,6 +10,13 @@ import {
   signInWithEmailAndPassword as firebaseSignInWithEmailAndPassword,
   createUserWithEmailAndPassword as firebaseCreateUserWithEmailAndPassword,
   sendEmailVerification as firebaseSendEmailVerification,
+  reauthenticateWithCredential as firebaseReauthenticateWithCredential,
+  reauthenticateWithPopup as firebaseReauthenticateWithPopup,
+  EmailAuthProvider,
+  GoogleAuthProvider,
+  multiFactor,
+  TotpMultiFactorGenerator,
+  getMultiFactorResolver,
   type User as FirebaseUser
 } from "firebase/auth";
 import firebaseConfig from "../firebase-applet-config.json";
@@ -28,13 +35,25 @@ export const auth = getAuth(app);
 export const googleProvider = new FirebaseGoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 
-// Re-export Auth functions
-export { signInWithPopup, signInWithRedirect, getRedirectResult, FirebaseUser };
+// Re-export Auth functions & MFA helpers
+export {
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  FirebaseUser,
+  EmailAuthProvider,
+  GoogleAuthProvider,
+  multiFactor,
+  TotpMultiFactorGenerator,
+  getMultiFactorResolver,
+};
 export const onAuthStateChanged = firebaseOnAuthStateChanged;
 export const signOut = firebaseSignOut;
 export const signInWithEmailAndPassword = firebaseSignInWithEmailAndPassword;
 export const createUserWithEmailAndPassword = firebaseCreateUserWithEmailAndPassword;
 export const sendEmailVerification = firebaseSendEmailVerification;
+export const reauthenticateWithCredential = firebaseReauthenticateWithCredential;
+export const reauthenticateWithPopup = firebaseReauthenticateWithPopup;
 
 // --- MOCK DATABASE PROXY (NO FIREBASE FIRESTORE SDK) ---
 // These functions act as proxies to the application's own /api/db endpoints.
@@ -196,6 +215,21 @@ export async function recordDownload(userIdOrAppId?: any, maybeAppId?: any, mayb
   if (!targetId) return null;
   return fetch(`/api/apps/${targetId}/download`, { method: "POST" }).catch(() => {});
 }
+let inMemoryMfaSessionToken: string | null = null;
+let inMemoryPendingAuthUid: string | null = null;
+
+export function setClientMfaSessionToken(token: string | null) {
+  inMemoryMfaSessionToken = token && String(token).trim() ? String(token).trim() : null;
+}
+
+export function getClientMfaSessionToken(): string | null {
+  return inMemoryMfaSessionToken;
+}
+
+export function setClientPendingAuthUid(uid: string | null) {
+  inMemoryPendingAuthUid = uid && String(uid).trim() ? String(uid).trim() : null;
+}
+
 export async function getClientAuthToken(): Promise<string> {
   try {
     if (auth.currentUser) {
@@ -203,6 +237,9 @@ export async function getClientAuthToken(): Promise<string> {
       if (idToken) return idToken;
     }
   } catch {}
+  if (inMemoryPendingAuthUid && inMemoryPendingAuthUid.startsWith("user_")) {
+    return inMemoryPendingAuthUid;
+  }
   try {
     const uid = localStorage.getItem("current_uid") || "";
     if (uid.startsWith("user_")) return uid;
@@ -214,6 +251,7 @@ export async function getClientAuthHeaders(extra: Record<string, string> = {}): 
   const headers: Record<string, string> = { ...extra };
   const token = await getClientAuthToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (inMemoryMfaSessionToken) headers["X-MFA-Session"] = inMemoryMfaSessionToken;
   return headers;
 }
 

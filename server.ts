@@ -104,6 +104,14 @@ import {
   classifyR2ApkObject,
   extractAppFolderIdFromKey,
 } from "./src/lib/r2KeyUtils";
+import {
+  handleMfaApiRoute,
+  enforceMfaOnProtectedRequest,
+  verifyMfaSessionProof,
+  type MfaStorageAdapter,
+  type UserTwoFactorRow,
+  type MfaChallengeRow,
+} from "./src/lib/mfaService";
 
 const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
   ALL_PERMISSIONS.flatMap((p) => [
@@ -444,6 +452,55 @@ try {
   }
 } catch (e) {
   console.warn("Failed to initialize sqlite schema from schema.sql:", e);
+}
+
+// Ensure MFA & KV tables exist even on pre-existing local SQLite databases
+try {
+  localSqliteDb.exec(`
+    CREATE TABLE IF NOT EXISTS kv_documents (
+      collection TEXT NOT NULL,
+      id TEXT NOT NULL,
+      data TEXT NOT NULL,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (collection, id)
+    );
+    CREATE TABLE IF NOT EXISTS user_two_factor (
+      user_id TEXT PRIMARY KEY,
+      email TEXT,
+      enabled INTEGER DEFAULT 0,
+      method TEXT DEFAULT 'totp',
+      firebase_mfa_uid TEXT,
+      active_secret_enc TEXT,
+      pending_secret_enc TEXT,
+      pending_expires_at TEXT,
+      pending_created_at TEXT,
+      last_used_step INTEGER DEFAULT -1,
+      pending_last_used_step INTEGER DEFAULT -1,
+      recovery_codes_json TEXT,
+      recovery_codes_remaining INTEGER DEFAULT 0,
+      failed_attempts INTEGER DEFAULT 0,
+      locked_until TEXT,
+      last_reauth_at TEXT,
+      enrolled_at TEXT,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_two_factor_email ON user_two_factor(email);
+    CREATE TABLE IF NOT EXISTS mfa_challenges (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      email TEXT,
+      challenge_type TEXT DEFAULT 'login',
+      expires_at TEXT NOT NULL,
+      used INTEGER DEFAULT 0,
+      attempts INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      verified_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id);
+    CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at);
+  `);
+} catch (e) {
+  console.warn("Failed to ensure MFA tables in local SQLite:", e);
 }
 
 // Seed apps table from local db_apps.json if apps table is empty
@@ -2696,9 +2753,257 @@ async function resolveServerUserProfile(uid: string, email: string): Promise<any
   return userData;
 }
 
-async function verifyExpressRequestIdentity(req: any): Promise<
-  { ok: true; uid: string; email: string; role: string; user: any } |
+async function verifyFirebaseBearerTokenRaw(token: string): Promise<
+  { ok: true; uid: string; email: string; authTimeSec?: number; firebaseSecondFactor?: string | null } |
   { ok: false; status: number; message: string }
+> {
+  try {
+    const decoded: any = await getAuth().verifyIdToken(token);
+    const firebaseSecondFactor =
+      typeof decoded?.firebase?.sign_in_second_factor === "string"
+        ? decoded.firebase.sign_in_second_factor
+        : null;
+    return {
+      ok: true,
+      uid: decoded.uid,
+      email: String(decoded.email || "").toLowerCase().trim(),
+      authTimeSec: typeof decoded.auth_time === "number" ? decoded.auth_time : undefined,
+      firebaseSecondFactor,
+    };
+  } catch {
+    try {
+      const [headerB64, payloadB64, sigB64] = token.split(".");
+      const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+      const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (header?.alg !== "RS256" || !header?.kid || typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
+        return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+      }
+      if (payload?.aud !== "tonygists-app-store-ad00c" || payload?.iss !== "https://securetoken.google.com/tonygists-app-store-ad00c") {
+        return { ok: false, status: 401, message: "Invalid authentication token claims." };
+      }
+      if (!expressJwksCache || Date.now() - expressJwksCache.fetchedAt > 3600_000 || !expressJwksCache.keys.some((k) => k.kid === header.kid)) {
+        const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+        const jwksJson: any = await jwksRes.json();
+        expressJwksCache = { keys: Array.isArray(jwksJson?.keys) ? jwksJson.keys : [], fetchedAt: Date.now() };
+      }
+      const jwk = expressJwksCache.keys.find((k) => k.kid === header.kid);
+      if (!jwk) {
+        return { ok: false, status: 401, message: "Unable to verify authentication key." };
+      }
+      const pubKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+      const valid = crypto.verify("RSA-SHA256", Buffer.from(`${headerB64}.${payloadB64}`), pubKey, Buffer.from(sigB64, "base64url"));
+      if (!valid) {
+        return { ok: false, status: 401, message: "Invalid authentication token signature." };
+      }
+      const uid = String(payload.user_id || payload.sub || "").trim();
+      const email = String(payload.email || "").toLowerCase().trim();
+      if (!uid) {
+        return { ok: false, status: 401, message: "Token missing user identifier." };
+      }
+      const firebaseSecondFactor =
+        typeof payload?.firebase?.sign_in_second_factor === "string"
+          ? payload.firebase.sign_in_second_factor
+          : null;
+      return {
+        ok: true,
+        uid,
+        email,
+        authTimeSec: typeof payload.auth_time === "number" ? payload.auth_time : undefined,
+        firebaseSecondFactor,
+      };
+    } catch {
+      return { ok: false, status: 401, message: "Invalid or expired authentication token." };
+    }
+  }
+}
+
+function createExpressMfaAdapter(): MfaStorageAdapter {
+  return {
+    getMasterKeyFromEnv: () =>
+      String(process.env.MFA_ENCRYPTION_KEY || process.env.TOTP_ENCRYPTION_SECRET || "").trim(),
+    getKvValue: async (col, id) => {
+      const rows = await executeD1Sql(
+        "SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1",
+        [col, id]
+      ).catch(() => []);
+      return rows?.[0]?.data ? String(rows[0].data) : null;
+    },
+    setKvValue: async (col, id, data) => {
+      const now = new Date().toISOString();
+      await executeD1Sql(
+        `INSERT INTO kv_documents (collection, id, data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+        [col, id, data, now]
+      );
+    },
+    setKvValueIfAbsent: async (col, id, data) => {
+      const now = new Date().toISOString();
+      await executeD1Sql(
+        `INSERT INTO kv_documents (collection, id, data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO NOTHING`,
+        [col, id, data, now]
+      );
+    },
+    getTwoFactorByUser: async (uid, email) => {
+      const normEmail = String(email || "").trim().toLowerCase();
+      const rows = await executeD1Sql(
+        "SELECT * FROM user_two_factor WHERE user_id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1",
+        [uid, normEmail]
+      ).catch(() => []);
+      return (rows?.[0] as UserTwoFactorRow) || null;
+    },
+    upsertTwoFactorRow: async (row) => {
+      await executeD1Sql(
+        `INSERT INTO user_two_factor (
+          user_id, email, enabled, method, firebase_mfa_uid,
+          active_secret_enc, pending_secret_enc, pending_expires_at, pending_created_at,
+          last_used_step, pending_last_used_step, recovery_codes_json, recovery_codes_remaining,
+          failed_attempts, locked_until, last_reauth_at, enrolled_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          email = excluded.email,
+          enabled = excluded.enabled,
+          method = excluded.method,
+          firebase_mfa_uid = excluded.firebase_mfa_uid,
+          active_secret_enc = excluded.active_secret_enc,
+          pending_secret_enc = excluded.pending_secret_enc,
+          pending_expires_at = excluded.pending_expires_at,
+          pending_created_at = excluded.pending_created_at,
+          last_used_step = excluded.last_used_step,
+          pending_last_used_step = excluded.pending_last_used_step,
+          recovery_codes_json = excluded.recovery_codes_json,
+          recovery_codes_remaining = excluded.recovery_codes_remaining,
+          failed_attempts = excluded.failed_attempts,
+          locked_until = excluded.locked_until,
+          last_reauth_at = excluded.last_reauth_at,
+          enrolled_at = excluded.enrolled_at,
+          updated_at = excluded.updated_at`,
+        [
+          row.user_id,
+          row.email || "",
+          row.enabled ? 1 : 0,
+          row.method || "totp",
+          row.firebase_mfa_uid ?? null,
+          row.active_secret_enc ?? null,
+          row.pending_secret_enc ?? null,
+          row.pending_expires_at ?? null,
+          row.pending_created_at ?? null,
+          Number(row.last_used_step ?? -1),
+          Number(row.pending_last_used_step ?? -1),
+          row.recovery_codes_json || "[]",
+          Number(row.recovery_codes_remaining ?? 0),
+          Number(row.failed_attempts ?? 0),
+          row.locked_until ?? null,
+          row.last_reauth_at ?? null,
+          row.enrolled_at ?? null,
+          row.updated_at || new Date().toISOString(),
+        ]
+      );
+    },
+    getChallengeById: async (id) => {
+      const rows = await executeD1Sql(
+        "SELECT * FROM mfa_challenges WHERE id = ? LIMIT 1",
+        [id]
+      ).catch(() => []);
+      return (rows?.[0] as MfaChallengeRow) || null;
+    },
+    insertChallenge: async (row) => {
+      await executeD1Sql(
+        `INSERT INTO mfa_challenges (id, user_id, email, challenge_type, expires_at, used, attempts, created_at, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.user_id,
+          row.email || "",
+          row.challenge_type || "login",
+          row.expires_at,
+          row.used ? 1 : 0,
+          Number(row.attempts || 0),
+          row.created_at,
+          row.verified_at ?? null,
+        ]
+      );
+    },
+    updateChallenge: async (id, patch) => {
+      if (patch.used !== undefined && patch.verified_at !== undefined) {
+        await executeD1Sql(
+          "UPDATE mfa_challenges SET used = ?, verified_at = ? WHERE id = ?",
+          [patch.used ? 1 : 0, patch.verified_at, id]
+        );
+      } else if (patch.attempts !== undefined) {
+        await executeD1Sql(
+          "UPDATE mfa_challenges SET attempts = ? WHERE id = ?",
+          [Number(patch.attempts), id]
+        );
+      }
+    },
+    verifyFirebaseTokenAuthTime: async (token, expectedUid, expectedEmail) => {
+      const check = await verifyFirebaseBearerTokenRaw(token);
+      if (!check.ok) return { ok: false };
+      const uidMatches = check.uid === expectedUid;
+      const emailMatches = Boolean(expectedEmail && check.email && check.email === expectedEmail.toLowerCase().trim());
+      if (!uidMatches && !emailMatches) return { ok: false };
+      return { ok: true, authTimeSec: check.authTimeSec };
+    },
+    verifyPassword: async (uid, email, password) => {
+      const normEmail = String(email || "").trim().toLowerCase();
+      const d1Rows = await executeD1Sql(
+        "SELECT password_hash FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1",
+        [uid, normEmail]
+      ).catch(() => []);
+      const d1Hash = String(d1Rows?.[0]?.password_hash || "").trim();
+      if (d1Hash) {
+        if (d1Hash.startsWith("$2")) {
+          if (bcryptjs.compareSync(password, d1Hash)) return true;
+        } else {
+          const pbkdf2Hex = crypto
+            .pbkdf2Sync(password, "tonygists-d1-auth-salt-v1", 100000, 32, "sha256")
+            .toString("hex");
+          if (pbkdf2Hex === d1Hash) return true;
+        }
+      }
+
+      const fallbackProfile = await resolveServerUserProfile(uid, normEmail).catch(() => null);
+      const localHash = String(fallbackProfile?.passwordHash || "").trim();
+      if (localHash) {
+        if (localHash.startsWith("$2")) {
+          return bcryptjs.compareSync(password, localHash);
+        }
+        const pbkdf2Hex = crypto
+          .pbkdf2Sync(password, "tonygists-d1-auth-salt-v1", 100000, 32, "sha256")
+          .toString("hex");
+        return pbkdf2Hex === localHash;
+      }
+
+      try {
+        const usersSnap = await getDocs(query(collection(db, "users"), where("email", "==", normEmail)));
+        if (!usersSnap.empty) {
+          const docHash = String(usersSnap.docs[0].data()?.passwordHash || "").trim();
+          if (docHash && docHash.startsWith("$2") && bcryptjs.compareSync(password, docHash)) {
+            return true;
+          }
+        }
+      } catch {}
+
+      return false;
+    },
+    writeAuditLog: async (entry) => {
+      const id = `audit_mfa_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      await executeD1Sql(
+        `INSERT INTO audit_logs (id, actor_id, actor_email, action, target_type, target_id, details, created_at)
+         VALUES (?, ?, ?, ?, 'two_factor', ?, ?, ?)`,
+        [id, entry.actorId, entry.actorEmail, entry.action, entry.actorId, entry.details, new Date().toISOString()]
+      ).catch(() => {});
+    },
+  };
+}
+
+async function verifyExpressRequestIdentity(req: any, options?: { allowPendingMfa?: boolean }): Promise<
+  { ok: true; uid: string; email: string; role: string; user: any; authTimeSec?: number; firebaseSecondFactor?: string | null } |
+  { ok: false; status: number; message: string; code?: string }
 > {
   const authHeader = String(req.headers.authorization || "");
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
@@ -2708,44 +3013,20 @@ async function verifyExpressRequestIdentity(req: any): Promise<
 
   let uid = "";
   let email = "";
+  let authTimeSec: number | undefined;
+  let firebaseSecondFactor: string | null = null;
   let userData: any = null;
 
   if (token.split(".").length === 3) {
-    try {
-      const decoded = await getAuth().verifyIdToken(token);
-      uid = decoded.uid;
-      email = String(decoded.email || "").toLowerCase().trim();
-    } catch {
-      try {
-        const [headerB64, payloadB64, sigB64] = token.split(".");
-        const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
-        const payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-        const nowSec = Math.floor(Date.now() / 1000);
-        if (header?.alg !== "RS256" || !header?.kid || typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
-          return { ok: false, status: 401, message: "Invalid or expired authentication token." };
-        }
-        if (payload?.aud !== "tonygists-app-store-ad00c" || payload?.iss !== "https://securetoken.google.com/tonygists-app-store-ad00c") {
-          return { ok: false, status: 401, message: "Invalid authentication token claims." };
-        }
-        if (!expressJwksCache || Date.now() - expressJwksCache.fetchedAt > 3600_000 || !expressJwksCache.keys.some((k) => k.kid === header.kid)) {
-          const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
-          const jwksJson: any = await jwksRes.json();
-          expressJwksCache = { keys: Array.isArray(jwksJson?.keys) ? jwksJson.keys : [], fetchedAt: Date.now() };
-        }
-        const jwk = expressJwksCache.keys.find((k) => k.kid === header.kid);
-        if (!jwk) {
-          return { ok: false, status: 401, message: "Unable to verify authentication key." };
-        }
-        const pubKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
-        const valid = crypto.verify("RSA-SHA256", Buffer.from(`${headerB64}.${payloadB64}`), pubKey, Buffer.from(sigB64, "base64url"));
-        if (!valid) {
-          return { ok: false, status: 401, message: "Invalid authentication token signature." };
-        }
-        uid = String(payload.user_id || payload.sub || "").trim();
-        email = String(payload.email || "").toLowerCase().trim();
-      } catch {
-        return { ok: false, status: 401, message: "Invalid or expired authentication token." };
-      }
+    const jwtCheck = await verifyFirebaseBearerTokenRaw(token);
+    if (!jwtCheck.ok && "status" in jwtCheck) {
+      return { ok: false, status: jwtCheck.status, message: jwtCheck.message };
+    }
+    if (jwtCheck.ok) {
+      uid = jwtCheck.uid;
+      email = jwtCheck.email;
+      authTimeSec = jwtCheck.authTimeSec;
+      firebaseSecondFactor = jwtCheck.firebaseSecondFactor || null;
     }
   } else if (token.startsWith("user_")) {
     userData = await resolveServerUserProfile(token, "");
@@ -2778,7 +3059,26 @@ async function verifyExpressRequestIdentity(req: any): Promise<
   };
   delete effectiveUser.passwordHash;
 
-  return { ok: true, uid, email, role: effectiveRole, user: effectiveUser };
+  if (!options?.allowPendingMfa) {
+    const mfaCheck = await enforceMfaOnProtectedRequest(
+      createExpressMfaAdapter(),
+      { uid, email, role: effectiveRole, authTimeSec, firebaseSecondFactor },
+      {
+        mfaSessionHeader: req.headers["x-mfa-session"] as string | undefined,
+        cookieHeader: req.headers.cookie as string | undefined,
+      }
+    );
+    if (!mfaCheck.allowed && "status" in mfaCheck) {
+      return {
+        ok: false,
+        status: mfaCheck.status,
+        code: mfaCheck.code,
+        message: mfaCheck.message,
+      };
+    }
+  }
+
+  return { ok: true, uid, email, role: effectiveRole, user: effectiveUser, authTimeSec, firebaseSecondFactor };
 }
 
 function hasAnyServerPermission(user: any, permissionKeys: string | string[]): boolean {
@@ -2793,7 +3093,11 @@ function requirePermission(permissionKey: string | string[]) {
     try {
       const auth = await verifyExpressRequestIdentity(req);
       if (!auth.ok && "status" in auth) {
-        return res.status(auth.status).json({ success: false, message: auth.message });
+        return res.status(auth.status).json({
+          success: false,
+          ...(auth.code ? { code: auth.code } : {}),
+          message: auth.message,
+        });
       }
 
       req.user = auth.user;
@@ -2877,7 +3181,7 @@ async function startServer() {
   app.use((req, res, next) => {
     res.header("Access-Control-Allow-Origin", "*");
     res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH");
-    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-User-Uid, X-User-Email");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-User-Uid, X-User-Email, X-MFA-Session");
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
@@ -6118,6 +6422,9 @@ async function startServer() {
   app.get("/api/db/:colName", async (req, res) => {
     try {
       const colName = req.params.colName;
+      if (colName.startsWith("_")) {
+        return res.status(403).json({ success: false, message: "Forbidden: Internal system collection is not accessible." });
+      }
       if (colName === "fraud_reports") {
         const authResult = await authenticateExpressAdmin(req);
         if (!authResult.ok && "status" in authResult) {
@@ -6189,6 +6496,9 @@ async function startServer() {
   app.get("/api/db/:colName/:docId", async (req, res) => {
     try {
       const { colName, docId } = req.params;
+      if (colName.startsWith("_")) {
+        return res.status(403).json({ success: false, message: "Forbidden: Internal system collection is not accessible." });
+      }
       if (colName === "fraud_reports") {
         const authResult = await authenticateExpressAdmin(req);
         if (!authResult.ok && "status" in authResult) {
@@ -6238,6 +6548,9 @@ async function startServer() {
   app.post("/api/db/:colName/:docId", async (req, res) => {
     try {
       const { colName, docId } = req.params;
+      if (colName.startsWith("_")) {
+        return res.status(403).json({ success: false, message: "Forbidden: Internal system collection is not accessible." });
+      }
       if (colName === "fraud_reports") {
         const authResult = await authenticateExpressAdmin(req);
         if (!authResult.ok && "status" in authResult) {
@@ -6320,6 +6633,9 @@ async function startServer() {
   app.delete("/api/db/:colName/:docId", async (req, res) => {
     try {
       const { colName, docId } = req.params;
+      if (colName.startsWith("_")) {
+        return res.status(403).json({ success: false, message: "Forbidden: Internal system collection is not accessible." });
+      }
       if (colName === "fraud_reports") {
         const authResult = await authenticateExpressAdmin(req);
         if (!authResult.ok && "status" in authResult) {
@@ -12819,7 +13135,7 @@ async function startServer() {
 
       const auth = await verifyExpressRequestIdentity(req);
       if (!auth.ok && "status" in auth) {
-        return res.status(auth.status).json({ error: auth.message });
+        return res.status(auth.status).json({ error: auth.message, ...(auth.code ? { code: auth.code } : {}) });
       }
       if (auth.uid !== uid && auth.role !== "super_admin" && !hasUserPermission(auth.user, "users.view")) {
         return res.status(403).json({ error: "Permission denied: cannot view other user profiles." });
@@ -12856,7 +13172,7 @@ async function startServer() {
 
       const auth = await verifyExpressRequestIdentity(req);
       if (!auth.ok && "status" in auth) {
-        return res.status(auth.status).json({ success: false, message: auth.message });
+        return res.status(auth.status).json({ success: false, ...(auth.code ? { code: auth.code } : {}), message: auth.message });
       }
 
       const isSelf = auth.uid === uid;
@@ -14843,8 +15159,98 @@ async function startServer() {
     }
   });
 
-  // API: Login Fallback - verify credentials against the Firestore password hash when Firebase Auth is unreachable/disabled
-  app.post("/api/auth/login-fallback", express.json(), async (req, res) => {
+  // API: Unified Two-Factor Authentication Endpoints (/api/2fa/*)
+  app.all("/api/2fa/*", express.json(), async (req: any, res) => {
+    try {
+      const authCheck = await verifyExpressRequestIdentity(req, { allowPendingMfa: true });
+      const caller = authCheck.ok
+        ? {
+            uid: authCheck.uid,
+            email: authCheck.email,
+            role: authCheck.role,
+            authTimeSec: authCheck.authTimeSec,
+            firebaseSecondFactor: authCheck.firebaseSecondFactor,
+          }
+        : null;
+
+      const isHttps =
+        req.secure ||
+        String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
+
+      const mfaResult = await handleMfaApiRoute(createExpressMfaAdapter(), {
+        path: req.path,
+        method: req.method.toUpperCase(),
+        body: req.body || {},
+        isHttps,
+        headers: {
+          origin: req.headers.origin as string | undefined,
+          host: (req.get("x-forwarded-host") || req.get("host")) as string | undefined,
+          mfaSessionHeader: req.headers["x-mfa-session"] as string | undefined,
+          cookieHeader: req.headers.cookie as string | undefined,
+        },
+        caller,
+      });
+
+      if (!mfaResult) {
+        return res.status(404).json({ success: false, message: "2FA endpoint not found." });
+      }
+      if (mfaResult.setCookie) {
+        res.setHeader("Set-Cookie", mfaResult.setCookie);
+      }
+      res.setHeader("Cache-Control", "no-store, private");
+      return res.status(mfaResult.status).json(mfaResult.body);
+    } catch (err: any) {
+      console.error("[/api/2fa/*] Error:", err?.message || err);
+      return res.status(500).json({ success: false, message: "Two-factor authentication service error." });
+    }
+  });
+
+  // API: Current authenticated user & MFA session state
+  app.get("/api/auth/me", async (req: any, res) => {
+    try {
+      const authCheck = await verifyExpressRequestIdentity(req, { allowPendingMfa: true });
+      if (!authCheck.ok) {
+        return res.status(200).json({ success: false, user: null });
+      }
+      const mfaAdapter = createExpressMfaAdapter();
+      const mfaRow = await mfaAdapter.getTwoFactorByUser(authCheck.uid, authCheck.email).catch(() => null);
+      const proof = await verifyMfaSessionProof(
+        mfaAdapter,
+        mfaRow,
+        {
+          mfaSessionHeader: req.headers["x-mfa-session"] as string | undefined,
+          cookieHeader: req.headers.cookie as string | undefined,
+        },
+        {
+          uid: authCheck.uid,
+          email: authCheck.email,
+          role: authCheck.role,
+          authTimeSec: authCheck.authTimeSec,
+          firebaseSecondFactor: authCheck.firebaseSecondFactor,
+        }
+      );
+
+      res.setHeader("Cache-Control", "no-store, private");
+      return res.status(200).json({
+        success: true,
+        twoFactorEnabled: proof.required,
+        mfaRequired: Boolean(proof.required && !proof.verified),
+        user:
+          proof.required && !proof.verified
+            ? {
+                uid: authCheck.uid,
+                email: authCheck.email,
+                displayName: authCheck.user?.displayName || "",
+              }
+            : authCheck.user,
+      });
+    } catch {
+      return res.status(200).json({ success: false, user: null });
+    }
+  });
+
+  // API: Login Fallback - verify credentials against Firestore/D1 password hash and enforce 2FA login challenge
+  app.post(["/api/auth/login-fallback", "/api/auth/login"], express.json(), async (req, res) => {
     const { email, password } = req.body;
     if (!email || !password) {
       return res.status(400).json({ success: false, message: "Email and password are required." });
@@ -14856,45 +15262,118 @@ async function startServer() {
       const q = query(usersRef, where("email", "==", emailLower));
       const querySnap = await getDocs(q);
 
-      if (querySnap.empty) {
+      let userUid = "";
+      let userData: any = null;
+
+      if (!querySnap.empty) {
+        const userDoc = querySnap.docs[0];
+        userUid = userDoc.id;
+        userData = userDoc.data();
+      } else {
+        const d1Rows = await executeD1Sql(
+          "SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1",
+          [emailLower]
+        ).catch(() => []);
+        if (Array.isArray(d1Rows) && d1Rows[0]) {
+          userUid = String(d1Rows[0].id || "");
+          userData = {
+            uid: userUid,
+            email: d1Rows[0].email || emailLower,
+            displayName: d1Rows[0].display_name || emailLower.split("@")[0],
+            photoURL: d1Rows[0].photo_url || "",
+            role: d1Rows[0].role || "user",
+            emailVerified: d1Rows[0].email_verified !== 0,
+            passwordHash: d1Rows[0].password_hash || "",
+            isPremium: Boolean(d1Rows[0].is_premium),
+          };
+        }
+      }
+
+      if (!userData || !userUid) {
         return res.status(404).json({ success: false, message: "No account found with this email address." });
       }
 
-      const userDoc = querySnap.docs[0];
-      const userData = userDoc.data();
-
       if (!userData.passwordHash) {
-        return res.status(400).json({ 
-          success: false, 
-          message: "This account was created via external social login. Please sign in using Google or click Forgot Password to set a password." 
+        return res.status(400).json({
+          success: false,
+          message: "This account was created via external social login. Please sign in using Google or click Forgot Password to set a password."
         });
       }
 
-      const isMatch = bcryptjs.compareSync(password, userData.passwordHash);
+      let isMatch = false;
+      const storedHash = String(userData.passwordHash);
+      if (storedHash.startsWith("$2")) {
+        isMatch = bcryptjs.compareSync(password, storedHash);
+      } else {
+        const pbkdf2Hex = crypto
+          .pbkdf2Sync(String(password), "tonygists-d1-auth-salt-v1", 100000, 32, "sha256")
+          .toString("hex");
+        isMatch = pbkdf2Hex === storedHash;
+      }
       if (!isMatch) {
         return res.status(401).json({ success: false, message: "Invalid email or password. Please try again." });
       }
 
-      // Login succeeded! Update profile to ensure emailVerified is true if they are logged in
       if (!userData.emailVerified) {
-        await adminSetDoc("users", userDoc.id, { emailVerified: true }, { merge: true });
+        await adminSetDoc("users", userUid, { emailVerified: true }, { merge: true }).catch(() => {});
         userData.emailVerified = true;
+      }
+
+      const resolvedRole = isProtectedOwnerEmail(emailLower)
+        ? "super_admin"
+        : normalizeUserRole(userData.role, emailLower);
+
+      const mfaAdapter = createExpressMfaAdapter();
+      const mfaRow = await mfaAdapter.getTwoFactorByUser(userUid, emailLower).catch(() => null);
+      if (mfaRow?.enabled) {
+        const isHttps =
+          req.secure ||
+          String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
+        const challengeRes = await handleMfaApiRoute(mfaAdapter, {
+          path: "/api/2fa/login/challenge",
+          method: "POST",
+          body: {},
+          isHttps,
+          headers: {
+            origin: req.headers.origin as string | undefined,
+            host: (req.get("x-forwarded-host") || req.get("host")) as string | undefined,
+            mfaSessionHeader: req.headers["x-mfa-session"] as string | undefined,
+            cookieHeader: req.headers.cookie as string | undefined,
+          },
+          caller: { uid: userUid, email: emailLower, role: resolvedRole },
+        });
+        if (challengeRes?.body?.requires2fa) {
+          return res.status(200).json({
+            success: true,
+            requires2fa: true,
+            challengeToken: challengeRes.body.challengeToken,
+            expiresAt: challengeRes.body.expiresAt,
+            recoveryCodesRemaining: challengeRes.body.recoveryCodesRemaining,
+            message: "Two-factor authentication verification required.",
+            profile: {
+              uid: userUid,
+              email: userData.email || emailLower,
+              displayName: userData.displayName || emailLower.split("@")[0],
+            }
+          });
+        }
       }
 
       return res.status(200).json({
         success: true,
+        requires2fa: false,
         message: "Logged in successfully via secure local fallback.",
         profile: {
-          uid: userDoc.id,
+          uid: userUid,
           email: userData.email || emailLower,
           displayName: userData.displayName || emailLower.split("@")[0],
           photoURL: userData.photoURL || "",
-          role: userData.role || "user",
+          role: resolvedRole,
           emailVerified: true,
           bio: userData.bio || "",
           website: userData.website || "",
           developerName: userData.developerName || "",
-          isPremium: userData.isPremium || false
+          isPremium: userData.isPremium || resolvedRole === "super_admin"
         }
       });
     } catch (err: any) {
@@ -15727,7 +16206,7 @@ async function getCachedAppsList() {
     });
 
     // Handle HTML routes first to ensure transformHtmlForSEO injects page-specific og:image and meta tags
-    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/wishlist", "/downloads", "/purchases", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
+    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/wishlist", "/downloads", "/purchases", "/security", "/account-security", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
       try {
         const url = req.originalUrl;
         const host = req.get("x-forwarded-host") || req.get("host") || "appstore.tonygists.name.ng";

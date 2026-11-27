@@ -30,12 +30,14 @@ import {
   Mail,
   Sparkles,
   ChevronDown,
-  Check
+  Check,
+  KeyRound
 } from "lucide-react";
 import AppLogo from "./components/AppLogo";
 import LandingPage from "./components/LandingPage";
 import AppDetailsView from "./components/AppDetailsView";
 import AdminPanel from "./components/AdminPanel";
+import AccountSecuritySettings from "./components/AccountSecuritySettings";
 import ErrorBoundary from "./components/ErrorBoundary";
 import HtmlSitemap from "./components/HtmlSitemap";
 import { DownloadProvider } from "./context/DownloadContext";
@@ -49,7 +51,12 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  sendEmailVerification
+  sendEmailVerification,
+  getMultiFactorResolver,
+  TotpMultiFactorGenerator,
+  setClientMfaSessionToken,
+  setClientPendingAuthUid,
+  getClientAuthHeaders
 } from "./firebase";
 import { 
   getApps, 
@@ -281,7 +288,7 @@ function AppContent() {
   const [htmlBlocks, setHtmlBlocks] = useState<HtmlBlock[]>([]);
   const [aboutInfo, setAboutInfo] = useState<AboutInfoSettings>(DEFAULT_ABOUT_INFO);
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
-  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "terms" | "privacy" | "sitemap">("landing");
+  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "terms" | "privacy" | "sitemap">("landing");
   const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
@@ -320,6 +327,22 @@ function AppContent() {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [verificationPendingEmail, setVerificationPendingEmail] = useState<string | null>(null);
   const [otpLoading, setOtpLoading] = useState(false);
+
+  // Two-Factor Authentication Login Challenge Modal State
+  const [pendingMfaChallenge, setPendingMfaChallenge] = useState<{
+    mode: "server_totp" | "firebase_resolver";
+    uid: string;
+    email: string;
+    displayName?: string;
+    challengeToken?: string;
+    recoveryCodesRemaining?: number;
+    firebaseResolver?: any;
+    profile?: UserProfile | null;
+  } | null>(null);
+  const [mfaChallengeInputMode, setMfaChallengeInputMode] = useState<"totp" | "recovery">("totp");
+  const [mfaChallengeCode, setMfaChallengeCode] = useState("");
+  const [mfaChallengeError, setMfaChallengeError] = useState<string | null>(null);
+  const [mfaChallengeLoading, setMfaChallengeLoading] = useState(false);
 
   // Forgot Password / Reset Password States
   const [authScreen, setAuthScreen] = useState<"auth" | "forgot" | "reset">("auth");
@@ -462,6 +485,60 @@ function AppContent() {
     };
   }, [userProfile?.uid]);
 
+  async function verifySessionWithServerMfa(
+    uid: string,
+    email: string,
+    displayName?: string,
+    knownProfile?: UserProfile | null
+  ): Promise<{ verified: boolean; profile?: UserProfile | null }> {
+    setClientPendingAuthUid(uid);
+    try {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const challengeRes = await fetch("/api/2fa/login/challenge", {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: JSON.stringify({}),
+      });
+      const challengeJson = await challengeRes.json().catch(() => ({}));
+      if (challengeRes.ok && challengeJson.mfaSessionToken) {
+        setClientMfaSessionToken(challengeJson.mfaSessionToken);
+      }
+      if (challengeRes.ok && challengeJson.requires2fa && challengeJson.challengeToken) {
+        localStorage.removeItem("admin_logged_in");
+        setUserProfile(null);
+        setMfaChallengeInputMode("totp");
+        setMfaChallengeCode("");
+        setMfaChallengeError(null);
+        setPendingMfaChallenge({
+          mode: "server_totp",
+          uid,
+          email,
+          displayName: displayName || knownProfile?.displayName || email.split("@")[0],
+          challengeToken: challengeJson.challengeToken,
+          recoveryCodesRemaining: Number(challengeJson.recoveryCodesRemaining ?? 0),
+          profile: knownProfile || null,
+        });
+        return { verified: false };
+      }
+    } catch (err) {
+      console.warn("[MFA Session Check] Warning:", err);
+    }
+
+    setClientPendingAuthUid(null);
+    let profile = knownProfile || (await fetchUserProfile(uid));
+    if (!profile && auth.currentUser && auth.currentUser.uid === uid) {
+      profile = await createUserProfile(
+        uid,
+        email || auth.currentUser.email || "",
+        displayName || auth.currentUser.displayName || email.split("@")[0] || "User",
+        auth.currentUser.photoURL || undefined,
+        true
+      );
+    }
+    return { verified: true, profile };
+  }
+
   // Handle Google Redirect Result and listen for Firebase Auth State Changes
   useEffect(() => {
     console.log("Firebase Auth state observer and redirect detector mounted.");
@@ -480,18 +557,18 @@ function AppContent() {
         }
 
         try {
-          console.log("Fetching user profile for:", firebaseUser.uid);
-          let profile = await fetchUserProfile(firebaseUser.uid);
-          if (!profile) {
-            console.log("No profile exists in Firestore, creating new profile...");
-            profile = await createUserProfile(
-              firebaseUser.uid,
-              firebaseUser.email || "",
-              firebaseUser.displayName || firebaseUser.email?.split("@")[0] || "User",
-              firebaseUser.photoURL || undefined,
-              true // Verified if auth verified
-            );
-          } else if (!profile.emailVerified) {
+          console.log("Syncing session & checking 2FA for:", firebaseUser.uid);
+          const mfaSession = await verifySessionWithServerMfa(
+            firebaseUser.uid,
+            firebaseUser.email || "",
+            firebaseUser.displayName || undefined
+          );
+          if (!mfaSession.verified) {
+            setVerificationPendingEmail(null);
+            return;
+          }
+          let profile = mfaSession.profile || null;
+          if (profile && !profile.emailVerified) {
             profile = { ...profile, emailVerified: true };
             await updateUserProfile(profile.uid, { emailVerified: true });
           }
@@ -511,9 +588,14 @@ function AppContent() {
         // If there's no Firebase User, check if we have a custom fallback logged-in user in localStorage
         const localUid = localStorage.getItem("current_uid");
         if (localUid) {
-          console.log("No active Firebase Auth user, but found stored UID. Loading custom fallback profile:", localUid);
+          console.log("No active Firebase Auth user, checking custom fallback session & 2FA:", localUid);
           try {
-            const profile = await fetchUserProfile(localUid);
+            const mfaSession = await verifySessionWithServerMfa(localUid, "");
+            if (!mfaSession.verified) {
+              setVerificationPendingEmail(null);
+              return;
+            }
+            const profile = mfaSession.profile;
             if (profile) {
               setUserProfile(profile);
               if (hasConsoleAccess(profile)) {
@@ -543,22 +625,21 @@ function AppContent() {
         if (result && result.user) {
           const user = result.user;
           console.log("Google Redirect login success. User:", user.uid);
-          
-          let profile = await fetchUserProfile(user.uid);
-          if (!profile) {
-            console.log("Creating new profile for redirect-logged-in user:", user.uid);
-            profile = await createUserProfile(
-              user.uid,
-              user.email || "",
-              user.displayName || user.email?.split("@")[0] || "User",
-              user.photoURL || undefined,
-              true // Google sign-in is pre-verified
-            );
+          const mfaSession = await verifySessionWithServerMfa(
+            user.uid,
+            user.email || "",
+            user.displayName || undefined
+          );
+          setShowAuthModal(false);
+          if (!mfaSession.verified) {
+            setVerificationPendingEmail(null);
+            return;
           }
-          setUserProfile(profile);
+          if (mfaSession.profile) {
+            setUserProfile(mfaSession.profile);
+          }
           setVerificationPendingEmail(null);
           localStorage.setItem("current_uid", user.uid);
-          setShowAuthModal(false);
           setActiveView("landing");
           console.log("User successfully authenticated via Redirect and sent to dashboard.");
         } else {
@@ -758,8 +839,9 @@ function AppContent() {
     ) {
       setActiveView("privacy");
       setSelectedAppId(null);
-    } else if (["wishlist", "downloads", "terms"].includes(path.substring(1))) {
-      setActiveView(path.substring(1) as any);
+    } else if (["wishlist", "downloads", "terms", "security", "account-security"].includes(path.substring(1))) {
+      const sub = path.substring(1);
+      setActiveView((sub === "account-security" ? "security" : sub) as any);
     } else if (path === "/purchases") {
       setActiveView("downloads");
     } else if (path === "/" || path === "") {
@@ -832,7 +914,7 @@ function AppContent() {
   }, [apps]);
 
   // Unified navigateTo helper that handles window.history
-  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
+  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
     setActiveView(view);
     setSelectedAppId(appId);
     
@@ -1223,7 +1305,6 @@ function AppContent() {
             console.log("Email not verified for logged in user. Blocking access.");
             setVerificationPendingEmail(userCredential.user.email);
             
-            // Try sending another verification link natively just in case
             try {
               await sendEmailVerification(userCredential.user);
             } catch (err) {
@@ -1236,7 +1317,21 @@ function AppContent() {
             return;
           }
 
-          let profile = await fetchUserProfile(userCredential.user.uid);
+          const mfaSession = await verifySessionWithServerMfa(
+            userCredential.user.uid,
+            userCredential.user.email || authEmail.trim(),
+            userCredential.user.displayName || undefined
+          );
+          if (!mfaSession.verified) {
+            setShowAuthModal(false);
+            setAuthEmail("");
+            setAuthPassword("");
+            setAuthName("");
+            setAuthLoading(false);
+            return;
+          }
+
+          let profile = mfaSession.profile;
           if (!profile) {
             const emailLower = authEmail.trim().toLowerCase();
             const isTony = isProtectedOwnerEmail(emailLower);
@@ -1248,12 +1343,28 @@ function AppContent() {
           }
           loggedInProfile = profile;
         } catch (authErr: any) {
+          if (authErr?.code === "auth/multi-factor-auth-required") {
+            const resolver = getMultiFactorResolver(auth, authErr);
+            setShowAuthModal(false);
+            setMfaChallengeInputMode("totp");
+            setMfaChallengeCode("");
+            setMfaChallengeError(null);
+            setPendingMfaChallenge({
+              mode: "firebase_resolver",
+              uid: "",
+              email: authEmail.trim(),
+              firebaseResolver: resolver,
+            });
+            setAuthLoading(false);
+            return;
+          }
+
           console.warn("Client-side Firebase login failed, trying secure local login fallback:", authErr?.message || authErr);
           
-          // Let's call the login fallback endpoint
           const fallbackRes = await fetch("/api/auth/login-fallback", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
+            credentials: "include",
             body: JSON.stringify({
               email: authEmail.trim().toLowerCase(),
               password: authPassword.trim()
@@ -1262,10 +1373,34 @@ function AppContent() {
 
           const fallbackData = await fallbackRes.json();
           if (!fallbackRes.ok || !fallbackData.success) {
-            // Throw fallback error or original error while preserving the auth code if possible
             const errorObj = new Error(fallbackData.message || authErr.message || "Invalid credentials.") as any;
             errorObj.code = authErr.code || "auth/invalid-credential";
             throw errorObj;
+          }
+
+          if (fallbackData.requires2fa && fallbackData.challengeToken) {
+            const pendingUid = String(fallbackData.profile?.uid || "");
+            setClientPendingAuthUid(pendingUid);
+            localStorage.removeItem("admin_logged_in");
+            setUserProfile(null);
+            setShowAuthModal(false);
+            setAuthEmail("");
+            setAuthPassword("");
+            setAuthName("");
+            setMfaChallengeInputMode("totp");
+            setMfaChallengeCode("");
+            setMfaChallengeError(null);
+            setPendingMfaChallenge({
+              mode: "server_totp",
+              uid: pendingUid,
+              email: fallbackData.profile?.email || authEmail.trim().toLowerCase(),
+              displayName: fallbackData.profile?.displayName,
+              challengeToken: fallbackData.challengeToken,
+              recoveryCodesRemaining: Number(fallbackData.recoveryCodesRemaining ?? 0),
+              profile: null,
+            });
+            setAuthLoading(false);
+            return;
           }
 
           loggedInProfile = fallbackData.profile;
@@ -1583,7 +1718,16 @@ function AppContent() {
       console.log("Google Sign-In popup finished. Result UID:", result?.user?.uid);
       if (result && result.user) {
         const user = result.user;
-        let profile = await fetchUserProfile(user.uid);
+        const mfaSession = await verifySessionWithServerMfa(
+          user.uid,
+          user.email || "",
+          user.displayName || undefined
+        );
+        setShowAuthModal(false);
+        if (!mfaSession.verified) {
+          return;
+        }
+        let profile = mfaSession.profile;
         if (!profile) {
           console.log("No existing profile found. Creating Firestore record for Google user:", user.uid);
           profile = await createUserProfile(
@@ -1593,8 +1737,6 @@ function AppContent() {
             user.photoURL || undefined,
             true
           );
-        } else {
-          console.log("Profile retrieved successfully for Google user:", profile.displayName);
         }
         setUserProfile(profile);
         localStorage.setItem("current_uid", user.uid);
@@ -1603,7 +1745,6 @@ function AppContent() {
         } else {
           localStorage.removeItem("admin_logged_in");
         }
-        setShowAuthModal(false);
         setActiveView("landing");
         console.log("Google Auth succeeded. User redirected to dashboard.");
       } else {
@@ -1611,6 +1752,21 @@ function AppContent() {
         setAuthError("Google Sign-In completed with no user information.");
       }
     } catch (err: any) {
+      if (err?.code === "auth/multi-factor-auth-required") {
+        const resolver = getMultiFactorResolver(auth, err);
+        setShowAuthModal(false);
+        setMfaChallengeInputMode("totp");
+        setMfaChallengeCode("");
+        setMfaChallengeError(null);
+        setPendingMfaChallenge({
+          mode: "firebase_resolver",
+          uid: "",
+          email: "",
+          firebaseResolver: resolver,
+        });
+        setAuthLoading(false);
+        return;
+      }
       console.warn("Google signInWithPopup error, analyzing for redirect fallback:", err);
       if (
         err.code === "auth/popup-blocked" || 
@@ -1639,17 +1795,131 @@ function AppContent() {
         setAuthLoading(false);
       }
     } finally {
-      // Note: if Redirect was triggered, page will unload, otherwise stop loading here.
-      // We set a small delay to make sure popup flows settle first.
       setTimeout(() => {
         setAuthLoading(false);
       }, 500);
     }
   }
 
+  async function handleMfaChallengeSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pendingMfaChallenge) return;
+
+    const cleanInput = mfaChallengeCode.trim();
+    if (!cleanInput) {
+      setMfaChallengeError(
+        mfaChallengeInputMode === "recovery"
+          ? "Enter a backup recovery code."
+          : "Enter your 6-digit authenticator code."
+      );
+      return;
+    }
+
+    setMfaChallengeLoading(true);
+    setMfaChallengeError(null);
+    try {
+      if (pendingMfaChallenge.mode === "firebase_resolver" && pendingMfaChallenge.firebaseResolver) {
+        const resolver = pendingMfaChallenge.firebaseResolver;
+        const totpHint =
+          resolver.hints.find((h: any) => h.factorId === TotpMultiFactorGenerator.FACTOR_ID) ||
+          resolver.hints[0];
+        if (!totpHint) {
+          throw new Error("No TOTP factor found on this account.");
+        }
+        const assertion = TotpMultiFactorGenerator.assertionForSignIn(
+          totpHint.uid,
+          cleanInput.replace(/\D/g, "").slice(0, 6)
+        );
+        const cred = await resolver.resolveSignIn(assertion);
+        const u = cred.user;
+        await u.getIdToken(true).catch(() => {});
+        const challengeHeaders = await getClientAuthHeaders({ "Content-Type": "application/json" });
+        const syncRes = await fetch("/api/2fa/login/challenge", {
+          method: "POST",
+          headers: challengeHeaders,
+          credentials: "include",
+          body: JSON.stringify({}),
+        }).catch(() => null);
+        const syncJson = syncRes ? await syncRes.json().catch(() => ({})) : {};
+        if (syncJson?.mfaSessionToken) {
+          setClientMfaSessionToken(syncJson.mfaSessionToken);
+        }
+        const profile =
+          (await fetchUserProfile(u.uid)) ||
+          (await createUserProfile(u.uid, u.email || "", u.displayName || "User", u.photoURL || undefined, true));
+        setPendingMfaChallenge(null);
+        setMfaChallengeCode("");
+        setUserProfile(profile);
+        localStorage.setItem("current_uid", u.uid);
+        if (hasConsoleAccess(profile)) {
+          localStorage.setItem("admin_logged_in", "true");
+        }
+        return;
+      }
+
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const res = await fetch("/api/2fa/login/verify", {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: JSON.stringify(
+          mfaChallengeInputMode === "recovery"
+            ? { challengeToken: pendingMfaChallenge.challengeToken, recoveryCode: cleanInput }
+            : { challengeToken: pendingMfaChallenge.challengeToken, code: cleanInput.replace(/\D/g, "").slice(0, 6) }
+        ),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        setMfaChallengeError(json.message || "Invalid verification code.");
+        return;
+      }
+
+      if (json.mfaSessionToken) {
+        setClientMfaSessionToken(json.mfaSessionToken);
+      }
+      const verifiedUid = pendingMfaChallenge.uid;
+      localStorage.setItem("current_uid", verifiedUid);
+      setClientPendingAuthUid(null);
+
+      let profile = await fetchUserProfile(verifiedUid);
+      if (!profile && pendingMfaChallenge.profile) {
+        profile = pendingMfaChallenge.profile;
+      }
+      if (!profile && auth.currentUser && auth.currentUser.uid === verifiedUid) {
+        profile = await createUserProfile(
+          verifiedUid,
+          auth.currentUser.email || pendingMfaChallenge.email || "",
+          auth.currentUser.displayName || pendingMfaChallenge.displayName || "User",
+          auth.currentUser.photoURL || undefined,
+          true
+        );
+      }
+
+      setPendingMfaChallenge(null);
+      setMfaChallengeCode("");
+      if (profile) {
+        setUserProfile(profile);
+        if (hasConsoleAccess(profile)) {
+          localStorage.setItem("admin_logged_in", "true");
+        } else {
+          localStorage.removeItem("admin_logged_in");
+        }
+      }
+    } catch (err: any) {
+      setMfaChallengeError(err?.message || "Failed to verify two-factor authentication code.");
+    } finally {
+      setMfaChallengeLoading(false);
+    }
+  }
+
   async function handleLogOut() {
     console.log("Logging out user...");
     setShowUserMenu(false);
+    setClientMfaSessionToken(null);
+    setClientPendingAuthUid(null);
+    setPendingMfaChallenge(null);
+    setMfaChallengeCode("");
+    setMfaChallengeError(null);
     localStorage.removeItem("current_uid");
     localStorage.removeItem("admin_logged_in");
     localStorage.removeItem("tonygists_admin");
@@ -1660,6 +1930,8 @@ function AppContent() {
     setUserProfile(null);
     setVerificationPendingEmail(null);
     setActiveView("landing");
+
+    fetch("/api/2fa/logout", { method: "POST", credentials: "include" }).catch(() => {});
 
     try {
       await signOut(auth);
@@ -2015,6 +2287,14 @@ function AppContent() {
                   </button>
 
                   <button
+                    onClick={() => { navigateTo("security"); setShowUserMenu(false); }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-650 dark:text-slate-350 hover:bg-slate-50 dark:hover:bg-slate-850 flex items-center gap-1.5"
+                    id="menu-account-security-btn"
+                  >
+                    <KeyRound className="h-4 w-4 text-emerald-500" /> {t("Account & Security", "Account & Security")}
+                  </button>
+
+                  <button
                     onClick={() => { handleLogOut(); setShowUserMenu(false); }}
                     className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-600 hover:bg-rose-50/50 dark:hover:bg-rose-950/20 flex items-center gap-1.5 mt-1 border-t border-slate-50 dark:border-slate-800/50 pt-1.5"
                   >
@@ -2268,6 +2548,33 @@ function AppContent() {
                   </div>
                 )}
               </div>
+            )}
+
+            {activeView === "security" && (
+              userProfile ? (
+                <AccountSecuritySettings
+                  userProfile={userProfile}
+                  onBack={() => navigateTo("landing")}
+                />
+              ) : (
+                <div className="max-w-md mx-auto my-16 p-8 bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-xl text-center space-y-6" id="security-auth-required">
+                  <div className="h-16 w-16 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                    <Lock className="h-8 w-8" />
+                  </div>
+                  <div className="space-y-2">
+                    <h2 className="text-xl font-black text-slate-950 dark:text-white">Sign In Required</h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Sign in to manage Two-Factor Authentication and backup recovery codes for your account.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setShowAuthModal(true)}
+                    className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-md cursor-pointer"
+                  >
+                    Sign In to Continue
+                  </button>
+                </div>
+              )
             )}
 
             {(activeView as string) === "terms" && (
@@ -3155,6 +3462,138 @@ function AppContent() {
                   </div>
                 </>
               )}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pendingMfaChallenge && (
+          <div
+            className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm"
+            id="mfa-challenge-overlay"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-7 shadow-2xl space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="h-11 w-11 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="h-6 w-6" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-black text-slate-950 dark:text-white tracking-tight">
+                      Two-Factor Verification
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Verify {pendingMfaChallenge.email || "your account"} before accessing dashboard or Admin Console controls.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleMfaChallengeSubmit} className="space-y-4">
+                <div className="flex items-center gap-2 text-xs font-bold border-b border-slate-100 dark:border-slate-800 pb-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMfaChallengeInputMode("totp");
+                      setMfaChallengeCode("");
+                      setMfaChallengeError(null);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg cursor-pointer transition-colors ${
+                      mfaChallengeInputMode === "totp"
+                        ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                        : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                    }`}
+                    id="mfa-tab-totp"
+                  >
+                    Authenticator Code
+                  </button>
+                  {pendingMfaChallenge.mode === "server_totp" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMfaChallengeInputMode("recovery");
+                        setMfaChallengeCode("");
+                        setMfaChallengeError(null);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg cursor-pointer transition-colors ${
+                        mfaChallengeInputMode === "recovery"
+                          ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                          : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                      }`}
+                      id="mfa-tab-recovery"
+                    >
+                      Backup Recovery Code
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="mfa-login-code-input"
+                    className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 block"
+                  >
+                    {mfaChallengeInputMode === "recovery"
+                      ? "Single-Use Backup Recovery Code (XXXX-XXXX)"
+                      : "6-Digit Authenticator Code"}
+                  </label>
+                  <input
+                    id="mfa-login-code-input"
+                    type="text"
+                    autoFocus
+                    inputMode={mfaChallengeInputMode === "recovery" ? "text" : "numeric"}
+                    maxLength={mfaChallengeInputMode === "recovery" ? 16 : 6}
+                    value={mfaChallengeCode}
+                    onChange={(e) =>
+                      setMfaChallengeCode(
+                        mfaChallengeInputMode === "recovery"
+                          ? e.target.value.toUpperCase()
+                          : e.target.value.replace(/\D/g, "").slice(0, 6)
+                      )
+                    }
+                    placeholder={mfaChallengeInputMode === "recovery" ? "XXXX-XXXX" : "000000"}
+                    className="w-full bg-slate-50 dark:bg-slate-950 border-2 border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-center font-mono text-xl font-black tracking-[0.35em] text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                {mfaChallengeError && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 text-center">
+                    {mfaChallengeError}
+                  </p>
+                )}
+
+                <div className="space-y-2.5">
+                  <button
+                    type="submit"
+                    disabled={mfaChallengeLoading}
+                    className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold transition-colors shadow-md flex items-center justify-center gap-2 cursor-pointer"
+                    id="mfa-login-verify-btn"
+                  >
+                    {mfaChallengeLoading ? (
+                      <>
+                        <div className="h-4 w-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                        Verifying...
+                      </>
+                    ) : (
+                      "Verify & Sign In"
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleLogOut}
+                    className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors cursor-pointer"
+                    id="mfa-login-cancel-btn"
+                  >
+                    Cancel &amp; Sign Out
+                  </button>
+                </div>
+              </form>
             </motion.div>
           </div>
         )}

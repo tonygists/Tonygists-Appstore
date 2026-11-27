@@ -8,7 +8,9 @@ import {
   deleteUserFromR2Worker,
   rebuildR2UsersIndexWorker,
   performWorkerPermanentAppDelete,
+  createWorkerMfaAdapter,
 } from "./workerExtraRoutes";
+import { handleMfaApiRoute, verifyMfaSessionProof } from "./src/lib/mfaService";
 import {
   ensureD1DatabaseInitialized,
   inspectD1SchemaStatus,
@@ -54,6 +56,8 @@ export interface Env {
   RESEND_SENDER_EMAIL?: string;
   EMAIL_API_KEY?: string;
   EMAIL_FROM?: string;
+  MFA_ENCRYPTION_KEY?: string;
+  TOTP_ENCRYPTION_SECRET?: string;
 }
 
 let schemaVerified = false;
@@ -98,7 +102,7 @@ function corsHeaders(origin: string = "*") {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, x-admin-request, x-user-id, x-user-email",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, X-MFA-Session, x-admin-request, x-user-id, x-user-email",
     "Access-Control-Expose-Headers": "ETag",
     "Access-Control-Max-Age": "86400",
   };
@@ -3947,8 +3951,42 @@ export default {
           await env.DB.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").bind(profile.role, new Date().toISOString(), userRow.id).run().catch(() => {});
         }
 
+        const mfaAdapter = createWorkerMfaAdapter(env);
+        const mfaRow = await mfaAdapter.getTwoFactorByUser(profile.uid, profile.email).catch(() => null);
+        if (mfaRow?.enabled) {
+          const challengeRes = await handleMfaApiRoute(mfaAdapter, {
+            path: "/api/2fa/login/challenge",
+            method: "POST",
+            body: {},
+            isHttps: url.protocol === "https:",
+            headers: {
+              origin: request.headers.get("Origin"),
+              host: request.headers.get("Host") || url.host,
+              mfaSessionHeader: request.headers.get("X-MFA-Session"),
+              cookieHeader: request.headers.get("Cookie"),
+            },
+            caller: { uid: profile.uid, email: profile.email, role: profile.role },
+          });
+          if (challengeRes?.body?.requires2fa) {
+            return Response.json({
+              success: true,
+              requires2fa: true,
+              challengeToken: challengeRes.body.challengeToken,
+              expiresAt: challengeRes.body.expiresAt,
+              recoveryCodesRemaining: challengeRes.body.recoveryCodesRemaining,
+              message: "Two-factor authentication verification required.",
+              profile: {
+                uid: profile.uid,
+                email: profile.email,
+                displayName: profile.displayName,
+              },
+            }, { headers });
+          }
+        }
+
         return Response.json({
           success: true,
+          requires2fa: false,
           message: "Logged in successfully via Cloudflare D1.",
           profile
         }, { headers });
@@ -3956,14 +3994,36 @@ export default {
 
       // 19E. AUTH CURRENT USER: GET /api/auth/me
       if (path === "/api/auth/me" && method === "GET") {
-        const authRes = await verifyWorkerUser(request, env);
+        const authRes = await verifyWorkerUser(request, env, { allowPendingMfa: true });
         if (!authRes.ok) {
           return Response.json({ success: false, user: null }, { headers });
         }
 
+        const mfaAdapter = createWorkerMfaAdapter(env);
+        const mfaRow = await mfaAdapter.getTwoFactorByUser(authRes.uid, authRes.email).catch(() => null);
+        const proof = await verifyMfaSessionProof(
+          mfaAdapter,
+          mfaRow,
+          {
+            mfaSessionHeader: request.headers.get("X-MFA-Session"),
+            cookieHeader: request.headers.get("Cookie"),
+          },
+          {
+            uid: authRes.uid,
+            email: authRes.email,
+            role: authRes.role,
+            authTimeSec: authRes.authTimeSec,
+            firebaseSecondFactor: authRes.firebaseSecondFactor,
+          }
+        );
+
         return Response.json({
           success: true,
-          user: authRes.profile
+          twoFactorEnabled: proof.required,
+          mfaRequired: Boolean(proof.required && !proof.verified),
+          user: proof.required && !proof.verified
+            ? { uid: authRes.uid, email: authRes.email, displayName: authRes.profile?.displayName || "" }
+            : authRes.profile
         }, { headers });
       }
 

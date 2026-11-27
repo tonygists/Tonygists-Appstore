@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.isDatabaseQuotaExceeded = exports.DEFAULT_NOTIFICATIONS = exports.DEFAULT_PRIVACY_SECTIONS = exports.DEFAULT_ABOUT_INFO = exports.DEFAULT_PREMIUM_PLANS = exports.DEFAULT_APPS = exports.storage = exports.db = exports.sendEmailVerification = exports.createUserWithEmailAndPassword = exports.signInWithEmailAndPassword = exports.signOut = exports.onAuthStateChanged = exports.getRedirectResult = exports.signInWithRedirect = exports.signInWithPopup = exports.googleProvider = exports.auth = void 0;
+exports.isDatabaseQuotaExceeded = exports.DEFAULT_NOTIFICATIONS = exports.DEFAULT_PRIVACY_SECTIONS = exports.DEFAULT_ABOUT_INFO = exports.DEFAULT_PREMIUM_PLANS = exports.DEFAULT_APPS = exports.storage = exports.db = exports.reauthenticateWithPopup = exports.reauthenticateWithCredential = exports.sendEmailVerification = exports.createUserWithEmailAndPassword = exports.signInWithEmailAndPassword = exports.signOut = exports.onAuthStateChanged = exports.getMultiFactorResolver = exports.TotpMultiFactorGenerator = exports.multiFactor = exports.GoogleAuthProvider = exports.EmailAuthProvider = exports.getRedirectResult = exports.signInWithRedirect = exports.signInWithPopup = exports.googleProvider = exports.auth = void 0;
 exports.doc = doc;
 exports.collection = collection;
 exports.query = query;
@@ -54,6 +54,9 @@ exports.ref = ref;
 exports.uploadBytesResumable = uploadBytesResumable;
 exports.getDownloadURL = getDownloadURL;
 exports.recordDownload = recordDownload;
+exports.setClientMfaSessionToken = setClientMfaSessionToken;
+exports.getClientMfaSessionToken = getClientMfaSessionToken;
+exports.setClientPendingAuthUid = setClientPendingAuthUid;
 exports.getClientAuthToken = getClientAuthToken;
 exports.getClientAuthHeaders = getClientAuthHeaders;
 exports.submitFraudReport = submitFraudReport;
@@ -117,6 +120,11 @@ const auth_1 = require("firebase/auth");
 Object.defineProperty(exports, "signInWithPopup", { enumerable: true, get: function () { return auth_1.signInWithPopup; } });
 Object.defineProperty(exports, "signInWithRedirect", { enumerable: true, get: function () { return auth_1.signInWithRedirect; } });
 Object.defineProperty(exports, "getRedirectResult", { enumerable: true, get: function () { return auth_1.getRedirectResult; } });
+Object.defineProperty(exports, "EmailAuthProvider", { enumerable: true, get: function () { return auth_1.EmailAuthProvider; } });
+Object.defineProperty(exports, "GoogleAuthProvider", { enumerable: true, get: function () { return auth_1.GoogleAuthProvider; } });
+Object.defineProperty(exports, "multiFactor", { enumerable: true, get: function () { return auth_1.multiFactor; } });
+Object.defineProperty(exports, "TotpMultiFactorGenerator", { enumerable: true, get: function () { return auth_1.TotpMultiFactorGenerator; } });
+Object.defineProperty(exports, "getMultiFactorResolver", { enumerable: true, get: function () { return auth_1.getMultiFactorResolver; } });
 const firebase_applet_config_json_1 = __importDefault(require("../firebase-applet-config.json"));
 const initialApps_1 = require("./data/initialApps");
 Object.defineProperty(exports, "DEFAULT_APPS", { enumerable: true, get: function () { return initialApps_1.DEFAULT_APPS; } });
@@ -131,6 +139,8 @@ exports.signOut = auth_1.signOut;
 exports.signInWithEmailAndPassword = auth_1.signInWithEmailAndPassword;
 exports.createUserWithEmailAndPassword = auth_1.createUserWithEmailAndPassword;
 exports.sendEmailVerification = auth_1.sendEmailVerification;
+exports.reauthenticateWithCredential = auth_1.reauthenticateWithCredential;
+exports.reauthenticateWithPopup = auth_1.reauthenticateWithPopup;
 // --- MOCK DATABASE PROXY (NO FIREBASE FIRESTORE SDK) ---
 // These functions act as proxies to the application's own /api/db endpoints.
 // They DO NOT connect to a real Cloud Firestore instance.
@@ -281,6 +291,17 @@ async function recordDownload(userIdOrAppId, maybeAppId, maybeAppName) {
         return null;
     return fetch(`/api/apps/${targetId}/download`, { method: "POST" }).catch(() => { });
 }
+let inMemoryMfaSessionToken = null;
+let inMemoryPendingAuthUid = null;
+function setClientMfaSessionToken(token) {
+    inMemoryMfaSessionToken = token && String(token).trim() ? String(token).trim() : null;
+}
+function getClientMfaSessionToken() {
+    return inMemoryMfaSessionToken;
+}
+function setClientPendingAuthUid(uid) {
+    inMemoryPendingAuthUid = uid && String(uid).trim() ? String(uid).trim() : null;
+}
 async function getClientAuthToken() {
     try {
         if (exports.auth.currentUser) {
@@ -290,6 +311,9 @@ async function getClientAuthToken() {
         }
     }
     catch { }
+    if (inMemoryPendingAuthUid && inMemoryPendingAuthUid.startsWith("user_")) {
+        return inMemoryPendingAuthUid;
+    }
     try {
         const uid = localStorage.getItem("current_uid") || "";
         if (uid.startsWith("user_"))
@@ -303,6 +327,8 @@ async function getClientAuthHeaders(extra = {}) {
     const token = await getClientAuthToken();
     if (token)
         headers["Authorization"] = `Bearer ${token}`;
+    if (inMemoryMfaSessionToken)
+        headers["X-MFA-Session"] = inMemoryMfaSessionToken;
     return headers;
 }
 async function submitFraudReport(data) {

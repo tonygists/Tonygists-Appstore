@@ -43,6 +43,15 @@ import {
   classifyR2ApkObject,
   extractAppFolderIdFromKey,
 } from "./src/lib/r2KeyUtils";
+import bcryptjs from "bcryptjs";
+import {
+  handleMfaApiRoute,
+  enforceMfaOnProtectedRequest,
+  verifyMfaSessionProof,
+  type MfaStorageAdapter,
+  type UserTwoFactorRow,
+  type MfaChallengeRow,
+} from "./src/lib/mfaService";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -57,6 +66,8 @@ export interface WorkerEnv {
   RESEND_SENDER_EMAIL?: string;
   EMAIL_API_KEY?: string;
   EMAIL_FROM?: string;
+  MFA_ENCRYPTION_KEY?: string;
+  TOTP_ENCRYPTION_SECRET?: string;
   ASSETS?: Fetcher | {
     fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   };
@@ -156,7 +167,7 @@ async function fetchFirebaseJwks(forceRefresh = false): Promise<any[]> {
   return keys;
 }
 
-export async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email: string }> {
+export async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email: string; authTimeSec?: number; firebaseSecondFactor?: string | null }> {
   const parts = token.split(".");
   if (parts.length !== 3) {
     throw new Error("Malformed JWT token.");
@@ -209,15 +220,217 @@ export async function verifyFirebaseIdToken(token: string): Promise<{ uid: strin
   if (!uid) {
     throw new Error("Token missing user identifier.");
   }
-  return { uid, email };
+  const authTimeSec = typeof payload.auth_time === "number" ? payload.auth_time : undefined;
+  const firebaseSecondFactor =
+    typeof payload?.firebase?.sign_in_second_factor === "string"
+      ? payload.firebase.sign_in_second_factor
+      : null;
+  return { uid, email, authTimeSec, firebaseSecondFactor };
+}
+
+async function hashWorkerPasswordPbkdf2(password: string, salt = "tonygists-d1-auth-salt-v1"): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits", "deriveKey"]
+  );
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: enc.encode(salt),
+      iterations: 100000,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"]
+  );
+  const exported = await crypto.subtle.exportKey("raw", key);
+  return Array.from(new Uint8Array(exported))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
+  return {
+    getMasterKeyFromEnv: () => String(env.MFA_ENCRYPTION_KEY || env.TOTP_ENCRYPTION_SECRET || "").trim(),
+    getKvValue: async (col, id) => {
+      const row: any = await env.DB.prepare("SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1")
+        .bind(col, id)
+        .first()
+        .catch(() => null);
+      return row?.data ? String(row.data) : null;
+    },
+    setKvValue: async (col, id, data) => {
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO kv_documents (collection, id, data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
+      )
+        .bind(col, id, data, now)
+        .run();
+    },
+    setKvValueIfAbsent: async (col, id, data) => {
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO kv_documents (collection, id, data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(collection, id) DO NOTHING`
+      )
+        .bind(col, id, data, now)
+        .run();
+    },
+    getTwoFactorByUser: async (uid, email) => {
+      const normEmail = String(email || "").trim().toLowerCase();
+      const row: any = await env.DB.prepare(
+        "SELECT * FROM user_two_factor WHERE user_id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+      )
+        .bind(uid, normEmail)
+        .first()
+        .catch(() => null);
+      return (row as UserTwoFactorRow) || null;
+    },
+    upsertTwoFactorRow: async (row) => {
+      await env.DB.prepare(
+        `INSERT INTO user_two_factor (
+          user_id, email, enabled, method, firebase_mfa_uid,
+          active_secret_enc, pending_secret_enc, pending_expires_at, pending_created_at,
+          last_used_step, pending_last_used_step, recovery_codes_json, recovery_codes_remaining,
+          failed_attempts, locked_until, last_reauth_at, enrolled_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          email = excluded.email,
+          enabled = excluded.enabled,
+          method = excluded.method,
+          firebase_mfa_uid = excluded.firebase_mfa_uid,
+          active_secret_enc = excluded.active_secret_enc,
+          pending_secret_enc = excluded.pending_secret_enc,
+          pending_expires_at = excluded.pending_expires_at,
+          pending_created_at = excluded.pending_created_at,
+          last_used_step = excluded.last_used_step,
+          pending_last_used_step = excluded.pending_last_used_step,
+          recovery_codes_json = excluded.recovery_codes_json,
+          recovery_codes_remaining = excluded.recovery_codes_remaining,
+          failed_attempts = excluded.failed_attempts,
+          locked_until = excluded.locked_until,
+          last_reauth_at = excluded.last_reauth_at,
+          enrolled_at = excluded.enrolled_at,
+          updated_at = excluded.updated_at`
+      )
+        .bind(
+          row.user_id,
+          row.email || "",
+          row.enabled ? 1 : 0,
+          row.method || "totp",
+          row.firebase_mfa_uid ?? null,
+          row.active_secret_enc ?? null,
+          row.pending_secret_enc ?? null,
+          row.pending_expires_at ?? null,
+          row.pending_created_at ?? null,
+          Number(row.last_used_step ?? -1),
+          Number(row.pending_last_used_step ?? -1),
+          row.recovery_codes_json || "[]",
+          Number(row.recovery_codes_remaining ?? 0),
+          Number(row.failed_attempts ?? 0),
+          row.locked_until ?? null,
+          row.last_reauth_at ?? null,
+          row.enrolled_at ?? null,
+          row.updated_at || new Date().toISOString()
+        )
+        .run();
+    },
+    getChallengeById: async (id) => {
+      const row: any = await env.DB.prepare("SELECT * FROM mfa_challenges WHERE id = ? LIMIT 1")
+        .bind(id)
+        .first()
+        .catch(() => null);
+      return (row as MfaChallengeRow) || null;
+    },
+    insertChallenge: async (row) => {
+      await env.DB.prepare(
+        `INSERT INTO mfa_challenges (id, user_id, email, challenge_type, expires_at, used, attempts, created_at, verified_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          row.id,
+          row.user_id,
+          row.email || "",
+          row.challenge_type || "login",
+          row.expires_at,
+          row.used ? 1 : 0,
+          Number(row.attempts || 0),
+          row.created_at,
+          row.verified_at ?? null
+        )
+        .run();
+    },
+    updateChallenge: async (id, patch) => {
+      if (patch.used !== undefined && patch.verified_at !== undefined) {
+        await env.DB.prepare("UPDATE mfa_challenges SET used = ?, verified_at = ? WHERE id = ?")
+          .bind(patch.used ? 1 : 0, patch.verified_at, id)
+          .run();
+      } else if (patch.attempts !== undefined) {
+        await env.DB.prepare("UPDATE mfa_challenges SET attempts = ? WHERE id = ?")
+          .bind(Number(patch.attempts), id)
+          .run();
+      }
+    },
+    verifyFirebaseTokenAuthTime: async (token, expectedUid, expectedEmail) => {
+      try {
+        const verified = await verifyFirebaseIdToken(token);
+        const uidOk = verified.uid === expectedUid;
+        const emailOk = Boolean(expectedEmail && verified.email === expectedEmail.toLowerCase().trim());
+        if (!uidOk && !emailOk) return { ok: false };
+        return { ok: true, authTimeSec: verified.authTimeSec };
+      } catch {
+        return { ok: false };
+      }
+    },
+    verifyPassword: async (uid, email, password) => {
+      const userRow: any = await env.DB.prepare(
+        "SELECT password_hash FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+      )
+        .bind(uid, email)
+        .first()
+        .catch(() => null);
+      const storedHash = String(userRow?.password_hash || "").trim();
+      if (!storedHash) return false;
+      if (storedHash.startsWith("$2")) {
+        return bcryptjs.compareSync(password, storedHash);
+      }
+      const computed = await hashWorkerPasswordPbkdf2(password);
+      return computed === storedHash;
+    },
+    writeAuditLog: async ({ actorId, actorEmail, action, details }) => {
+      await env.DB.prepare(
+        "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+        .bind(
+          `mfa_audit_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          actorId,
+          actorEmail,
+          action,
+          details,
+          new Date().toISOString()
+        )
+        .run()
+        .catch(() => {});
+    },
+  };
 }
 
 export async function verifyWorkerUser(
   request: Request,
-  env: WorkerEnv
+  env: WorkerEnv,
+  options?: { allowPendingMfa?: boolean }
 ): Promise<
-  | { ok: true; uid: string; email: string; role: string; profile: any }
-  | { ok: false; status: number; message: string }
+  | { ok: true; uid: string; email: string; role: string; profile: any; authTimeSec?: number; firebaseSecondFactor?: string | null; mfaVerified?: boolean }
+  | { ok: false; status: number; message: string; code?: string }
 > {
   const authHeader = request.headers.get("Authorization") || "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
@@ -227,6 +440,8 @@ export async function verifyWorkerUser(
 
   let uid = "";
   let email = "";
+  let authTimeSec: number | undefined = undefined;
+  let firebaseSecondFactor: string | null = null;
   let userRow: any = null;
 
   if (token.split(".").length === 3) {
@@ -234,6 +449,8 @@ export async function verifyWorkerUser(
       const verified = await verifyFirebaseIdToken(token);
       uid = verified.uid;
       email = verified.email;
+      authTimeSec = verified.authTimeSec;
+      firebaseSecondFactor = verified.firebaseSecondFactor || null;
     } catch (err: any) {
       return { ok: false, status: 401, message: err?.message || "Invalid or expired authentication token." };
     }
@@ -266,12 +483,37 @@ export async function verifyWorkerUser(
     }
   );
 
+  const resolvedUid = profile.uid || uid;
+  const resolvedEmail = profile.email || email;
+
+  if (!options?.allowPendingMfa && env.DB) {
+    const adapter = createWorkerMfaAdapter(env);
+    const mfaCheck = await enforceMfaOnProtectedRequest(
+      adapter,
+      { uid: resolvedUid, email: resolvedEmail, role: profile.role, authTimeSec, firebaseSecondFactor },
+      {
+        mfaSessionHeader: request.headers.get("X-MFA-Session"),
+        cookieHeader: request.headers.get("Cookie"),
+      }
+    );
+    if (!mfaCheck.allowed && "status" in mfaCheck) {
+      return {
+        ok: false,
+        status: mfaCheck.status,
+        code: mfaCheck.code,
+        message: mfaCheck.message,
+      };
+    }
+  }
+
   return {
     ok: true,
-    uid: profile.uid || uid,
-    email: profile.email || email,
+    uid: resolvedUid,
+    email: resolvedEmail,
     role: profile.role,
     profile,
+    authTimeSec,
+    firebaseSecondFactor,
   };
 }
 
@@ -338,7 +580,7 @@ export async function requireWorkerPermission(
   options?: { appId?: string }
 ): Promise<
   | { ok: true; uid: string; email: string; role: string; profile: any }
-  | { ok: false; status: number; message: string }
+  | { ok: false; status: number; code?: string; message: string }
 > {
   const authRes = await verifyWorkerUser(request, env);
   if (!authRes.ok) {
@@ -374,7 +616,7 @@ export async function verifyWorkerAdmin(
   request: Request,
   env: WorkerEnv,
   requiredPermission: string = "reviews.moderate"
-): Promise<{ ok: true; uid: string; email: string; role: string; profile: any } | { ok: false; status: number; message: string }> {
+): Promise<{ ok: true; uid: string; email: string; role: string; profile: any } | { ok: false; status: number; code?: string; message: string }> {
   return requireWorkerPermission(request, env, requiredPermission);
 }
 
@@ -932,6 +1174,50 @@ export async function handleExtendedWorkerRoutes(
   headers: Record<string, string>,
   formatAppRow: (row: any) => any
 ): Promise<Response | null> {
+  // 0. TWO-FACTOR AUTHENTICATION ENDPOINTS: /api/2fa/*
+  if (path.startsWith("/api/2fa/")) {
+    let caller: { uid: string; email: string; role: string; authTimeSec?: number; firebaseSecondFactor?: string | null } | null = null;
+    if (path !== "/api/2fa/logout") {
+      const authRes = await verifyWorkerUser(request, env, { allowPendingMfa: true });
+      if (!authRes.ok && "status" in authRes) {
+        return Response.json({ success: false, message: authRes.message }, { status: authRes.status, headers });
+      }
+      if (authRes.ok) {
+        caller = {
+          uid: authRes.uid,
+          email: authRes.email,
+          role: authRes.role,
+          authTimeSec: authRes.authTimeSec,
+          firebaseSecondFactor: authRes.firebaseSecondFactor,
+        };
+      }
+    }
+    const body = method === "GET" ? {} : await request.json().catch(() => ({}));
+    const mfaRes = await handleMfaApiRoute(createWorkerMfaAdapter(env), {
+      path,
+      method,
+      body,
+      isHttps: url.protocol === "https:",
+      headers: {
+        origin: request.headers.get("Origin"),
+        host: request.headers.get("Host") || url.host,
+        mfaSessionHeader: request.headers.get("X-MFA-Session"),
+        cookieHeader: request.headers.get("Cookie"),
+      },
+      caller,
+    });
+    if (mfaRes) {
+      const resHeaders: Record<string, string> = {
+        ...headers,
+        "Cache-Control": "no-store, private",
+      };
+      if (mfaRes.setCookie) {
+        resHeaders["Set-Cookie"] = mfaRes.setCookie;
+      }
+      return Response.json(mfaRes.body, { status: mfaRes.status, headers: resHeaders });
+    }
+  }
+
   // 1. APK METADATA EXTRACTION: POST /api/apk/extract
   if (path === "/api/apk/extract" && method === "POST") {
     try {
@@ -2044,7 +2330,10 @@ export async function handleExtendedWorkerRoutes(
     await ensureAuxTables(env.DB);
     const adminAuth = await verifyWorkerAdmin(request, env);
     if (!adminAuth.ok && "status" in adminAuth) {
-      return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
+      return Response.json(
+        { success: false, ...(adminAuth.code ? { code: adminAuth.code } : {}), message: adminAuth.message },
+        { status: adminAuth.status, headers }
+      );
     }
     const cfg = resolveResendConfig(env, "Cloudflare Worker");
 
@@ -2103,7 +2392,10 @@ export async function handleExtendedWorkerRoutes(
     await ensureAuxTables(env.DB);
     const adminAuth = await verifyWorkerAdmin(request, env);
     if (!adminAuth.ok && "status" in adminAuth) {
-      return Response.json({ success: false, message: adminAuth.message }, { status: adminAuth.status, headers });
+      return Response.json(
+        { success: false, ...(adminAuth.code ? { code: adminAuth.code } : {}), message: adminAuth.message },
+        { status: adminAuth.status, headers }
+      );
     }
     const body: any = await request.json().catch(() => ({}));
     const recipient = String(body.to || adminAuth.email || "").trim().toLowerCase();
@@ -3475,6 +3767,9 @@ export async function handleExtendedWorkerRoutes(
   const dbColMatch = path.match(/^\/api\/db\/([^\/]+)$/);
   if (dbColMatch) {
     const colName = decodeURIComponent(dbColMatch[1]);
+    if (colName.startsWith("_")) {
+      return Response.json({ success: false, message: "Forbidden: Internal system collection is not accessible." }, { status: 403, headers });
+    }
     await ensureAuxTables(env.DB);
 
     if (colName === "fraud_reports" && method === "GET") {
@@ -3539,6 +3834,9 @@ export async function handleExtendedWorkerRoutes(
   if (dbDocMatch) {
     const colName = decodeURIComponent(dbDocMatch[1]);
     const docId = decodeURIComponent(dbDocMatch[2]);
+    if (colName.startsWith("_")) {
+      return Response.json({ success: false, message: "Forbidden: Internal system collection is not accessible." }, { status: 403, headers });
+    }
     await ensureAuxTables(env.DB);
 
     if (colName === "fraud_reports") {

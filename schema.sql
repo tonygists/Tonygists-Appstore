@@ -384,3 +384,41 @@ CREATE INDEX IF NOT EXISTS idx_fraud_reports_created_at ON fraud_reports(created
 CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_report ON fraud_report_emails(report_id);
 CREATE INDEX IF NOT EXISTS idx_fraud_report_emails_sent_at ON fraud_report_emails(sent_at);
 
+CREATE TABLE IF NOT EXISTS user_two_factor (
+  user_id TEXT PRIMARY KEY,
+  email TEXT,
+  enabled INTEGER DEFAULT 0,
+  method TEXT DEFAULT 'totp',
+  firebase_mfa_uid TEXT,
+  active_secret_enc TEXT,
+  pending_secret_enc TEXT,
+  pending_expires_at TEXT,
+  pending_created_at TEXT,
+  last_used_step INTEGER DEFAULT -1,
+  pending_last_used_step INTEGER DEFAULT -1,
+  recovery_codes_json TEXT DEFAULT '[]',
+  recovery_codes_remaining INTEGER DEFAULT 0,
+  failed_attempts INTEGER DEFAULT 0,
+  locked_until TEXT,
+  last_reauth_at TEXT,
+  enrolled_at TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mfa_challenges (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  email TEXT,
+  challenge_type TEXT DEFAULT 'login',
+  expires_at TEXT NOT NULL,
+  used INTEGER DEFAULT 0,
+  attempts INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL,
+  verified_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_two_factor_email ON user_two_factor(email);
+CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id);
+CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at);
+
+

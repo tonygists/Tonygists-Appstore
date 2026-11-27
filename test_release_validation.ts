@@ -40,6 +40,9 @@ import {
   buildProtectedR2KeySet,
   classifyR2ApkObject,
 } from "./src/lib/r2KeyUtils";
+import { generateTotpCode } from "./src/lib/totp";
+import QRCode from "qrcode";
+import crypto from "crypto";
 
 // Test 1: Filename Version Extraction Helper
 function parseVersionFromName(filename: string): { versionName?: string; versionCode?: number } {
@@ -283,7 +286,8 @@ async function runTests() {
                 "pending_payments", "premium_requests", "audit_logs", "app_assets", "html_blocks",
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
-                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs"
+                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
+                "user_two_factor", "mfa_challenges"
               ].map((name) => ({ name })),
             };
           }
@@ -575,7 +579,8 @@ async function runTests() {
                 "pending_payments", "premium_requests", "audit_logs", "app_assets", "html_blocks",
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
-                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs"
+                "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
+                "user_two_factor", "mfa_challenges"
               ].map((name) => ({ name })),
             };
           }
@@ -1938,8 +1943,552 @@ async function runTests() {
   const mwHtml = await mwRes.text();
   assert(getMetaContent(mwHtml, "property", "og:image").includes("banner-v2.jpg"));
 
-  realSqlite.close();
   console.log("  ✓ Worker SSR, Pages middleware, Facebook/WhatsApp crawler meta tags, promo->icon fallback, base64 /api/app-preview, and dynamic cache sync verified.");
+
+  // Test 21: Complete Two-Factor Authentication (Automatic Encryption Key + Firebase TOTP Sync + Server Fallback + Security Enforcement)
+  console.log("\n[Test 21] Two-Factor Authentication Lifecycle & Security Enforcement:");
+  // Verify no manual MFA encryption key instruction remains in .env.example or client components
+  const envExampleSrc = fs.readFileSync(path.join(process.cwd(), ".env.example"), "utf8");
+  assert(!envExampleSrc.includes("MFA_ENCRYPTION_KEY"), ".env.example must not ask users to configure MFA_ENCRYPTION_KEY manually");
+  const accountSecSrc = fs.readFileSync(path.join(process.cwd(), "src", "components", "AccountSecuritySettings.tsx"), "utf8");
+  assert(!accountSecSrc.includes("MFA_ENCRYPTION_KEY"), "UI must not mention or prompt for MFA_ENCRYPTION_KEY");
+  assert(accountSecSrc.includes("TotpMultiFactorGenerator"), "AccountSecuritySettings must support Firebase Identity Platform TOTP");
+
+  const mfaUserId = "user_mfa_tester";
+  const mfaEmail = "mfa.tester@example.com";
+  const mfaPassword = "StrongTestPassword!2026";
+  const mfaPwdHash = crypto
+    .pbkdf2Sync(mfaPassword, "tonygists-d1-auth-salt-v1", 100000, 32, "sha256")
+    .toString("hex");
+  // Deliberately omit MFA_ENCRYPTION_KEY from mfaEnv so automatic CSPRNG generation & D1 persistence are exercised!
+  const mfaEnv: any = {
+    ...liveEnv,
+  };
+  delete mfaEnv.MFA_ENCRYPTION_KEY;
+  delete mfaEnv.TOTP_ENCRYPTION_SECRET;
+
+  // Verify /api/db/_internal cannot be read or written by clients
+  const blockedInternalList = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/db/_internal", { method: "GET" }),
+    mfaEnv
+  );
+  assert.equal(blockedInternalList.status, 403, "Internal KV collection must be blocked from REST API listing");
+  const blockedInternalDoc = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/db/_internal/mfa_master_key", { method: "GET" }),
+    mfaEnv
+  );
+  assert.equal(blockedInternalDoc.status, 403, "Auto-generated MFA master key must never be readable via /api/db/_internal");
+
+  realSqlite
+    .prepare(
+      `INSERT INTO users (id, email, password_hash, role, display_name, permissions, admin_privileges, account_status, email_verified, is_premium, created_at, updated_at)
+       VALUES (?, ?, ?, 'admin', 'MFA Admin Tester', ?, ?, 'active', 1, 1, ?, ?)`
+    )
+    .run(
+      mfaUserId,
+      mfaEmail,
+      mfaPwdHash,
+      JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("admin")).permissions),
+      JSON.stringify(syncPermissionsToLegacy(getDefaultPermissionsForRole("admin")).adminPrivileges),
+      isoSample,
+      isoSample
+    );
+
+  // 21a. Unauthenticated & cross-origin checks
+  const unauthStatus = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/status", { method: "GET" }),
+    mfaEnv
+  );
+  assert.equal(unauthStatus.status, 401);
+
+  const csrfRejected = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/reauthenticate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${mfaUserId}`,
+        Origin: "https://evil-attacker.example.com",
+      },
+      body: JSON.stringify({ password: mfaPassword }),
+    }),
+    mfaEnv
+  );
+  assert.equal(csrfRejected.status, 403, "Cross-origin state mutation must be rejected");
+
+  // 21b. Reauthentication gate enforced before enrollment
+  const noReauthStart = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({}),
+    }),
+    mfaEnv
+  );
+  assert.equal(noReauthStart.status, 403);
+  const noReauthJson: any = await noReauthStart.json();
+  assert.equal(noReauthJson.code, "REAUTH_REQUIRED");
+
+  const badReauth = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/reauthenticate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ password: "WrongPassword999" }),
+    }),
+    mfaEnv
+  );
+  assert.equal(badReauth.status, 401);
+
+  const okReauth = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/reauthenticate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ password: mfaPassword }),
+    }),
+    mfaEnv
+  );
+  assert.equal(okReauth.status, 200);
+  const okReauthJson: any = await okReauth.json();
+  assert.equal(okReauthJson.status?.reauthValid, true);
+
+  // 21c. Start enrollment -> cryptographic secret + otpauth URI + local QR + still NOT enabled
+  const startRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({}),
+    }),
+    mfaEnv
+  );
+  assert.equal(startRes.status, 200);
+  const startJson: any = await startRes.json();
+  assert.equal(startJson.success, true);
+  assert(startJson.setupKey.length >= 32, "TOTP secret should be >= 160 bits Base32");
+  assert(startJson.otpauthUri.startsWith("otpauth://totp/"), "Must return standard otpauth URI");
+  assert(startJson.otpauthUri.includes(`secret=${startJson.setupKey}`), "QR URI and manual setup key must match identically");
+  assert.equal(startJson.formattedSetupKey.replace(/\s+/g, ""), startJson.setupKey);
+  const qrDataUrl = await QRCode.toDataURL(startJson.otpauthUri);
+  assert(qrDataUrl.startsWith("data:image/png;base64,"), "Local QR code must render cleanly");
+  assert.equal(startJson.status?.enabled, false, "2FA must remain disabled prior to verification");
+
+  // 21d. Safe cancellation & rate-limit lockout verification
+  for (let i = 0; i < 4; i++) {
+    const badOtp = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({ code: "000001" }),
+      }),
+      mfaEnv
+    );
+    assert.equal(badOtp.status, 400);
+  }
+  const fifthBadOtp = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ code: "000001" }),
+    }),
+    mfaEnv
+  );
+  assert.equal(fifthBadOtp.status, 429, "5th consecutive bad OTP must lock attempts with HTTP 429");
+
+  const cancelRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({}),
+    }),
+    mfaEnv
+  );
+  assert.equal(cancelRes.status, 200);
+
+  // Clear lockout timer on test record cleanly & restart enrollment
+  realSqlite.prepare("UPDATE user_two_factor SET failed_attempts = 0, locked_until = NULL WHERE user_id = ?").run(mfaUserId);
+  const startRes2 = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({}),
+    }),
+    mfaEnv
+  );
+  const startJson2: any = await startRes2.json();
+  const secretV1 = String(startJson2.setupKey);
+
+  // Align step to ensure deterministic non-overlapping steps within 1s test run
+  const baseNow = Date.now();
+  const prevStepMs = baseNow - 30_000;
+  const currStepMs = baseNow;
+  const nextStepMs = baseNow + 30_000;
+
+  const enrollOtpPrev = await generateTotpCode(secretV1, prevStepMs);
+  const verifyActivateRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ code: enrollOtpPrev }),
+    }),
+    mfaEnv
+  );
+  assert.equal(verifyActivateRes.status, 200);
+  const activateJson: any = await verifyActivateRes.json();
+  assert.equal(activateJson.enabled, true);
+  assert.equal(activateJson.recoveryCodes?.length, 10, "Must return 10 single-use recovery codes on activation");
+  assert(activateJson.recoveryCodes.every((c: string) => /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(c)));
+  assert(String(verifyActivateRes.headers.get("set-cookie") || "").includes("tg_mfa_session="));
+  const recoverySetV1: string[] = activateJson.recoveryCodes;
+
+  // Replay same step code must fail even during login or status
+  const statusAfterEnable = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/status", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${mfaUserId}`, "X-MFA-Session": activateJson.mfaSessionToken },
+    }),
+    mfaEnv
+  );
+  assert.equal(statusAfterEnable.status, 200);
+  const statusAfterText = await statusAfterEnable.text();
+  assert(!statusAfterText.includes(secretV1), "Status API must never leak TOTP secret");
+  assert(!statusAfterText.includes(recoverySetV1[0]), "Status API must never expose plaintext recovery codes");
+  const statusAfterJson: any = JSON.parse(statusAfterText);
+  assert.equal(statusAfterJson.status?.enabled, true);
+  assert.equal(statusAfterJson.status?.recoveryCodesRemaining, 10);
+
+  // 21e. Enforce MFA on protected endpoints & /api/auth/login + /api/auth/me
+  const unverifiedProtected = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/admin/email/diagnostics", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${mfaUserId}` },
+    }),
+    mfaEnv
+  );
+  assert.equal(unverifiedProtected.status, 403, "Protected route without MFA session proof must return 403");
+  const unverifiedProtectedJson: any = await unverifiedProtected.json();
+  assert.equal(unverifiedProtectedJson.code, "MFA_REQUIRED");
+
+  const loginRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: mfaEmail, password: mfaPassword }),
+    }),
+    mfaEnv
+  );
+  assert.equal(loginRes.status, 200);
+  const loginJson: any = await loginRes.json();
+  assert.equal(loginJson.requires2fa, true);
+  assert(loginJson.challengeToken, "Login with 2FA enabled must return challengeToken");
+
+  const mePending = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/auth/me", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${mfaUserId}` },
+    }),
+    mfaEnv
+  );
+  const mePendingJson: any = await mePending.json();
+  assert.equal(mePendingJson.twoFactorEnabled, true);
+  assert.equal(mePendingJson.mfaRequired, true);
+
+  // Replaying enrollOtpPrev on login challenge must fail (CODE_REPLAYED)
+  const replayLoginRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: loginJson.challengeToken, code: enrollOtpPrev }),
+    }),
+    mfaEnv
+  );
+  assert.equal(replayLoginRes.status, 400);
+  const replayLoginJson: any = await replayLoginRes.json();
+  assert.equal(replayLoginJson.code, "CODE_REPLAYED");
+
+  // Valid current-step TOTP completes login challenge & unlocks protected route
+  const loginOtpCurr = await generateTotpCode(secretV1, currStepMs);
+  const loginVerifyRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: loginJson.challengeToken, code: loginOtpCurr }),
+    }),
+    mfaEnv
+  );
+  assert.equal(loginVerifyRes.status, 200);
+  const loginVerifyJson: any = await loginVerifyRes.json();
+  assert.equal(loginVerifyJson.verified, true);
+  const activeMfaSession = String(loginVerifyJson.mfaSessionToken);
+
+  const verifiedProtected = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/admin/email/diagnostics", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${mfaUserId}`, "X-MFA-Session": activeMfaSession },
+    }),
+    mfaEnv
+  );
+  assert.equal(verifiedProtected.status, 200, "Protected route must succeed once MFA session proof is provided");
+
+  // 21f. Safe Authenticator Replacement ("Switch / Re-link Authenticator")
+  const switchStartRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/start", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${mfaUserId}`,
+        "X-MFA-Session": activeMfaSession,
+      },
+      body: JSON.stringify({}),
+    }),
+    mfaEnv
+  );
+  assert.equal(switchStartRes.status, 200);
+  const switchStartJson: any = await switchStartRes.json();
+  assert.equal(switchStartJson.isReplacement, true);
+  const secretV2 = String(switchStartJson.setupKey);
+  assert.notEqual(secretV2, secretV1, "Replacement setup must generate a distinct secret");
+
+  // Existing secretV1 MUST still work to verify login while replacement is unverified!
+  const midSwitchChallenge = await (
+    await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/2fa/login/challenge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    )
+  ).json() as any;
+  const oldOtpNext = await generateTotpCode(secretV1, nextStepMs);
+  const midSwitchVerify = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: midSwitchChallenge.challengeToken, code: oldOtpNext }),
+    }),
+    mfaEnv
+  );
+  assert.equal(midSwitchVerify.status, 200, "Old active authenticator must remain valid until new authenticator is verified");
+
+  // Now verify replacement secretV2 -> activates V2, rotates recovery codes, invalidates V1 & old recovery codes
+  const v2PrevOtp = await generateTotpCode(secretV2, prevStepMs);
+  const switchVerifyRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/verify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${mfaUserId}`,
+        "X-MFA-Session": activeMfaSession,
+      },
+      body: JSON.stringify({ code: v2PrevOtp }),
+    }),
+    mfaEnv
+  );
+  assert.equal(switchVerifyRes.status, 200);
+  const switchVerifyJson: any = await switchVerifyRes.json();
+  assert.equal(switchVerifyJson.isReplacement, true);
+  const sessionAfterSwitch = String(switchVerifyJson.mfaSessionToken);
+  const recoverySetV2: string[] = switchVerifyJson.recoveryCodes;
+  assert.equal(recoverySetV2.length, 10);
+  assert.notEqual(recoverySetV2[0], recoverySetV1[0]);
+
+  // Verify old secretV1 no longer passes after switch committed
+  const postSwitchChallenge = await (
+    await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/2fa/login/challenge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    )
+  ).json() as any;
+  const failOldV1 = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: postSwitchChallenge.challengeToken, code: await generateTotpCode(secretV1, currStepMs) }),
+    }),
+    mfaEnv
+  );
+  assert.equal(failOldV1.status, 400, "Old authenticator secret must be invalidated after verified switch");
+
+  // 21g. Single-use Backup Recovery Code consumption & verified regeneration
+  const recLoginOk = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: postSwitchChallenge.challengeToken, recoveryCode: recoverySetV2[0] }),
+    }),
+    mfaEnv
+  );
+  assert.equal(recLoginOk.status, 200);
+  const recLoginJson: any = await recLoginOk.json();
+  assert.equal(recLoginJson.usedRecoveryCode, true);
+  assert.equal(recLoginJson.recoveryCodesRemaining, 9, "Consuming one backup code must leave 9 remaining");
+
+  // Attempt recovery code reuse
+  const postRecChallenge = await (
+    await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/2fa/login/challenge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    )
+  ).json() as any;
+  const recReuseFail = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ challengeToken: postRecChallenge.challengeToken, recoveryCode: recoverySetV2[0] }),
+    }),
+    mfaEnv
+  );
+  assert.equal(recReuseFail.status, 400, "Reusing an already-consumed single-use recovery code must fail");
+
+  // Failed regeneration keeps existing remaining recovery codes valid
+  const badRegen = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/recovery-codes/regenerate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${mfaUserId}`,
+        "X-MFA-Session": sessionAfterSwitch,
+      },
+      body: JSON.stringify({ code: "000001" }),
+    }),
+    mfaEnv
+  );
+  assert.equal(badRegen.status, 400);
+
+  // Verified regeneration creates 10 new codes
+  const okRegen = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/2fa/recovery-codes/regenerate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${mfaUserId}`,
+        "X-MFA-Session": sessionAfterSwitch,
+      },
+      body: JSON.stringify({ code: await generateTotpCode(secretV2, currStepMs) }),
+    }),
+    mfaEnv
+  );
+  assert.equal(okRegen.status, 200);
+  const okRegenJson: any = await okRegen.json();
+  assert.equal(okRegenJson.recoveryCodes?.length, 10);
+  assert.equal(okRegenJson.recoveryCodesRemaining, 10);
+
+  // Verify automatic encryption key was created in _internal kv_documents and is high-entropy
+  const storedKeyRow: any = realSqlite
+    .prepare("SELECT data FROM kv_documents WHERE collection = '_internal' AND id = 'mfa_master_key' LIMIT 1")
+    .get();
+  assert(storedKeyRow?.data, "Server must automatically initialize & persist MFA encryption key when none provided");
+  const parsedKeyRow = JSON.parse(storedKeyRow.data);
+  assert(String(parsedKeyRow.key || "").length >= 40, "Auto-generated encryption key must have >= 256-bit entropy");
+
+  // 21h. Firebase Identity Platform TOTP sync endpoints + MFA session enforcement
+  const { handleMfaApiRoute: runMfaRoute, enforceMfaOnProtectedRequest: checkMfaEnforce } = await import("./src/lib/mfaService");
+  const { createWorkerMfaAdapter: buildWorkerAdapter } = await import("./workerExtraRoutes");
+  const testAdapter = buildWorkerAdapter(mfaEnv);
+
+  // Calling /api/2fa/firebase/enrolled without active MFA proof while server TOTP is enabled must return 403 MFA_REQUIRED
+  const fbEnrolledBlocked = await runMfaRoute(testAdapter, {
+    path: "/api/2fa/firebase/enrolled",
+    method: "POST",
+    body: { factorUid: "fb_totp_factor_1", isReplacement: false },
+    isHttps: true,
+    headers: {
+      origin: "https://appstore.tonygists.name.ng",
+      host: "appstore.tonygists.name.ng",
+    },
+    caller: { uid: mfaUserId, email: mfaEmail, role: "admin", authTimeSec: Math.floor(Date.now() / 1000) },
+  });
+  assert.equal(fbEnrolledBlocked?.status, 403);
+  assert.equal(fbEnrolledBlocked?.body?.code, "MFA_REQUIRED");
+
+  const fbEnrolledRes = await runMfaRoute(testAdapter, {
+    path: "/api/2fa/firebase/enrolled",
+    method: "POST",
+    body: { factorUid: "fb_totp_factor_1", isReplacement: true },
+    isHttps: true,
+    headers: {
+      origin: "https://appstore.tonygists.name.ng",
+      host: "appstore.tonygists.name.ng",
+      mfaSessionHeader: sessionAfterSwitch,
+    },
+    caller: { uid: mfaUserId, email: mfaEmail, role: "admin", authTimeSec: Math.floor(Date.now() / 1000) },
+  });
+  assert.equal(fbEnrolledRes?.status, 200);
+  assert.equal(fbEnrolledRes?.body?.method, "firebase_totp");
+  assert.equal(fbEnrolledRes?.body?.recoveryCodes?.length, 10);
+
+  // Without firebaseSecondFactor or session cookie/header, protected request MUST be blocked even when secret is in Firebase
+  const bypassBlocked = await checkMfaEnforce(
+    testAdapter,
+    { uid: mfaUserId, email: mfaEmail, role: "admin", firebaseSecondFactor: null },
+    {}
+  );
+  assert.equal(bypassBlocked.allowed, false, "Must block non-MFA caller on firebase_totp account");
+
+  // With verified Firebase JWT second-factor claim ("totp"), protected request and challenge succeed with zero double prompt
+  const fbVerifiedCheck = await checkMfaEnforce(
+    testAdapter,
+    { uid: mfaUserId, email: mfaEmail, role: "admin", firebaseSecondFactor: "totp" },
+    {}
+  );
+  assert.equal(fbVerifiedCheck.allowed, true, "Must recognize firebase.sign_in_second_factor=totp without double prompting");
+
+  const fbChallengeRes = await runMfaRoute(testAdapter, {
+    path: "/api/2fa/login/challenge",
+    method: "POST",
+    body: {},
+    isHttps: true,
+    headers: { origin: "https://appstore.tonygists.name.ng", host: "appstore.tonygists.name.ng" },
+    caller: { uid: mfaUserId, email: mfaEmail, role: "admin", firebaseSecondFactor: "totp" },
+  });
+  assert.equal(fbChallengeRes?.status, 200);
+  assert.equal(fbChallengeRes?.body?.requires2fa, false);
+  assert.equal(fbChallengeRes?.body?.mfaVerified, true);
+  assert(fbChallengeRes?.body?.mfaSessionToken, "Should silently mint mfaSessionToken from verified Firebase MFA login");
+
+  const fbUnenrollRes = await runMfaRoute(testAdapter, {
+    path: "/api/2fa/firebase/unenrolled",
+    method: "POST",
+    body: {},
+    isHttps: true,
+    headers: {
+      origin: "https://appstore.tonygists.name.ng",
+      host: "appstore.tonygists.name.ng",
+      mfaSessionHeader: String(fbChallengeRes?.body?.mfaSessionToken || ""),
+    },
+    caller: { uid: mfaUserId, email: mfaEmail, role: "admin", authTimeSec: Math.floor(Date.now() / 1000), firebaseSecondFactor: "totp" },
+  });
+  assert.equal(fbUnenrollRes?.status, 200);
+  assert.equal(fbUnenrollRes?.body?.enabled, false);
+
+  // Render AccountSecuritySettings cleanly in SSR
+  {
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { default: AccountSecuritySettings } = await import("./src/components/AccountSecuritySettings");
+    const html = renderToString(
+      React.createElement(AccountSecuritySettings, {
+        userProfile: {
+          uid: mfaUserId,
+          id: mfaUserId,
+          email: mfaEmail,
+          displayName: "MFA Admin Tester",
+          role: "admin",
+        } as any,
+        onBack: () => {},
+      })
+    );
+    assert(html.includes("Account &amp; Security Settings") || html.includes("Account & Security Settings"));
+  }
+  console.log("  ✓ Complete 2FA enrollment (auto key generation + Firebase TOTP sync + _internal protection + safe switch + backup codes + UI) verified.");
+
+  realSqlite.close();
 
   console.log("\n==========================================");
   console.log("ALL AUTOMATED TESTS PASSED SUCCESSFULLY 🎉");
