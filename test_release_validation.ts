@@ -287,7 +287,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges"
+                "user_two_factor", "mfa_challenges", "countdown_events"
               ].map((name) => ({ name })),
             };
           }
@@ -580,7 +580,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges"
+                "user_two_factor", "mfa_challenges", "countdown_events"
               ].map((name) => ({ name })),
             };
           }
@@ -699,9 +699,9 @@ async function runTests() {
   assert.equal(meJson.user?.role, "user", "/api/auth/me must return authoritative 'user' role");
   console.log("  ✓ Registration forces 'user' role, rejects client escalation, and /api/auth/me agrees.");
 
-  // Test 12: All 27 Canonical Permissions Lifecycle
-  console.log("\n[Test 12] All 27 Canonical Permissions Lifecycle:");
-  assert.equal(ALL_PERMISSIONS.length, 27, `Expected 27 canonical permissions, found ${ALL_PERMISSIONS.length}`);
+  // Test 12: All 33 Canonical Permissions Lifecycle (27 core + 6 countdowns)
+  console.log("\n[Test 12] All 33 Canonical Permissions Lifecycle:");
+  assert.equal(ALL_PERMISSIONS.length, 33, `Expected 33 canonical permissions, found ${ALL_PERMISSIONS.length}`);
 
   const userDefaults = getDefaultPermissionsForRole("user");
   const devDefaults = getDefaultPermissionsForRole("developer");
@@ -712,8 +712,9 @@ async function runTests() {
   assert.equal(devDefaults["apps.create"], true, "Developer default includes apps.create");
   assert.equal(devDefaults["apps.publish"], false, "Developer default excludes apps.publish");
   assert.equal(adminDefaults["apps.publish"], true, "Admin default includes apps.publish");
+  assert.equal(adminDefaults["countdowns.view"], true, "Admin default includes countdowns.view");
   assert.equal(adminDefaults["users.manage_roles"], false, "Admin default excludes users.manage_roles");
-  assert.equal(Object.values(superDefaults).filter(Boolean).length, 27, "Super Admin must have all 27 permissions enabled");
+  assert.equal(Object.values(superDefaults).filter(Boolean).length, 33, "Super Admin must have all 33 permissions enabled");
 
   // Toggle each of the 27 permissions individually on an admin baseline
   for (const perm of ALL_PERMISSIONS) {
@@ -2487,6 +2488,245 @@ async function runTests() {
     assert(html.includes("Account &amp; Security Settings") || html.includes("Account & Security Settings"));
   }
   console.log("  ✓ Complete 2FA enrollment (auto key generation + Firebase TOTP sync + _internal protection + safe switch + backup codes + UI) verified.");
+
+  // Test 22: Tonygists Smart Countdown Manager (Widget Script, RBAC, Lifecycle, Schedule, Domain Targeting, ETag & SSR)
+  console.log("\n[Test 22] Smart Countdown Manager End-to-End Verification:");
+  const { ensureD1DatabaseInitialized: initDbForCountdowns } = await import("./d1SchemaInitializer");
+  await initDbForCountdowns(mfaEnv.DB, null, true);
+
+  // 22a. Verify /countdown-widget.js route via Worker
+  const widgetScriptRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/countdown-widget.js", { method: "GET" }),
+    mfaEnv
+  );
+  assert.equal(widgetScriptRes.status, 200, "Widget JS route must return 200");
+  assert(
+    (widgetScriptRes.headers.get("content-type") || "").includes("application/javascript"),
+    "Widget JS must return application/javascript Content-Type"
+  );
+  assert.equal(widgetScriptRes.headers.get("access-control-allow-origin"), "*", "Widget JS must include wildcard CORS header");
+  const widgetScriptText = await widgetScriptRes.text();
+  assert(widgetScriptText.includes("attachShadow"), "Widget JS must isolate CSS using Shadow DOM");
+  assert(widgetScriptText.includes("tg-cd-card"), "Widget JS must use unique tg-cd-* class prefixes");
+  assert(!widgetScriptText.includes("innerHTML"), "Widget JS must avoid innerHTML for XSS safety");
+  assert(!widgetScriptText.includes("RESEND_API_KEY"), "Widget JS must never contain server secrets");
+
+  // 22b. Prepare standard user and granular editor users in realSqlite
+  const cdViewerId = "user_cd_editor_1";
+  const cdViewerEmail = "cd-editor@tonygists.name.ng";
+  const nowCdIso = new Date().toISOString();
+  realSqlite.prepare(`
+    INSERT OR REPLACE INTO users (id, email, role, display_name, permissions, admin_privileges, account_status, email_verified, created_at, updated_at)
+    VALUES (?, ?, 'admin', 'Countdown Content Editor', ?, '{}', 'active', 1, ?, ?)
+  `).run(
+    cdViewerId,
+    cdViewerEmail,
+    JSON.stringify({
+      "countdowns.view": true,
+      "countdowns.create": true,
+      "countdowns.edit": true,
+      "countdowns.publish": false,
+      "countdowns.configure": false,
+      "countdowns.delete": false,
+    }),
+    nowCdIso,
+    nowCdIso
+  );
+
+  const cdRegularId = "user_cd_customer_1";
+  realSqlite.prepare(`
+    INSERT OR REPLACE INTO users (id, email, role, display_name, permissions, admin_privileges, account_status, email_verified, created_at, updated_at)
+    VALUES (?, 'customer-cd@example.com', 'user', 'Regular User', '{}', '{}', 'active', 1, ?, ?)
+  `).run(cdRegularId, nowCdIso, nowCdIso);
+
+  // Regular user must be rejected with 403
+  const regDenied = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/admin/countdowns", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${cdRegularId}` },
+    }),
+    mfaEnv
+  );
+  assert.equal(regDenied.status, 403, "Standard user must not access admin countdowns endpoint");
+
+  // Content editor without countdowns.publish cannot create directly as published
+  const futureTarget = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+  const editorPubBlocked = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/admin/countdowns", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cdViewerId}` },
+      body: JSON.stringify({
+        title: "Blocked Publish Launch",
+        targetDate: futureTarget,
+        published: true,
+      }),
+    }),
+    mfaEnv
+  );
+  assert.equal(editorPubBlocked.status, 403, "Editor missing countdowns.publish cannot create published event");
+
+  // Content editor creates draft with unsafe CSS/URL inputs -> sanitized safely
+  const editorCreateRes = await worker.fetch(
+    new Request("https://appstore.tonygists.name.ng/api/admin/countdowns", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cdViewerId}` },
+      body: JSON.stringify({
+        title: "Tonygists Christmas Special",
+        description: "Festive launch countdown",
+        category: "Christmas",
+        targetDate: futureTarget,
+        completionMessage: "Merry Christmas Everyone!",
+        theme: "dark",
+        gradientPreset: "aurora-spectrum",
+        textColor: "red;background:url(evil)",
+        backgroundImageUrl: "javascript:alert(1)",
+        allowedDomains: ["*.tonygists.name.ng", "partner-news.org"],
+      }),
+    }),
+    mfaEnv
+  );
+  assert.equal(editorCreateRes.status, 201, "Editor with countdowns.create should create draft event");
+  const createdCdJson: any = await editorCreateRes.json();
+  const cdEventId = createdCdJson.countdown.id;
+  assert.equal(createdCdJson.countdown.published, false);
+  assert.equal(createdCdJson.countdown.backgroundImageUrl, "", "javascript: image URL must be stripped");
+  assert.equal(createdCdJson.countdown.textColor, "#ffffff", "Unsafe CSS color value must be replaced with safe default");
+
+  // Editor missing countdowns.configure cannot alter domain allowlist or theme via PUT
+  const configDeniedRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${cdEventId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cdViewerId}` },
+      body: JSON.stringify({ allowedDomains: ["*"] }),
+    }),
+    mfaEnv
+  );
+  assert.equal(configDeniedRes.status, 403, "Editor missing countdowns.configure must be blocked from altering domains/theme");
+
+  // Draft event must not be visible on public API
+  const draftPublicRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/countdowns/public/${cdEventId}?host=blog.tonygists.name.ng`),
+    mfaEnv
+  );
+  assert.equal(draftPublicRes.status, 404, "Unpublished draft countdown must return 404 on public API");
+
+  // Super Admin (mfaUserId has MFA unenrolled at end of Test 21) publishes with future schedule first -> 404 on public API
+  const futureSched = new Date(Date.now() + 3600 * 1000).toISOString();
+  const schedRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${cdEventId}/publish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ published: true, isActive: true, scheduledPublishAt: futureSched }),
+    }),
+    mfaEnv
+  );
+  assert.equal(schedRes.status, 200);
+  const beforeSchedPublic = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/countdowns/public/${cdEventId}?host=blog.tonygists.name.ng`),
+    mfaEnv
+  );
+  assert.equal(beforeSchedPublic.status, 404, "Future-scheduled countdown must stay hidden until scheduled time");
+
+  // Publish immediately and mark as default active event
+  const pubNowRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${cdEventId}/publish`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ published: true, isActive: true, scheduledPublishAt: null }),
+    }),
+    mfaEnv
+  );
+  assert.equal(pubNowRes.status, 200);
+
+  const setDefaultRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${cdEventId}/set-default`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+      body: JSON.stringify({ isDefault: true }),
+    }),
+    mfaEnv
+  );
+  assert.equal(setDefaultRes.status, 200);
+
+  // Domain scoping enforcement: allowed subdomain & partner domain -> 200; unauthorized host -> 403
+  const allowedSubRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/countdowns/public/active?host=blog.tonygists.name.ng`),
+    mfaEnv
+  );
+  assert.equal(allowedSubRes.status, 200, "Wildcard subdomain *.tonygists.name.ng must receive active default countdown");
+  const etag = allowedSubRes.headers.get("etag");
+  assert(etag, "Public countdown response must emit ETag header");
+  const pubJson: any = await allowedSubRes.json();
+  assert.equal(pubJson.countdown.id, cdEventId);
+  assert.equal("createdBy" in pubJson.countdown, false, "Public payload must never leak creator identity");
+  assert.equal("allowedDomains" in pubJson.countdown, false, "Public payload must not expose internal allowlist");
+
+  const notModRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/countdowns/public/${cdEventId}?host=partner-news.org`, {
+      headers: { "If-None-Match": String(etag) },
+    }),
+    mfaEnv
+  );
+  assert.equal(notModRes.status, 304, "Matching ETag must return 304 Not Modified");
+
+  const blockedHostRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/countdowns/public/${cdEventId}?host=untrusted-clone.com`),
+    mfaEnv
+  );
+  assert.equal(blockedHostRes.status, 403, "Disallowed domain must be blocked with 403");
+
+  // Duplicate creates independent unpublished copy
+  const dupRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${cdEventId}/duplicate`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cdViewerId}` },
+    }),
+    mfaEnv
+  );
+  assert.equal(dupRes.status, 201);
+  const dupJson: any = await dupRes.json();
+  assert(dupJson.countdown.id !== cdEventId);
+  assert.equal(dupJson.countdown.published, false);
+  assert.equal(dupJson.countdown.isDefault, false);
+
+  // Editor without countdowns.delete cannot delete; Super Admin deletes cleanly
+  const editorDelBlocked = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${dupJson.countdown.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${cdViewerId}` },
+    }),
+    mfaEnv
+  );
+  assert.equal(editorDelBlocked.status, 403);
+
+  const adminDelRes = await worker.fetch(
+    new Request(`https://appstore.tonygists.name.ng/api/admin/countdowns/${dupJson.countdown.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${mfaUserId}` },
+    }),
+    mfaEnv
+  );
+  assert.equal(adminDelRes.status, 200);
+
+  // SSR render of CountdownManager
+  {
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { default: CountdownManager } = await import("./src/components/CountdownManager");
+    const html = renderToString(
+      React.createElement(CountdownManager, {
+        currentUserProfile: {
+          uid: mfaUserId,
+          id: mfaUserId,
+          email: mfaEmail,
+          displayName: "Countdown Tester",
+          role: "admin",
+        } as any,
+      })
+    );
+    assert(html.includes("Tonygists Smart Countdown Manager"));
+  }
+  console.log("  ✓ Smart Countdown Manager (widget, RBAC, CRUD, duplicate, schedule, domains, ETag, CSS/URL sanitization, SSR) verified.");
 
   realSqlite.close();
 

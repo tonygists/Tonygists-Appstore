@@ -746,3 +746,62 @@ export interface StoreAnalyticsOverviewData {
   };
   lastUpdated: string;
 }
+
+export type CountdownCategory =
+  | "Christmas"
+  | "New Year"
+  | "Easter"
+  | "Birthdays"
+  | "Wedding anniversaries"
+  | "Church programmes"
+  | "Conferences"
+  | "Product launches"
+  | "School examinations"
+  | "Special occasions"
+  | "Custom events"
+  | string;
+
+export type CountdownThemeMode = "dark" | "light";
+
+export type CountdownGradientPreset =
+  | "blue-purple"
+  | "purple-pink"
+  | "pink-orange"
+  | "orange-gold"
+  | "blue-gold"
+  | "aurora-spectrum"
+  | "custom";
+
+export interface CountdownEvent {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  category: CountdownCategory;
+  targetDate: string; // ISO 8601 UTC timestamp
+  timezone: string;
+  completionMessage: string;
+  theme: CountdownThemeMode;
+  gradientPreset: CountdownGradientPreset;
+  customGradient?: string;
+  backgroundColor: string;
+  textColor: string;
+  accentColor: string;
+  backgroundImageUrl?: string;
+  backgroundImageKey?: string;
+  showBranding: boolean;
+  brandingText: string;
+  brandingUrl: string;
+  allowedDomains: string[]; // e.g. ["*"] or ["appstore.tonygists.name.ng", "*.tonygists.name.ng"]
+  isActive: boolean;
+  published: boolean;
+  isDefault: boolean;
+  scheduledPublishAt?: string | null;
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  publishedAt?: string | null;
+  version: number;
+}
+

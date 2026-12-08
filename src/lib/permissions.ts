@@ -26,6 +26,7 @@ export type PermissionCategory =
   | "ads"
   | "reviews"
   | "marketing"
+  | "countdowns"
   | "analytics"
   | "system";
 
@@ -66,6 +67,12 @@ export const PERMISSION_CATEGORIES: PermissionCategoryMeta[] = [
     label: "Marketing & Communications",
     description: "Send push alerts, broadcast announcements, and create promotional coupons.",
     iconName: "Bell",
+  },
+  {
+    id: "countdowns",
+    label: "Smart Countdown Manager",
+    description: "Create, customize, schedule, publish, and embed countdown timers across sites.",
+    iconName: "Clock",
   },
   {
     id: "analytics",
@@ -242,6 +249,50 @@ export const ALL_PERMISSIONS: PermissionDefinition[] = [
     defaultRoles: ["admin", "super_admin"],
     legacyKey: "generateCoupons",
     legacyPrivilegeKey: "canManageCoupons",
+  },
+
+  // Smart Countdown Manager
+  {
+    id: "countdowns.view",
+    label: "View Countdowns",
+    description: "Browse countdown events, schedules, preview renders, and embed snippets.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
+  },
+  {
+    id: "countdowns.create",
+    label: "Create Countdowns",
+    description: "Create new countdown events and duplicate existing countdown campaigns.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
+  },
+  {
+    id: "countdowns.edit",
+    label: "Edit Countdowns",
+    description: "Modify titles, descriptions, dates, completion messages, and event content.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
+  },
+  {
+    id: "countdowns.delete",
+    label: "Delete Countdowns",
+    description: "Permanently remove countdown events and uploaded countdown background assets.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
+  },
+  {
+    id: "countdowns.publish",
+    label: "Publish & Activate Countdowns",
+    description: "Activate, deactivate, publish, unpublish, schedule, and set default countdowns.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
+  },
+  {
+    id: "countdowns.configure",
+    label: "Configure Countdown Themes & Domains",
+    description: "Customize gradients, colors, background images, branding, and allowed websites.",
+    category: "countdowns",
+    defaultRoles: ["admin", "super_admin"],
   },
 
   // Analytics
@@ -479,7 +530,7 @@ export function hydrateUserPermissions(
 
 /**
  * Check if a user possesses a specific permission.
- * Strictly evaluates all 27 canonical permissions and their legacy aliases.
+ * Strictly evaluates all canonical permissions and their legacy aliases.
  */
 export function hasUserPermission(
   user: {

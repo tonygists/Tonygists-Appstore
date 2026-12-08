@@ -114,7 +114,7 @@ function hasConsoleAccess(profile?: UserProfile | null): boolean {
   return ALL_PERMISSIONS.some((p) => hasUserPermission(profile, p.id));
 }
 
-function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings" {
+function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings" {
   if (!profile) return "apps-manager";
   if (isProtectedOwnerEmail(profile.email) || normalizeUserRole(profile.role) === "super_admin") return "dashboard";
   if (hasUserPermission(profile, "analytics.view_all") || hasUserPermission(profile, "analytics.view_own")) return "dashboard";
@@ -127,6 +127,7 @@ function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "anal
   if (hasUserPermission(profile, "push_notifications.manage") || hasUserPermission(profile, "announcements.manage")) return "notifications";
   if (hasUserPermission(profile, "about.manage") || hasUserPermission(profile, "settings.manage")) return "about-settings";
   if (hasUserPermission(profile, "settings.seo_manage")) return "play-store";
+  if (hasUserPermission(profile, "countdowns.view") || hasUserPermission(profile, "countdowns.create") || hasUserPermission(profile, "countdowns.edit") || hasUserPermission(profile, "countdowns.publish") || hasUserPermission(profile, "countdowns.configure")) return "countdowns";
   if (hasUserPermission(profile, "ads.manage") || hasUserPermission(profile, "ads.diagnostics")) return "html-code";
   if (hasUserPermission(profile, "storage.cleanup") || hasUserPermission(profile, "audit_logs.view")) return "r2-settings";
   return "apps-manager";
@@ -157,6 +158,7 @@ const ADMIN_ROUTE_MAP: { [key: string]: string } = {
   "/admin/about": "about-settings",
   "/admin/google-play-seo": "play-store",
   "/admin/notifications": "notifications",
+  "/admin/countdowns": "countdowns",
   "/admin/html-code": "html-code",
   "/admin/apk-versions": "apk-versions",
   "/admin/r2": "r2-settings"
@@ -174,6 +176,7 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "about-settings": "/admin/about",
   "play-store": "/admin/google-play-seo",
   "notifications": "/admin/notifications",
+  "countdowns": "/admin/countdowns",
   "html-code": "/admin/html-code",
   "r2-settings": "/admin/r2"
 };
@@ -289,7 +292,7 @@ function AppContent() {
   const [aboutInfo, setAboutInfo] = useState<AboutInfoSettings>(DEFAULT_ABOUT_INFO);
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
   const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "terms" | "privacy" | "sitemap">("landing");
-  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
+  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
   // Notifications drawer state
@@ -1026,6 +1029,7 @@ function AppContent() {
         "reviews": "User Reviews - Admin Console",
         "about-settings": "About Section - Admin Console",
         "play-store": "Google Play & SEO - Admin Console",
+        "countdowns": "Smart Countdown Manager - Admin Console",
         "apk-versions": "APK Version Management - Admin Console"
       };
 
@@ -1085,7 +1089,7 @@ function AppContent() {
     }
   }, [activeView, selectedAppId, apps, adminActiveTab]);
 
-  const handleAdminTabChange = (tab: "dashboard" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings") => {
+  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings") => {
     setAdminActiveTab(tab);
     const targetPath = ADMIN_TAB_TO_ROUTE[tab] || "/admin/dashboard";
     if (window.location.pathname !== targetPath) {

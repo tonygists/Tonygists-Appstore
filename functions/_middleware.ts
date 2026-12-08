@@ -39,6 +39,14 @@ export const onRequest = async (context: {
     } as ExecutionContext);
   }
 
+  // Serve dynamic Tonygists Smart Countdown embed widget via Worker
+  if (path === "/countdown-widget.js" && (method === "GET" || method === "HEAD")) {
+    return worker.fetch(request, env, {
+      waitUntil: (promise: Promise<any>) => context.waitUntil(promise),
+      passThroughOnException: () => context.passThroughOnException(),
+    } as ExecutionContext);
+  }
+
   // Pass static files (/assets/*, *.js, *.css, *.png, *.jpg, etc.) straight through
   if (!isWorkerHtmlRoute(path, request)) {
     return next();

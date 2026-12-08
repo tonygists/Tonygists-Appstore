@@ -39,6 +39,7 @@ import {
   inferImageMimeType,
   slugifyAppName,
 } from "./src/lib/seoMeta";
+import { buildCountdownWidgetScript } from "./src/lib/countdownWidgetScript";
 
 export interface Env {
   DB: D1Database;
@@ -1127,6 +1128,20 @@ export default {
         const parts = path.split("/");
         const idOrSlug = path.endsWith("/icon") ? parts[3] : parts[3];
         return serveWorkerPublicAppImage(request, env, idOrSlug, "icon", headers);
+      }
+
+      // 0A-2. EMBEDDABLE SMART COUNTDOWN WIDGET SCRIPT
+      if ((method === "GET" || method === "HEAD") && path === "/countdown-widget.js") {
+        const script = buildCountdownWidgetScript();
+        return new Response(method === "HEAD" ? null : script, {
+          status: 200,
+          headers: {
+            ...corsHeaders("*"),
+            "Content-Type": "application/javascript; charset=utf-8",
+            "Cache-Control": "public, max-age=120, stale-while-revalidate=300",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
       }
 
       // 0B. STATIC /uploads/* R2 FALLBACK

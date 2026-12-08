@@ -112,6 +112,13 @@ import {
   type UserTwoFactorRow,
   type MfaChallengeRow,
 } from "./src/lib/mfaService";
+import {
+  handleCountdownAdminApi,
+  handleCountdownPublicApi,
+  type CountdownDbRow,
+  type CountdownStorageAdapter,
+} from "./src/lib/countdownService";
+import { buildCountdownWidgetScript } from "./src/lib/countdownWidgetScript";
 
 const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
   ALL_PERMISSIONS.flatMap((p) => [
@@ -498,6 +505,42 @@ try {
     );
     CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id);
     CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at);
+    CREATE TABLE IF NOT EXISTS countdown_events (
+      id TEXT PRIMARY KEY,
+      slug TEXT,
+      title TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Custom events',
+      target_date TEXT NOT NULL,
+      timezone TEXT DEFAULT 'UTC',
+      completion_message TEXT DEFAULT 'The countdown has ended!',
+      theme TEXT DEFAULT 'dark',
+      gradient_preset TEXT DEFAULT 'blue-purple',
+      custom_gradient TEXT DEFAULT '',
+      background_color TEXT DEFAULT '#0f172a',
+      text_color TEXT DEFAULT '#ffffff',
+      accent_color TEXT DEFAULT '#f59e0b',
+      background_image_url TEXT DEFAULT '',
+      background_image_key TEXT DEFAULT '',
+      show_branding INTEGER DEFAULT 1,
+      branding_text TEXT DEFAULT 'Powered by Tonygists',
+      branding_url TEXT DEFAULT 'https://appstore.tonygists.name.ng',
+      allowed_domains TEXT DEFAULT '["*"]',
+      is_active INTEGER DEFAULT 1,
+      published INTEGER DEFAULT 0,
+      is_default INTEGER DEFAULT 0,
+      scheduled_publish_at TEXT,
+      created_by TEXT DEFAULT '',
+      updated_by TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      published_at TEXT,
+      version INTEGER DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS idx_countdown_events_slug ON countdown_events(slug);
+    CREATE INDEX IF NOT EXISTS idx_countdown_events_published ON countdown_events(published, is_active);
+    CREATE INDEX IF NOT EXISTS idx_countdown_events_default ON countdown_events(is_default);
+    CREATE INDEX IF NOT EXISTS idx_countdown_events_target_date ON countdown_events(target_date);
   `);
 } catch (e) {
   console.warn("Failed to ensure MFA tables in local SQLite:", e);
@@ -2996,6 +3039,153 @@ function createExpressMfaAdapter(): MfaStorageAdapter {
         `INSERT INTO audit_logs (id, actor_id, actor_email, action, target_type, target_id, details, created_at)
          VALUES (?, ?, ?, ?, 'two_factor', ?, ?, ?)`,
         [id, entry.actorId, entry.actorEmail, entry.action, entry.actorId, entry.details, new Date().toISOString()]
+      ).catch(() => {});
+    },
+  };
+}
+
+function createExpressCountdownAdapter(): CountdownStorageAdapter {
+  return {
+    listCountdowns: async () => {
+      const rows = await executeD1Sql(
+        "SELECT * FROM countdown_events ORDER BY is_default DESC, updated_at DESC",
+        []
+      ).catch(() => []);
+      return (Array.isArray(rows) ? rows : []) as CountdownDbRow[];
+    },
+    getCountdownByIdOrSlug: async (idOrSlug: string) => {
+      const clean = String(idOrSlug || "").trim();
+      if (!clean) return null;
+      const rows = await executeD1Sql(
+        "SELECT * FROM countdown_events WHERE id = ? OR LOWER(slug) = LOWER(?) LIMIT 1",
+        [clean, clean]
+      ).catch(() => []);
+      return (rows?.[0] as CountdownDbRow) || null;
+    },
+    getDefaultCountdown: async () => {
+      const rows = await executeD1Sql(
+        "SELECT * FROM countdown_events WHERE is_default = 1 AND is_active = 1 AND published = 1 ORDER BY updated_at DESC LIMIT 1",
+        []
+      ).catch(() => []);
+      return (rows?.[0] as CountdownDbRow) || null;
+    },
+    insertCountdown: async (row: CountdownDbRow) => {
+      await executeD1Sql(
+        `INSERT INTO countdown_events (
+          id, slug, title, description, category, target_date, timezone, completion_message,
+          theme, gradient_preset, custom_gradient, background_color, text_color, accent_color,
+          background_image_url, background_image_key, show_branding, branding_text, branding_url,
+          allowed_domains, is_active, published, is_default, scheduled_publish_at,
+          created_by, updated_by, created_at, updated_at, published_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.slug,
+          row.title,
+          row.description,
+          row.category,
+          row.target_date,
+          row.timezone,
+          row.completion_message,
+          row.theme,
+          row.gradient_preset,
+          row.custom_gradient,
+          row.background_color,
+          row.text_color,
+          row.accent_color,
+          row.background_image_url,
+          row.background_image_key,
+          row.show_branding,
+          row.branding_text,
+          row.branding_url,
+          row.allowed_domains,
+          row.is_active,
+          row.published,
+          row.is_default,
+          row.scheduled_publish_at,
+          row.created_by,
+          row.updated_by,
+          row.created_at,
+          row.updated_at,
+          row.published_at,
+          row.version,
+        ]
+      );
+    },
+    updateCountdown: async (row: CountdownDbRow) => {
+      await executeD1Sql(
+        `UPDATE countdown_events SET
+          slug = ?, title = ?, description = ?, category = ?, target_date = ?, timezone = ?,
+          completion_message = ?, theme = ?, gradient_preset = ?, custom_gradient = ?,
+          background_color = ?, text_color = ?, accent_color = ?,
+          background_image_url = ?, background_image_key = ?,
+          show_branding = ?, branding_text = ?, branding_url = ?, allowed_domains = ?,
+          is_active = ?, published = ?, is_default = ?, scheduled_publish_at = ?,
+          updated_by = ?, updated_at = ?, published_at = ?, version = ?
+        WHERE id = ?`,
+        [
+          row.slug,
+          row.title,
+          row.description,
+          row.category,
+          row.target_date,
+          row.timezone,
+          row.completion_message,
+          row.theme,
+          row.gradient_preset,
+          row.custom_gradient,
+          row.background_color,
+          row.text_color,
+          row.accent_color,
+          row.background_image_url,
+          row.background_image_key,
+          row.show_branding,
+          row.branding_text,
+          row.branding_url,
+          row.allowed_domains,
+          row.is_active,
+          row.published,
+          row.is_default,
+          row.scheduled_publish_at,
+          row.updated_by,
+          row.updated_at,
+          row.published_at,
+          row.version,
+          row.id,
+        ]
+      );
+    },
+    clearDefaultExcept: async (id: string) => {
+      await executeD1Sql("UPDATE countdown_events SET is_default = 0 WHERE id != ?", [id]);
+    },
+    deleteCountdown: async (id: string) => {
+      await executeD1Sql("DELETE FROM countdown_events WHERE id = ?", [id]);
+    },
+    isBackgroundKeyReferencedElsewhere: async (key: string, excludeId: string) => {
+      const clean = String(key || "").trim();
+      if (!clean) return false;
+      const rows = await executeD1Sql(
+        "SELECT id FROM countdown_events WHERE background_image_key = ? AND id != ? LIMIT 1",
+        [clean, excludeId]
+      ).catch(() => []);
+      return Boolean(rows?.[0]?.id);
+    },
+    deleteR2Key: async (key: string) => {
+      const clean = String(key || "").replace(/^\/+/, "").trim();
+      if (!clean || !clean.startsWith("countdowns/")) return;
+      if (r2Client) {
+        await performVerifiedR2Deletion(clean).catch(() => {});
+      }
+      const diskPath = path.join(process.cwd(), "uploads", clean);
+      if (fs.existsSync(diskPath)) {
+        try { fs.unlinkSync(diskPath); } catch {}
+      }
+    },
+    logAudit: async (entry) => {
+      const id = `cd_audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      await executeD1Sql(
+        "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+        [id, entry.actorId, entry.actorEmail, entry.action, entry.details, new Date().toISOString()]
       ).catch(() => {});
     },
   };
@@ -15249,6 +15439,178 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // SMART COUNTDOWN MANAGER: EMBED WIDGET, PUBLIC API, ADMIN CRUD & ASSET UPLOAD
+  // ============================================================================
+  app.options(["/countdown-widget.js", "/api/countdowns/public", "/api/countdowns/public/*"], (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, If-None-Match");
+    res.setHeader("Access-Control-Expose-Headers", "ETag");
+    return res.status(204).end();
+  });
+
+  app.get("/countdown-widget.js", (req, res) => {
+    const script = buildCountdownWidgetScript();
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=120, stale-while-revalidate=300");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (req.method === "HEAD") {
+      return res.status(200).end();
+    }
+    return res.status(200).send(script);
+  });
+
+  app.get(["/api/countdowns/public", "/api/countdowns/public/:id"], async (req, res) => {
+    try {
+      const result = await handleCountdownPublicApi(createExpressCountdownAdapter(), {
+        path: req.path,
+        method: req.method.toUpperCase(),
+        query: {
+          host: typeof req.query.host === "string" ? req.query.host : null,
+          category: typeof req.query.category === "string" ? req.query.category : null,
+        },
+        headers: {
+          origin: req.headers.origin as string | undefined,
+          referer: req.headers.referer as string | undefined,
+          host: (req.get("x-forwarded-host") || req.get("host")) as string | undefined,
+          ifNoneMatch: req.headers["if-none-match"] as string | undefined,
+        },
+      });
+      if (!result) {
+        return res.status(404).json({ success: false, message: "Countdown endpoint not found." });
+      }
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Expose-Headers", "ETag");
+      if (result.headers) {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      if (result.notModified) {
+        return res.status(304).end();
+      }
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      console.error("[/api/countdowns/public] Error:", err?.message || err);
+      return res.status(500).json({ success: false, message: "Failed to load countdown configuration." });
+    }
+  });
+
+  app.post(
+    "/api/admin/countdowns/upload-bg",
+    requirePermission(["countdowns.configure", "countdowns.create", "countdowns.edit"]),
+    upload.single("file"),
+    async (req: any, res) => {
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: "No background image uploaded." });
+      }
+      const tempPath = req.file.path;
+      const mime = String(req.file.mimetype || "").toLowerCase();
+      const allowedMimes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"];
+      if (!allowedMimes.includes(mime)) {
+        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+        return res.status(400).json({
+          success: false,
+          message: "Unsupported image format. Please upload PNG, JPG, WebP, GIF, or AVIF.",
+        });
+      }
+      if (Number(req.file.size || 0) > 5 * 1024 * 1024) {
+        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+        return res.status(400).json({
+          success: false,
+          message: "Background image exceeds 5 MB maximum size limit.",
+        });
+      }
+
+      const extMap: Record<string, string> = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/avif": "avif",
+      };
+      const ext = extMap[mime] || "jpg";
+      const eventIdSafe = String(req.body?.eventId || "general").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+      const storagePath = `countdowns/${eventIdSafe}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      const targetDir = path.join(uploadsDir, "countdowns", eventIdSafe);
+      const targetPath = path.join(uploadsDir, storagePath);
+
+      try {
+        if (!fs.existsSync(targetDir)) {
+          fs.mkdirSync(targetDir, { recursive: true });
+        }
+        fs.renameSync(tempPath, targetPath);
+        const fileBuffer = fs.readFileSync(targetPath);
+
+        if (r2Client) {
+          await uploadToR2(fileBuffer, storagePath, mime).catch((r2Err: any) => {
+            console.warn("[Countdown R2 Upload Warning]:", r2Err?.message || r2Err);
+          });
+        }
+
+        const url = `/uploads/${storagePath}`;
+        localFileMapping.set(storagePath, targetPath);
+        localFileMapping.set(url, targetPath);
+
+        return res.json({
+          success: true,
+          url,
+          storagePath,
+          message: "Countdown background uploaded successfully.",
+        });
+      } catch (err: any) {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch {}
+        }
+        return res.status(500).json({
+          success: false,
+          message: err?.message || "Failed to save countdown background image.",
+        });
+      }
+    }
+  );
+
+  app.all(["/api/admin/countdowns", "/api/admin/countdowns/*"], async (req: any, res) => {
+    try {
+      const authCheck = await verifyExpressRequestIdentity(req);
+      if (!authCheck.ok && "status" in authCheck) {
+        return res.status(authCheck.status).json({
+          success: false,
+          ...(authCheck.code ? { code: authCheck.code } : {}),
+          message: authCheck.message,
+        });
+      }
+
+      const apiRes = await handleCountdownAdminApi(createExpressCountdownAdapter(), {
+        path: req.path,
+        method: req.method.toUpperCase(),
+        body: req.body || {},
+        caller: {
+          uid: authCheck.uid,
+          email: authCheck.email,
+          role: authCheck.role,
+          permissions: authCheck.user?.permissions,
+          adminPrivileges: authCheck.user?.adminPrivileges,
+        },
+      });
+      if (!apiRes) {
+        return res.status(404).json({ success: false, message: "Countdown admin endpoint not found." });
+      }
+      if (apiRes.headers) {
+        for (const [k, v] of Object.entries(apiRes.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      return res.status(apiRes.status).json(apiRes.body);
+    } catch (err: any) {
+      console.error("[/api/admin/countdowns] Error:", err?.message || err);
+      return res.status(500).json({ success: false, message: "Countdown manager service error." });
+    }
+  });
+
   // API: Login Fallback - verify credentials against Firestore/D1 password hash and enforce 2FA login challenge
   app.post(["/api/auth/login-fallback", "/api/auth/login"], express.json(), async (req, res) => {
     const { email, password } = req.body;
@@ -16206,7 +16568,7 @@ async function getCachedAppsList() {
     });
 
     // Handle HTML routes first to ensure transformHtmlForSEO injects page-specific og:image and meta tags
-    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/wishlist", "/downloads", "/purchases", "/security", "/account-security", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
+    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/admin/*", "/wishlist", "/downloads", "/purchases", "/security", "/account-security", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
       try {
         const url = req.originalUrl;
         const host = req.get("x-forwarded-host") || req.get("host") || "appstore.tonygists.name.ng";

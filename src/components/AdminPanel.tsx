@@ -131,6 +131,7 @@ import { motion } from "motion/react";
 import { uploadFileDirectToR2, R2UploadProgress } from "../lib/r2Uploader";
 import AnalyticsDashboard from "./AnalyticsDashboard";
 import FraudReportModals from "./FraudReportModals";
+import CountdownManager from "./CountdownManager";
 import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
@@ -156,6 +157,7 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "reviews": "/admin/reviews",
   "about-settings": "/admin/about",
   "play-store": "/admin/google-play-seo",
+  "countdowns": "/admin/countdowns",
   "html-code": "/admin/html-code",
   "r2-settings": "/admin/r2"
 };
@@ -164,8 +166,8 @@ interface AdminPanelProps {
   userEmail: string;
   onAppModified: () => void | Promise<void>;
   onNotificationsUpdated?: () => void | Promise<void>;
-  activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings";
-  onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "html-code" | "apk-versions" | "r2-settings") => void;
+  activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings";
+  onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings") => void;
   currentUserProfile?: UserProfile | null;
 }
 
@@ -344,6 +346,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     "about-settings": can("about.manage") || can("settings.manage"),
     "play-store": can("settings.seo_manage"),
     "r2-settings": can("storage.cleanup") || can("audit_logs.view") || can("settings.manage") || can("users.manage_roles") || isAdmin,
+    "countdowns": can("countdowns.view") || can("countdowns.create") || can("countdowns.edit") || can("countdowns.publish") || can("countdowns.configure") || can("countdowns.delete") || isAdmin,
     "html-code": can("ads.view") || can("ads.manage") || can("ads.diagnostics")
   };
 
@@ -3983,6 +3986,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
             { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: tabVisibility["reviews"] },
             { id: "about-settings", label: t("About Section", "About Section"), icon: Info, show: tabVisibility["about-settings"] },
             { id: "play-store", label: t("Google Play & SEO", "Google Play & SEO"), icon: Smartphone, show: tabVisibility["play-store"] },
+            { id: "countdowns", label: t("Countdowns", "Countdowns"), icon: Clock, show: tabVisibility["countdowns"] },
             { id: "r2-settings", label: t("Cloudflare R2", "Cloudflare R2"), icon: HardDrive, show: tabVisibility["r2-settings"] },
             { id: "html-code", label: t("HTML CODE", "HTML CODE"), icon: Code, show: tabVisibility["html-code"] }
           ].filter(tItem => tItem.show).map((tab) => {
@@ -4079,6 +4083,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
            activeTab === "fraud-reports" ? "Fraud Reports" :
            activeTab === "about-settings" ? "About Section" :
            activeTab === "play-store" ? "Google Play & SEO" :
+           activeTab === "countdowns" ? "Smart Countdown Manager" :
            activeTab === "r2-settings" ? "Cloudflare R2 Storage" :
            activeTab === "html-code" ? "HTML Code Manager" :
            activeTab.replace("-", " ")}
@@ -11033,6 +11038,22 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                 </div>
               )}
             </div>
+          )}
+
+          {/* SMART COUNTDOWN MANAGER TAB */}
+          {activeTab === "countdowns" && tabVisibility["countdowns"] && (
+            <CountdownManager
+              currentUserProfile={currentUserProfile}
+              onStatusMessage={(ok, msg) => {
+                if (ok) {
+                  setSuccessMsg(msg);
+                  setErrorMsg(null);
+                } else {
+                  setErrorMsg(msg);
+                  setSuccessMsg(null);
+                }
+              }}
+            />
           )}
 
           {/* APK VERSIONS TAB */}

@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -44,6 +44,7 @@ export const REQUIRED_TABLES = [
   "kv_documents",
   "user_two_factor",
   "mfa_challenges",
+  "countdown_events",
 ] as const;
 
 export interface D1InitReport {
@@ -525,6 +526,39 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     created_at TEXT NOT NULL,
     verified_at TEXT
   )`,
+
+  countdown_events: `CREATE TABLE IF NOT EXISTS countdown_events (
+    id TEXT PRIMARY KEY,
+    slug TEXT,
+    title TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'Custom events',
+    target_date TEXT NOT NULL,
+    timezone TEXT DEFAULT 'UTC',
+    completion_message TEXT DEFAULT 'The countdown has ended!',
+    theme TEXT DEFAULT 'dark',
+    gradient_preset TEXT DEFAULT 'blue-purple',
+    custom_gradient TEXT DEFAULT '',
+    background_color TEXT DEFAULT '#0f172a',
+    text_color TEXT DEFAULT '#ffffff',
+    accent_color TEXT DEFAULT '#f59e0b',
+    background_image_url TEXT DEFAULT '',
+    background_image_key TEXT DEFAULT '',
+    show_branding INTEGER DEFAULT 1,
+    branding_text TEXT DEFAULT 'Powered by Tonygists',
+    branding_url TEXT DEFAULT 'https://appstore.tonygists.name.ng',
+    allowed_domains TEXT DEFAULT '["*"]',
+    is_active INTEGER DEFAULT 1,
+    published INTEGER DEFAULT 0,
+    is_default INTEGER DEFAULT 0,
+    scheduled_publish_at TEXT,
+    created_by TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    published_at TEXT,
+    version INTEGER DEFAULT 1
+  )`,
 };
 
 const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string }>> = {
@@ -734,6 +768,35 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "enrolled_at", definition: "TEXT" },
     { name: "updated_at", definition: "TEXT" },
   ],
+  countdown_events: [
+    { name: "slug", definition: "TEXT" },
+    { name: "description", definition: "TEXT DEFAULT ''" },
+    { name: "category", definition: "TEXT DEFAULT 'Custom events'" },
+    { name: "timezone", definition: "TEXT DEFAULT 'UTC'" },
+    { name: "completion_message", definition: "TEXT DEFAULT 'The countdown has ended!'" },
+    { name: "theme", definition: "TEXT DEFAULT 'dark'" },
+    { name: "gradient_preset", definition: "TEXT DEFAULT 'blue-purple'" },
+    { name: "custom_gradient", definition: "TEXT DEFAULT ''" },
+    { name: "background_color", definition: "TEXT DEFAULT '#0f172a'" },
+    { name: "text_color", definition: "TEXT DEFAULT '#ffffff'" },
+    { name: "accent_color", definition: "TEXT DEFAULT '#f59e0b'" },
+    { name: "background_image_url", definition: "TEXT DEFAULT ''" },
+    { name: "background_image_key", definition: "TEXT DEFAULT ''" },
+    { name: "show_branding", definition: "INTEGER DEFAULT 1" },
+    { name: "branding_text", definition: "TEXT DEFAULT 'Powered by Tonygists'" },
+    { name: "branding_url", definition: "TEXT DEFAULT 'https://appstore.tonygists.name.ng'" },
+    { name: "allowed_domains", definition: "TEXT DEFAULT '[\"*\"]'" },
+    { name: "is_active", definition: "INTEGER DEFAULT 1" },
+    { name: "published", definition: "INTEGER DEFAULT 0" },
+    { name: "is_default", definition: "INTEGER DEFAULT 0" },
+    { name: "scheduled_publish_at", definition: "TEXT" },
+    { name: "created_by", definition: "TEXT DEFAULT ''" },
+    { name: "updated_by", definition: "TEXT DEFAULT ''" },
+    { name: "created_at", definition: "TEXT" },
+    { name: "updated_at", definition: "TEXT" },
+    { name: "published_at", definition: "TEXT" },
+    { name: "version", definition: "INTEGER DEFAULT 1" },
+  ],
 };
 
 const CREATE_INDEX_STATEMENTS = [
@@ -773,6 +836,10 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_user_two_factor_email ON user_two_factor(email)",
   "CREATE INDEX IF NOT EXISTS idx_mfa_challenges_user ON mfa_challenges(user_id)",
   "CREATE INDEX IF NOT EXISTS idx_mfa_challenges_expires ON mfa_challenges(expires_at)",
+  "CREATE INDEX IF NOT EXISTS idx_countdown_events_slug ON countdown_events(slug)",
+  "CREATE INDEX IF NOT EXISTS idx_countdown_events_published ON countdown_events(published, is_active)",
+  "CREATE INDEX IF NOT EXISTS idx_countdown_events_default ON countdown_events(is_default)",
+  "CREATE INDEX IF NOT EXISTS idx_countdown_events_target_date ON countdown_events(target_date)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
@@ -1129,7 +1196,7 @@ export async function ensureD1DatabaseInitialized(
       `INSERT OR REPLACE INTO schema_migrations (id, version, name, applied_at, tables_count)
        VALUES (?, ?, ?, ?, ?)`
     )
-    .bind("0008_complete_schema", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema", nowIso, afterTables.length)
+    .bind("0009_countdown_events", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema + Countdowns", nowIso, afterTables.length)
     .run();
 
   logs.push(

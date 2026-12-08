@@ -52,6 +52,12 @@ import {
   type UserTwoFactorRow,
   type MfaChallengeRow,
 } from "./src/lib/mfaService";
+import {
+  handleCountdownAdminApi,
+  handleCountdownPublicApi,
+  type CountdownDbRow,
+  type CountdownStorageAdapter,
+} from "./src/lib/countdownService";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -418,6 +424,162 @@ export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
           details,
           new Date().toISOString()
         )
+        .run()
+        .catch(() => {});
+    },
+  };
+}
+
+export function createWorkerCountdownAdapter(env: WorkerEnv): CountdownStorageAdapter {
+  return {
+    listCountdowns: async () => {
+      const { results } = await env.DB.prepare(
+        "SELECT * FROM countdown_events ORDER BY is_default DESC, updated_at DESC"
+      )
+        .all()
+        .catch(() => ({ results: [] }));
+      return (results || []) as unknown as CountdownDbRow[];
+    },
+    getCountdownByIdOrSlug: async (idOrSlug: string) => {
+      const clean = String(idOrSlug || "").trim();
+      if (!clean) return null;
+      const row = await env.DB.prepare(
+        "SELECT * FROM countdown_events WHERE id = ? OR LOWER(slug) = LOWER(?) LIMIT 1"
+      )
+        .bind(clean, clean)
+        .first()
+        .catch(() => null);
+      return (row as unknown as CountdownDbRow) || null;
+    },
+    getDefaultCountdown: async () => {
+      const row = await env.DB.prepare(
+        "SELECT * FROM countdown_events WHERE is_default = 1 AND is_active = 1 AND published = 1 ORDER BY updated_at DESC LIMIT 1"
+      )
+        .first()
+        .catch(() => null);
+      return (row as unknown as CountdownDbRow) || null;
+    },
+    insertCountdown: async (row: CountdownDbRow) => {
+      await env.DB.prepare(`
+        INSERT INTO countdown_events (
+          id, slug, title, description, category, target_date, timezone, completion_message,
+          theme, gradient_preset, custom_gradient, background_color, text_color, accent_color,
+          background_image_url, background_image_key, show_branding, branding_text, branding_url,
+          allowed_domains, is_active, published, is_default, scheduled_publish_at,
+          created_by, updated_by, created_at, updated_at, published_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+        .bind(
+          row.id,
+          row.slug,
+          row.title,
+          row.description,
+          row.category,
+          row.target_date,
+          row.timezone,
+          row.completion_message,
+          row.theme,
+          row.gradient_preset,
+          row.custom_gradient,
+          row.background_color,
+          row.text_color,
+          row.accent_color,
+          row.background_image_url,
+          row.background_image_key,
+          row.show_branding,
+          row.branding_text,
+          row.branding_url,
+          row.allowed_domains,
+          row.is_active,
+          row.published,
+          row.is_default,
+          row.scheduled_publish_at,
+          row.created_by,
+          row.updated_by,
+          row.created_at,
+          row.updated_at,
+          row.published_at,
+          row.version
+        )
+        .run();
+    },
+    updateCountdown: async (row: CountdownDbRow) => {
+      await env.DB.prepare(`
+        UPDATE countdown_events SET
+          slug = ?, title = ?, description = ?, category = ?, target_date = ?, timezone = ?,
+          completion_message = ?, theme = ?, gradient_preset = ?, custom_gradient = ?,
+          background_color = ?, text_color = ?, accent_color = ?,
+          background_image_url = ?, background_image_key = ?,
+          show_branding = ?, branding_text = ?, branding_url = ?, allowed_domains = ?,
+          is_active = ?, published = ?, is_default = ?, scheduled_publish_at = ?,
+          updated_by = ?, updated_at = ?, published_at = ?, version = ?
+        WHERE id = ?
+      `)
+        .bind(
+          row.slug,
+          row.title,
+          row.description,
+          row.category,
+          row.target_date,
+          row.timezone,
+          row.completion_message,
+          row.theme,
+          row.gradient_preset,
+          row.custom_gradient,
+          row.background_color,
+          row.text_color,
+          row.accent_color,
+          row.background_image_url,
+          row.background_image_key,
+          row.show_branding,
+          row.branding_text,
+          row.branding_url,
+          row.allowed_domains,
+          row.is_active,
+          row.published,
+          row.is_default,
+          row.scheduled_publish_at,
+          row.updated_by,
+          row.updated_at,
+          row.published_at,
+          row.version,
+          row.id
+        )
+        .run();
+    },
+    clearDefaultExcept: async (id: string) => {
+      await env.DB.prepare("UPDATE countdown_events SET is_default = 0 WHERE id != ?")
+        .bind(id)
+        .run();
+    },
+    deleteCountdown: async (id: string) => {
+      await env.DB.prepare("DELETE FROM countdown_events WHERE id = ?").bind(id).run();
+    },
+    isBackgroundKeyReferencedElsewhere: async (key: string, excludeId: string) => {
+      const clean = String(key || "").trim();
+      if (!clean) return false;
+      const row: any = await env.DB.prepare(
+        "SELECT id FROM countdown_events WHERE background_image_key = ? AND id != ? LIMIT 1"
+      )
+        .bind(clean, excludeId)
+        .first()
+        .catch(() => null);
+      return Boolean(row?.id);
+    },
+    deleteR2Key: async (key: string) => {
+      const clean = cleanKey(key);
+      if (!clean || !clean.startsWith("countdowns/")) return;
+      try {
+        const bucket = resolveBucket(env);
+        await bucket.delete(clean);
+      } catch {}
+    },
+    logAudit: async (entry) => {
+      const auditId = `cd_audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await env.DB.prepare(
+        "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+        .bind(auditId, entry.actorId, entry.actorEmail, entry.action, entry.details, new Date().toISOString())
         .run()
         .catch(() => {});
     },
@@ -3729,6 +3891,136 @@ export async function handleExtendedWorkerRoutes(
     const cutoff = Date.now() - (Number(body.days) || 90) * 86400000;
     await env.DB.prepare("DELETE FROM analytics_events WHERE timestamp_ms < ?").bind(cutoff).run().catch(() => {});
     return Response.json({ success: true, message: "Pruned old telemetry events." }, { headers });
+  }
+
+  // 12B. SMART COUNTDOWN MANAGER PUBLIC & ADMIN ROUTES
+  if (path === "/api/countdowns/public" || path.startsWith("/api/countdowns/public/")) {
+    await ensureAuxTables(env.DB);
+    const pubRes = await handleCountdownPublicApi(createWorkerCountdownAdapter(env), {
+      path,
+      method,
+      query: {
+        host: url.searchParams.get("host"),
+        category: url.searchParams.get("category"),
+      },
+      headers: {
+        origin: request.headers.get("Origin") || undefined,
+        referer: request.headers.get("Referer") || undefined,
+        host: request.headers.get("Host") || undefined,
+        ifNoneMatch: request.headers.get("If-None-Match") || undefined,
+      },
+    });
+    if (pubRes) {
+      const mergedHeaders = {
+        ...headers,
+        "Access-Control-Allow-Origin": "*",
+        ...(pubRes.headers || {}),
+      };
+      if (pubRes.notModified) {
+        return new Response(null, { status: 304, headers: mergedHeaders });
+      }
+      return Response.json(pubRes.body, { status: pubRes.status, headers: mergedHeaders });
+    }
+  }
+
+  if (path === "/api/admin/countdowns/upload-bg" && method === "POST") {
+    const permAuth = await requireWorkerPermission(request, env, [
+      "countdowns.configure",
+      "countdowns.create",
+      "countdowns.edit",
+    ]);
+    if (!permAuth.ok && "status" in permAuth) {
+      return Response.json(
+        { success: false, ...(permAuth.code ? { code: permAuth.code } : {}), message: permAuth.message },
+        { status: permAuth.status, headers }
+      );
+    }
+    try {
+      const form = await request.formData();
+      const file = form.get("file");
+      const eventIdRaw = String(form.get("eventId") || "general")
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, "_");
+      if (!file || typeof file === "string") {
+        return Response.json({ success: false, message: "No background image file provided." }, { status: 400, headers });
+      }
+      const typedFile = file as File;
+      const mime = String(typedFile.type || "").toLowerCase();
+      const allowedMimes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"];
+      if (!allowedMimes.includes(mime)) {
+        return Response.json(
+          { success: false, message: "Unsupported image format. Please upload PNG, JPG, WebP, GIF, or AVIF." },
+          { status: 400, headers }
+        );
+      }
+      const bytes = await typedFile.arrayBuffer();
+      if (bytes.byteLength > 5 * 1024 * 1024) {
+        return Response.json(
+          { success: false, message: "Background image exceeds 5 MB maximum size limit." },
+          { status: 400, headers }
+        );
+      }
+      const extMap: Record<string, string> = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/avif": "avif",
+      };
+      const ext = extMap[mime] || "jpg";
+      const storagePath = `countdowns/${eventIdRaw}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      const bucket = resolveBucket(env);
+      await bucket.put(storagePath, bytes, {
+        httpMetadata: {
+          contentType: mime,
+          cacheControl: "public, max-age=31536000, immutable",
+        },
+      });
+      return Response.json(
+        {
+          success: true,
+          url: `/uploads/${storagePath}`,
+          storagePath,
+        },
+        { headers }
+      );
+    } catch (err: any) {
+      return Response.json(
+        { success: false, message: err?.message || "Failed to upload countdown background image." },
+        { status: 500, headers }
+      );
+    }
+  }
+
+  if (path === "/api/admin/countdowns" || path.startsWith("/api/admin/countdowns/")) {
+    await ensureAuxTables(env.DB);
+    const authRes = await verifyWorkerUser(request, env);
+    if (!authRes.ok && "status" in authRes) {
+      return Response.json(
+        { success: false, ...(authRes.code ? { code: authRes.code } : {}), message: authRes.message },
+        { status: authRes.status, headers }
+      );
+    }
+    const body = method === "POST" || method === "PUT" ? await request.json().catch(() => ({})) : {};
+    const apiRes = await handleCountdownAdminApi(createWorkerCountdownAdapter(env), {
+      path,
+      method,
+      body,
+      caller: {
+        uid: authRes.uid,
+        email: authRes.email,
+        role: authRes.role,
+        permissions: authRes.profile?.permissions,
+        adminPrivileges: authRes.profile?.adminPrivileges,
+      },
+    });
+    if (apiRes) {
+      return Response.json(apiRes.body, {
+        status: apiRes.status,
+        headers: { ...headers, ...(apiRes.headers || {}) },
+      });
+    }
   }
 
   // 13. GENERIC UPLOAD FALLBACK: POST /api/upload
