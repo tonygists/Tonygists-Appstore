@@ -302,7 +302,7 @@ export async function handleCountdownPublicApi(
     return {
       status: 200,
       headers: {
-        "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+        "Cache-Control": "public, max-age=0, must-revalidate",
         "Vary": "Origin",
       },
       body: {
@@ -363,7 +363,7 @@ export async function handleCountdownPublicApi(
   if (!targetEvent) {
     return {
       status: 404,
-      headers: { "Cache-Control": "public, max-age=15", "Vary": "Origin" },
+      headers: { "Cache-Control": "no-store", "Vary": "Origin" },
       body: { success: false, message: "Countdown event not found." },
     };
   }
@@ -376,7 +376,7 @@ export async function handleCountdownPublicApi(
       notModified: true,
       headers: {
         "ETag": etag,
-        "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+        "Cache-Control": "public, max-age=0, must-revalidate",
         "Vary": "Origin",
       },
     };
@@ -386,7 +386,7 @@ export async function handleCountdownPublicApi(
     status: 200,
     headers: {
       "ETag": etag,
-      "Cache-Control": "public, max-age=30, stale-while-revalidate=60",
+      "Cache-Control": "public, max-age=0, must-revalidate",
       "Vary": "Origin",
     },
     body: {

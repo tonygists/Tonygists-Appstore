@@ -181,6 +181,45 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "r2-settings": "/admin/r2"
 };
 
+function HtmlScriptBlockIframe({ blockId, rawCode, title }: { blockId: string; rawCode: string; title: string }) {
+  const [frameHeight, setFrameHeight] = useState<number>(120);
+  const msgChannelId = `tg_html_blk_${blockId}`;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onMsg = (ev: MessageEvent) => {
+      if (!ev.data || ev.data.type !== "tg-html-block-resize" || ev.data.id !== msgChannelId) return;
+      const h = Number(ev.data.height);
+      if (Number.isFinite(h) && h >= 40 && h <= 2400) {
+        setFrameHeight(Math.ceil(h));
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [msgChannelId]);
+
+  const parentHostJson = JSON.stringify(typeof window !== "undefined" ? window.location.hostname || "" : "");
+  const resizeHelperScript = `<script>(function(){try{window.__TG_PARENT_HOST__=${parentHostJson};var lastH=0;function send(){try{var root=document.getElementById("tg-html-wrap")||document.body;var h=Math.max(root?root.scrollHeight:0,document.body?document.body.scrollHeight:0,70);if(h&&Math.abs(h-lastH)>1){lastH=h;window.parent.postMessage({type:"tg-html-block-resize",id:${JSON.stringify(msgChannelId)},height:h},"*");}}catch(e){}}if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(send);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}if(typeof MutationObserver!=="undefined"){new MutationObserver(send).observe(document.documentElement,{childList:true,subtree:true,attributes:true});}window.addEventListener("load",send);setInterval(send,500);setTimeout(send,50);}catch(e){}})();</script>`;
+
+  const srcDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base target="_blank"><style>html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;overflow-x:hidden;font-family:system-ui,-apple-system,sans-serif;}#tg-html-wrap{width:100%;max-width:100%;display:flex;flex-direction:column;align-items:center;}#tg-html-wrap>*{max-width:100%;}#tonygists-countdown,[data-tonygists-countdown]{width:100%;}</style><script>window.__TG_PARENT_HOST__=${parentHostJson};</script></head><body><div id="tg-html-wrap">${rawCode}</div>${resizeHelperScript}</body></html>`;
+
+  return (
+    <div
+      className="html-block-render-frame reset-styles w-full overflow-hidden"
+      id={`html-block-rendered-${blockId}`}
+    >
+      <iframe
+        sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-top-navigation"
+        srcDoc={srcDoc}
+        style={{ height: `${frameHeight}px` }}
+        className="w-full border-0 block transition-[height] duration-150"
+        title={title || "Custom HTML Block"}
+        loading="lazy"
+      />
+    </div>
+  );
+}
+
 function AppContent() {
   // Theme state
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -204,24 +243,17 @@ function AppContent() {
           const rawCode = block.html_code || (block as any).htmlContent || (block as any).code || "";
           if (!rawCode.trim()) return null;
 
-          // If block contains script tags (e.g. ads, tracking, widgets), sandbox in an isolated iframe
+          // If block contains script tags (e.g. ads, tracking, widgets), sandbox in an auto-resizing isolated iframe
           const containsScript = /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi.test(rawCode);
 
           if (containsScript) {
             return (
-              <div
+              <HtmlScriptBlockIframe
                 key={block.id}
-                className="html-block-render-frame reset-styles w-full overflow-hidden"
-                id={`html-block-rendered-${block.id}`}
-              >
-                <iframe
-                  sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-top-navigation"
-                  srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><base target="_blank"><style>body{margin:0;padding:0;display:flex;justify-content:center;align-items:center;min-height:70px;background:transparent;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>${rawCode}</body></html>`}
-                  className="w-full border-0 min-h-[70px]"
-                  title={block.title || "Custom HTML Block"}
-                  loading="lazy"
-                />
-              </div>
+                blockId={block.id}
+                rawCode={rawCode}
+                title={block.title || "Custom HTML Block"}
+              />
             );
           }
 
@@ -2394,6 +2426,12 @@ function AppContent() {
                   }
                 }}
                 renderHtmlBlocks={renderHtmlBlocksByPlacement}
+                hasCustomHomepageCountdown={htmlBlocks.some((b) => {
+                  const pl = b.placement || (b as any).placementLocation;
+                  const active = (b.status === "active" || !(b as any).status) && (b.published === true || (b as any).visibility === "published");
+                  const code = b.html_code || (b as any).htmlContent || (b as any).code || "";
+                  return active && (pl === "homepage" || pl === "top_of_page" || pl === "between_content") && (code.includes("countdown-widget.js") || code.includes("tonygists-countdown"));
+                })}
               />
             )}
 

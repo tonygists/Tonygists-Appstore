@@ -2725,8 +2725,14 @@ async function runTests() {
       })
     );
     assert(html.includes("Tonygists Smart Countdown Manager"));
+    assert(html.includes("Save &amp; Publish to Homepage") || html.includes("Save & Publish to Homepage"));
+
+    const { default: StoreHomepageCountdown } = await import("./src/components/StoreHomepageCountdown");
+    const homepageCdHtml = renderToString(React.createElement(StoreHomepageCountdown));
+    assert(typeof homepageCdHtml === "string", "StoreHomepageCountdown SSR must render cleanly");
   }
-  console.log("  ✓ Smart Countdown Manager (widget, RBAC, CRUD, duplicate, schedule, domains, ETag, CSS/URL sanitization, SSR) verified.");
+  assert(widgetScriptText.includes("__TG_PARENT_HOST__"), "Widget script must support srcDoc parent host propagation");
+  console.log("  ✓ Smart Countdown Manager (widget, homepage reflection, RBAC, CRUD, schedule, domains, ETag, SSR) verified.");
 
   realSqlite.close();
 

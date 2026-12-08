@@ -378,14 +378,24 @@ export default function CountdownManager({
     }
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const emitCountdownUpdated = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("tonygists:countdown-updated"));
+    }
+  };
+
+  const handleSave = async (e?: React.FormEvent | null, forcePublish = false) => {
+    if (e) e.preventDefault();
     if (!form.id && !canCreate) {
       notify(false, "Permission denied: missing Create Countdowns privilege.");
       return;
     }
     if (form.id && !canEdit && !canConfigure && !canPublish) {
       notify(false, "Permission denied: missing Edit Countdowns privilege.");
+      return;
+    }
+    if (forcePublish && !canPublish) {
+      notify(false, "Permission denied: missing Publish & Activate Countdowns privilege.");
       return;
     }
     const targetIso = fromDatetimeLocalValue(form.targetDateLocal);
@@ -423,8 +433,8 @@ export default function CountdownManager({
         brandingText: form.brandingText.trim() || "Powered by Tonygists",
         brandingUrl: form.brandingUrl.trim() || "https://appstore.tonygists.name.ng",
         allowedDomains: normalizeAllowedDomains(form.allowedDomainsText),
-        isActive: form.isActive,
-        published: form.published,
+        isActive: forcePublish ? true : form.isActive,
+        published: forcePublish ? true : form.published,
         isDefault: form.isDefault,
         scheduledPublishAt: scheduledIso,
       };
@@ -449,7 +459,13 @@ export default function CountdownManager({
       const saved: CountdownEvent = data.countdown;
       setForm(formStateFromEvent(saved));
       await fetchCountdowns();
-      notify(true, data.message || `Countdown "${saved.title}" saved.`);
+      emitCountdownUpdated();
+      notify(
+        true,
+        forcePublish
+          ? `Countdown "${saved.title}" saved and published live to the Store homepage.`
+          : data.message || `Countdown "${saved.title}" saved.`
+      );
     } catch (err: any) {
       notify(false, err?.message || "Network error saving countdown event.");
     } finally {
@@ -499,6 +515,7 @@ export default function CountdownManager({
         return;
       }
       await fetchCountdowns();
+      emitCountdownUpdated();
       if (form.id === ev.id && data.countdown) {
         setForm(formStateFromEvent(data.countdown));
       }
@@ -506,7 +523,7 @@ export default function CountdownManager({
         true,
         nextPublished
           ? nextActive
-            ? `"${ev.title}" is now live.`
+            ? `"${ev.title}" is now live on the Store homepage and widgets.`
             : `"${ev.title}" is paused.`
           : `"${ev.title}" moved to draft.`
       );
@@ -533,6 +550,7 @@ export default function CountdownManager({
         return;
       }
       await fetchCountdowns();
+      emitCountdownUpdated();
       if (form.id === ev.id && data.countdown) {
         setForm(formStateFromEvent(data.countdown));
       }
@@ -565,6 +583,7 @@ export default function CountdownManager({
       }
       setDeleteTarget(null);
       await fetchCountdowns();
+      emitCountdownUpdated();
       notify(true, data.message || "Countdown deleted.");
     } catch (err: any) {
       notify(false, err?.message || "Error deleting countdown.");
@@ -735,6 +754,16 @@ export default function CountdownManager({
             </div>
           </div>
         </div>
+
+        {/* Store Homepage Reflection Status */}
+        {!loading && stats.total > 0 && stats.live === 0 && (
+          <div className="mt-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-semibold flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              No countdown is currently live on the Tonygists Store homepage because existing events are still Draft, Paused, or Scheduled. Click Publish on an event to show it on the homepage.
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Inline Feedback Banners */}
@@ -1700,6 +1729,19 @@ export default function CountdownManager({
                   </>
                 )}
               </button>
+
+              {canPublish && !form.published && (
+                <button
+                  type="button"
+                  disabled={saving || (form.id ? !canEdit && !canConfigure && !canPublish : !canCreate)}
+                  onClick={() => handleSave(null, true)}
+                  id="btn-save-publish-countdown"
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Play className="h-4 w-4" />
+                  <span>Save &amp; Publish to Homepage</span>
+                </button>
+              )}
             </div>
           </form>
 

@@ -78,6 +78,7 @@ export function buildCountdownWidgetScript(): string {
 
   var STYLES = [
     ":host{display:block;width:100%;max-width:100%;box-sizing:border-box;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow-x:hidden;}",
+    ".tg-cd-stage{width:100%;max-width:100%;}",
     "*,*::before,*::after{box-sizing:border-box;}",
     "@keyframes tgCdGradientShift{0%{background-position:0% 50%;}50%{background-position:100% 50%;}100%{background-position:0% 50%;}}",
     "@keyframes tgCdTick{0%{transform:translateY(-3px) scale(0.96);opacity:0.78;}100%{transform:translateY(0) scale(1);opacity:1;}}",
@@ -333,9 +334,23 @@ export function buildCountdownWidgetScript(): string {
       state.lastVals.s = updateUnit(state.nodes.numNodes.s, sStr, state.lastVals.s);
     }
 
+    function resolveWidgetHost() {
+      if (win.__TG_PARENT_HOST__) return String(win.__TG_PARENT_HOST__);
+      if (win.location && win.location.hostname) return win.location.hostname;
+      try {
+        if (win.parent && win.parent !== win && win.parent.location && win.parent.location.hostname) {
+          return win.parent.location.hostname;
+        }
+      } catch (_) {}
+      try {
+        if (doc.referrer) return new URL(doc.referrer).hostname || "";
+      } catch (_) {}
+      return "";
+    }
+
     function fetchConfig(initial) {
       if (initial) renderSkeleton();
-      var host = (win.location && win.location.hostname) ? win.location.hostname : "";
+      var host = resolveWidgetHost();
       var endpoint = state.apiOrigin + "/api/countdowns/public/" + encodeURIComponent(state.eventId || "active") +
         "?host=" + encodeURIComponent(host);
       var headers = {};

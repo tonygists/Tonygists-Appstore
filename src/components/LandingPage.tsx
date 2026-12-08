@@ -29,6 +29,7 @@ import AppIcon from "./AppIcon";
 
 import { useDownload } from "../context/DownloadContext";
 import { safeTrim } from "../lib/safeTrim";
+import StoreHomepageCountdown from "./StoreHomepageCountdown";
 
 interface LandingPageProps {
   apps: AppDetails[];
@@ -37,11 +38,12 @@ interface LandingPageProps {
   onNavigateToTab: (tab: "wishlist" | "downloads") => void;
   exchangeRate?: number;
   renderHtmlBlocks?: (placement: string) => React.ReactNode;
+  hasCustomHomepageCountdown?: boolean;
 }
 
 import { useTranslation } from 'react-i18next';
 
-export default function LandingPage({ apps, userProfile, onSelectApp, onNavigateToTab, renderHtmlBlocks }: LandingPageProps) {
+export default function LandingPage({ apps, userProfile, onSelectApp, onNavigateToTab, renderHtmlBlocks, hasCustomHomepageCountdown = false }: LandingPageProps) {
   const { t } = useTranslation();
   const { downloadApkDirectly } = useDownload();
   const [downloadingAppId, setDownloadingAppId] = useState<string | null>(null);
@@ -133,6 +135,9 @@ export default function LandingPage({ apps, userProfile, onSelectApp, onNavigate
   return (
     <div className="space-y-10 animate-fade-in" id="landing-page-root">
       {renderHtmlBlocks?.("homepage")}
+      {searchQuery === "" && selectedCategory === "All" && (
+        <StoreHomepageCountdown disabled={hasCustomHomepageCountdown} />
+      )}
       {/* Featured Banner Hero - Beautiful design showcasing the Tonygists branding */}
       {featuredApp && searchQuery === "" && selectedCategory === "All" && (
         <div className="relative bg-gradient-to-r from-indigo-900 via-indigo-950 to-purple-950 rounded-3xl overflow-hidden shadow-xl" id="hero-showcase">
