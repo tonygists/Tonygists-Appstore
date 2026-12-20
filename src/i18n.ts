@@ -163,7 +163,7 @@ const resources: Record<string, { translation: Record<string, string> }> = {
       search: "Search apps, games, utilities...",
       "Apps found": "Apps found",
       "apps (Page": "apps (Page",
-      copyright: "© 2026 Tonygists. All Rights Reserved. Android APK Marketplace."
+      copyright: "© 2026 Tonygists App Store • Operated by Tonygists Media and Tech Hub."
     }
   }
 };

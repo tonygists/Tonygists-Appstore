@@ -1,4 +1,12 @@
 User-agent: *
 Allow: /
+Allow: /about
+Allow: /contact
+Allow: /faq
+Allow: /policies
+Allow: /terms
+Allow: /privacy
+Disallow: /admin
+Disallow: /api/
 
-Sitemap: https://www.tonygists.name.ng/sitemap.xml
+Sitemap: https://appstore.tonygists.name.ng/sitemap.xml

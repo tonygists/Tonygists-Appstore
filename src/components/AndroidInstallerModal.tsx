@@ -56,22 +56,26 @@ export default function AndroidInstallerModal() {
       setProgressText(t("Verifying APK package signature...", "Verifying APK package signature..."));
     }, 600);
 
-    // Stage 2: Check checksum
+    // Stage 2: Checksum info if supplied
     setTimeout(() => {
       setInstallationProgress(60);
-      setProgressText(`Validating SHA-256 Checksum: ${dlItem.checksum ? dlItem.checksum.substring(0, 16) + "..." : "calculating..."}`);
+      setProgressText(
+        dlItem.checksum
+          ? `SHA-256 Checksum: ${dlItem.checksum.substring(0, 16)}...`
+          : t("Checking package release details...", "Checking package release details...")
+      );
     }, 1200);
 
-    // Stage 3: Write files
+    // Stage 3: Finalize package handoff
     setTimeout(() => {
       setInstallationProgress(85);
-      setProgressText(t("Writing application files...", "Writing application files..."));
+      setProgressText(t("Preparing Android APK package...", "Preparing Android APK package..."));
     }, 1800);
 
-    // Stage 4: Bytecode optimization
+    // Stage 4: Complete
     setTimeout(() => {
       setInstallationProgress(95);
-      setProgressText(t("Optimizing compiled DEX bytecode...", "Optimizing compiled DEX bytecode..."));
+      setProgressText(t("Completing package registration...", "Completing package registration..."));
     }, 2400);
 
     // Stage 5: Success
@@ -86,7 +90,7 @@ export default function AndroidInstallerModal() {
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm" id="package-installer-modal">
       <AnimatePresence mode="wait">
         {showSettingsView ? (
-          /* Simulated Android OS System Settings View */
+          /* Android OS System Settings Guidance View */
           <motion.div
             key="android-settings"
             initial={{ opacity: 0, scale: 0.95, y: 15 }}
@@ -95,15 +99,6 @@ export default function AndroidInstallerModal() {
             className="w-full max-w-sm bg-[#1C1B1F] text-[#E6E1E5] rounded-3xl overflow-hidden shadow-2xl border border-neutral-800 font-sans"
             id="android-settings-view"
           >
-            {/* Android Status Bar */}
-            <div className="flex justify-between items-center px-6 pt-3 pb-1 text-[11px] text-neutral-400 font-medium">
-              <span>9:41 AM</span>
-              <div className="flex items-center gap-1">
-                <span>LTE</span>
-                <Smartphone className="h-3 w-3" />
-              </div>
-            </div>
-
             {/* Header */}
             <div className="flex items-center gap-3 px-4 py-3 border-b border-neutral-800">
               <button
@@ -121,12 +116,12 @@ export default function AndroidInstallerModal() {
               <div className="flex items-start gap-4">
                 <img
                   src="/favicon-32x32.png"
-                  alt="TonyGists App Store"
+                  alt="Tonygists App Store"
                   className="h-10 w-10 p-1 bg-neutral-800 rounded-xl shrink-0 object-contain"
                 />
                 <div className="space-y-1">
-                  <h4 className="text-sm font-bold text-white">TonyGists App Store</h4>
-                  <span className="text-xs text-neutral-400">{t("Version", "Version")} 2.4.1</span>
+                  <h4 className="text-sm font-bold text-white">Tonygists App Store</h4>
+                  <span className="text-xs text-neutral-400">Android APK Guide</span>
                 </div>
               </div>
 
@@ -134,7 +129,7 @@ export default function AndroidInstallerModal() {
                 <div className="space-y-1 pr-4">
                   <h5 className="text-sm font-semibold text-white">{t("Allow from this source", "Allow from this source")}</h5>
                   <p className="text-[11px] text-neutral-400 leading-relaxed">
-                    Allowing installations from this source grants the platform permission to install secure Android package archives (APKs). Your phone and personal data are protected by digital signature verification.
+                    Android asks you to allow installs from your browser or file manager for APKs downloaded outside Google Play. Always review app permissions and details before proceeding.
                   </p>
                 </div>
 
@@ -219,17 +214,17 @@ export default function AndroidInstallerModal() {
                     <div className="flex gap-3 bg-amber-50 dark:bg-amber-950/20 border border-amber-200/50 dark:border-amber-900/30 p-3.5 rounded-xl text-xs text-amber-700 dark:text-amber-400">
                       <ShieldAlert className="h-5 w-5 shrink-0 text-amber-500" />
                       <div className="space-y-1">
-                        <span className="font-bold">Installation Permission Required</span>
-                        <p className="leading-relaxed">To install secure packages, you must enable "Install unknown apps" permission for the store in Settings.</p>
+                        <span className="font-bold">Android Unknown Apps Permission</span>
+                        <p className="leading-relaxed">On Android, tap your downloaded APK and enable "Install unknown apps" for your browser if prompted by your device settings.</p>
                       </div>
                     </div>
                   )}
 
                   <p className="text-sm text-slate-650 dark:text-neutral-300 leading-relaxed">
                     {dlItem.versionCode > 1 ? (
-                      <span>Do you want to install an update to this existing application? Your existing data will not be lost.</span>
+                      <span>Do you want to prepare an update to this application? Review Android permissions during system installation.</span>
                     ) : (
-                      <span>Do you want to install this application? It will be configured and verified securely on your device.</span>
+                      <span>Your APK download has been triggered. Open the downloaded file on your Android device to complete installation.</span>
                     )}
                   </p>
                 </div>
@@ -252,7 +247,7 @@ export default function AndroidInstallerModal() {
                   </div>
                   <div className="flex items-center gap-1.5 text-[10px] text-emerald-600 dark:text-emerald-400 justify-center">
                     <RefreshCw className="h-3 w-3 animate-spin" />
-                    <span>Background Verification Active</span>
+                    <span>Preparing Installation Record</span>
                   </div>
                 </div>
               )}
@@ -261,8 +256,8 @@ export default function AndroidInstallerModal() {
                 <div className="flex flex-col items-center justify-center py-4 space-y-3">
                   <CheckCircle2 className="h-16 w-16 text-emerald-500" />
                   <div className="text-center space-y-1">
-                    <h5 className="text-base font-black text-slate-900 dark:text-white">{t("App installed.", "App installed.")}</h5>
-                    <p className="text-xs text-slate-500 dark:text-neutral-400">Package integrity verified. Ready to launch.</p>
+                    <h5 className="text-base font-black text-slate-900 dark:text-white">{t("Package Ready.", "Package Ready.")}</h5>
+                    <p className="text-xs text-slate-500 dark:text-neutral-400">Open the downloaded APK from your Android Downloads or notifications if the installer prompt did not open automatically.</p>
                   </div>
                 </div>
               )}

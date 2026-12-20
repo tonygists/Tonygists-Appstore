@@ -161,18 +161,49 @@ export interface PlayStoreSettings {
 }
 
 export const AppCategory = {
-  GAMES: "Games",
   PRODUCTIVITY: "Productivity",
-  UTILITIES: "Utilities",
-  SOCIAL: "Social & Communication",
+  EDUCATION: "Education and Learning",
   ENTERTAINMENT: "Entertainment",
-  FINANCE: "Finance",
-  TOOLS: "Tools",
-  PHOTOGRAPHY: "Photography",
-  EDUCATION: "Education",
+  SOCIAL: "Communication and Social",
+  FINANCE: "Business and Finance",
+  SECURITY: "Security and Privacy",
+  UTILITIES: "Utilities and Tools",
+  GAMES: "Games",
+  MEDIA: "Media and Music",
+  PHOTOGRAPHY: "Photography and Creativity",
+  HEALTH: "Health and Lifestyle",
+  AI: "Artificial Intelligence",
 } as const;
 
 export type AppCategory = (typeof AppCategory)[keyof typeof AppCategory] | string;
+
+export function normalizeStoreCategory(rawCategory?: string | null): AppCategory {
+  const val = String(rawCategory || "").trim();
+  if (!val) return AppCategory.UTILITIES;
+  const lower = val.toLowerCase();
+  if (lower === "productivity") return AppCategory.PRODUCTIVITY;
+  if (lower === "education" || lower === "education and learning" || lower === "learning") return AppCategory.EDUCATION;
+  if (lower === "entertainment") return AppCategory.ENTERTAINMENT;
+  if (
+    lower === "social & communication" ||
+    lower === "communication and social" ||
+    lower === "communication" ||
+    lower === "social"
+  ) {
+    return AppCategory.SOCIAL;
+  }
+  if (lower === "finance" || lower === "business" || lower === "business and finance") return AppCategory.FINANCE;
+  if (lower === "security" || lower === "privacy" || lower === "security and privacy") return AppCategory.SECURITY;
+  if (lower === "utilities" || lower === "tools" || lower === "utilities and tools") return AppCategory.UTILITIES;
+  if (lower === "games" || lower === "game") return AppCategory.GAMES;
+  if (lower === "media" || lower === "music" || lower === "media and music" || lower === "audio") return AppCategory.MEDIA;
+  if (lower === "photography" || lower === "creativity" || lower === "photography and creativity") {
+    return AppCategory.PHOTOGRAPHY;
+  }
+  if (lower === "health" || lower === "lifestyle" || lower === "health and lifestyle") return AppCategory.HEALTH;
+  if (lower === "ai" || lower === "artificial intelligence") return AppCategory.AI;
+  return val;
+}
 
 export interface AdminPrivileges {
   canPublishApps: boolean;

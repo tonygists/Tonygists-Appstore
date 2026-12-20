@@ -977,35 +977,38 @@ export async function sendFraudReportEmail(
 }
 
 export const DEFAULT_ABOUT_INFO: AboutInfoSettings = {
-  aboutTitle: "About TonyGists App Store",
+  aboutTitle: "About Tonygists App Store",
   aboutItems: [
-    { id: "curated", label: "Curated Applications", value: "Every application is reviewed, signature-verified, and validated for Android compatibility." },
-    { id: "direct", label: "Direct APK Downloads", value: "Fast, reliable, and virus-scanned direct package downloads with complete version history." },
-    { id: "ecosystem", label: "Developer Ecosystem", value: "Built for verified developers and users to discover innovative Android software." }
+    { id: "curated", label: "Marketplace:", value: "Independent Android application catalog powered by Tonygists Media and Tech Hub." },
+    { id: "direct", label: "Direct APKs:", value: "Organized app details, clear compatibility specs, and direct Android package downloads." },
+    { id: "ecosystem", label: "Contact:", value: "tonygists@gmail.com • +234 705 801 6223", isLink: true, linkUrl: "mailto:tonygists@gmail.com" }
   ],
-  securityTitle: "Security & Trust",
+  securityTitle: "Security & Transparency",
   securityPoints: [
-    { id: "sec1", text: "Zero Malware Policy: All packages are SHA-256 integrity-checked." },
-    { id: "sec2", text: "Privacy First: Transparent permissions and no intrusive tracking." },
-    { id: "sec3", text: "Continuous Updates: Immediate access to latest bug fixes and release updates." }
+    { id: "sec1", text: "SHA-256 checksums displayed when supplied for release packages" },
+    { id: "sec2", text: "Visible Android compatibility and declared manifest permissions" },
+    { id: "sec3", text: "Built-in community issue reporting and GDPR privacy policy" }
   ],
-  pwaTitle: "Install TonyGists App Store",
-  pwaDescription: "Add TonyGists App Store directly to your home screen for instantaneous access.",
-  pwaBadgeText: "Progressive Web App"
+  pwaTitle: "Install Tonygists App Store",
+  pwaDescription: "Add Tonygists App Store to your home screen for fast catalog browsing and instant access to releases.",
+  pwaBadgeText: "Discover. Download. Experience."
 };
 
 export const DEFAULT_PRIVACY_SECTIONS: any[] = [
   {
+    id: "privacy-info",
     title: "1. Information We Collect",
-    content: "TonyGists App Store collects minimal account information (email, display name) necessary for account authentication and developer verification. We do not sell user data to third parties."
+    content: "Tonygists App Store collects minimal account information (email address and display name) when you sign in to manage wishlists, downloads, reviews, or publisher listings. We do not sell user personal data to third parties."
   },
   {
-    title: "2. Application Security & Integrity",
-    content: "All APK packages hosted on TonyGists App Store are analyzed with SHA-256 integrity verification. We do not distribute malicious code or modified third-party software."
+    id: "privacy-security",
+    title: "2. Application Listings & File Integrity",
+    content: "Application metadata, package identifiers, permissions, and available SHA-256 checksums are presented transparently so users can make informed installation decisions. Users can report suspicious or defective listings directly from any app page."
   },
   {
-    title: "3. Storage & Analytics",
-    content: "Download telemetry and performance metrics are processed anonymously to ensure platform reliability and cost efficiency."
+    id: "privacy-analytics",
+    title: "3. Service Operations & Contact",
+    content: "Basic download counts and platform health metrics help keep the marketplace reliable. For privacy questions or data deletion requests, contact Tonygists Media and Tech Hub at tonygists@gmail.com."
   }
 ];
 

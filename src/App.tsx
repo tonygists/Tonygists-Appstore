@@ -40,6 +40,7 @@ import AdminPanel from "./components/AdminPanel";
 import AccountSecuritySettings from "./components/AccountSecuritySettings";
 import ErrorBoundary from "./components/ErrorBoundary";
 import HtmlSitemap from "./components/HtmlSitemap";
+import { AboutPageView, PoliciesPageView, ContactPageView, FaqPageView } from "./components/PublicInfoPages";
 import { DownloadProvider } from "./context/DownloadContext";
 import AndroidInstallerModal from "./components/AndroidInstallerModal";
 import AppSandboxOverlay from "./components/AppSandboxOverlay";
@@ -323,7 +324,8 @@ function AppContent() {
   const [htmlBlocks, setHtmlBlocks] = useState<HtmlBlock[]>([]);
   const [aboutInfo, setAboutInfo] = useState<AboutInfoSettings>(DEFAULT_ABOUT_INFO);
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
-  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "terms" | "privacy" | "sitemap">("landing");
+  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "terms" | "privacy" | "sitemap">("landing");
+  const [policySection, setPolicySection] = useState<"all" | "download" | "submission" | "security" | "refund">("all");
   const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
@@ -874,8 +876,25 @@ function AppContent() {
     ) {
       setActiveView("privacy");
       setSelectedAppId(null);
-    } else if (["wishlist", "downloads", "terms", "security", "account-security"].includes(path.substring(1))) {
+    } else if (path === "/download-policy") {
+      setPolicySection("download");
+      setActiveView("policies");
+      setSelectedAppId(null);
+    } else if (path === "/submission-policy") {
+      setPolicySection("submission");
+      setActiveView("policies");
+      setSelectedAppId(null);
+    } else if (path === "/security-policy") {
+      setPolicySection("security");
+      setActiveView("policies");
+      setSelectedAppId(null);
+    } else if (path === "/refund-policy") {
+      setPolicySection("refund");
+      setActiveView("policies");
+      setSelectedAppId(null);
+    } else if (["about", "contact", "faq", "policies", "wishlist", "downloads", "terms", "security", "account-security"].includes(path.substring(1))) {
       const sub = path.substring(1);
+      if (sub === "policies") setPolicySection("all");
       setActiveView((sub === "account-security" ? "security" : sub) as any);
     } else if (path === "/purchases") {
       setActiveView("downloads");
@@ -949,9 +968,11 @@ function AppContent() {
   }, [apps]);
 
   // Unified navigateTo helper that handles window.history
-  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
+  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
     setActiveView(view);
     setSelectedAppId(appId);
+    if (view === "policies") setPolicySection("all");
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
     
     let path = "/";
     if (view === "details" && appId) {
@@ -1100,9 +1121,47 @@ function AppContent() {
       updateMetaTag('meta[name="twitter:image"]', 'content', defaultImg);
       updateMetaTag('link[rel="image_src"]', 'href', defaultImg);
       updateMetaTag('link[rel="apple-touch-icon"]', 'href', defaultImg);
+    } else if (activeView === "about" || activeView === "contact" || activeView === "faq" || activeView === "policies" || activeView === "terms" || activeView === "privacy") {
+      const pageMeta: Record<string, { title: string; desc: string }> = {
+        about: {
+          title: "About Us | Tonygists App Store",
+          desc: "Learn about Tonygists App Store by Tonygists Media and Tech Hub — our mission, vision, and core values."
+        },
+        contact: {
+          title: "Contact & Support | Tonygists App Store",
+          desc: "Reach Tonygists App Store support at tonygists@gmail.com or +234 705 801 6223."
+        },
+        faq: {
+          title: "Frequently Asked Questions | Tonygists App Store",
+          desc: "Answers to common questions about discovering and installing Android APKs on Tonygists App Store."
+        },
+        policies: {
+          title: "Marketplace Policies & Safety Standards | Tonygists App Store",
+          desc: "Review Download Policy, Application Submission Policy, Security Policy, and Refund Policy for Tonygists App Store."
+        },
+        terms: {
+          title: "Terms of Service | Tonygists App Store",
+          desc: "Review the terms of service and distribution guidelines for Tonygists App Store."
+        },
+        privacy: {
+          title: "Privacy Policy | Tonygists App Store",
+          desc: "Learn how Tonygists App Store protects user privacy and platform data."
+        }
+      };
+      const meta = pageMeta[activeView];
+      const defaultImg = `${host}/android-chrome-512x512.png`;
+      document.title = meta.title;
+      updateMetaTag('meta[name="description"]', 'content', meta.desc);
+      updateMetaTag('meta[property="og:title"]', 'content', meta.title);
+      updateMetaTag('meta[property="og:description"]', 'content', meta.desc);
+      updateMetaTag('meta[property="og:image"]', 'content', defaultImg);
+      updateMetaTag('meta[property="og:url"]', 'content', window.location.href);
+      updateMetaTag('meta[name="twitter:title"]', 'content', meta.title);
+      updateMetaTag('meta[name="twitter:description"]', 'content', meta.desc);
+      updateMetaTag('meta[name="twitter:image"]', 'content', defaultImg);
     } else {
-      const defaultTitle = "TonyGists App Store | Download APKs, MFM & Olukoya Devotional, Davido, Burna Boy News";
-      const defaultDesc = "TonyGists App Store - Discover, download, and publish verified Android applications. Access MFM Prayer Rain & Dr. D.K. Olukoya devotionals, Afrobeats news (Davido, Burna Boy, Asaba Odogwu), Twitter trends, games, and direct APK play & downloads.";
+      const defaultTitle = "Tonygists App Store | Discover and Download Android Apps";
+      const defaultDesc = "Discover useful Android applications on Tonygists App Store. Explore productivity, education, entertainment, communication, games and digital tools.";
       const defaultImg = `${host}/android-chrome-512x512.png`;
 
       document.title = defaultTitle;
@@ -1112,9 +1171,8 @@ function AppContent() {
       updateMetaTag('meta[property="og:image"]', 'content', defaultImg);
       updateMetaTag('meta[property="og:image:secure_url"]', 'content', defaultImg);
       updateMetaTag('meta[property="og:url"]', 'content', window.location.href);
-      updateMetaTag('meta[property="twitter:title"]', 'content', defaultTitle);
-      updateMetaTag('meta[property="twitter:description"]', 'content', defaultDesc);
-      updateMetaTag('meta[property="twitter:image"]', 'content', defaultImg);
+      updateMetaTag('meta[name="twitter:title"]', 'content', defaultTitle);
+      updateMetaTag('meta[name="twitter:description"]', 'content', defaultDesc);
       updateMetaTag('meta[name="twitter:image"]', 'content', defaultImg);
       updateMetaTag('link[rel="image_src"]', 'href', defaultImg);
       updateMetaTag('link[rel="apple-touch-icon"]', 'href', defaultImg);
@@ -2124,24 +2182,52 @@ function AppContent() {
           </div>
 
           {/* Nav Links Toolbar Desktop */}
-          <div className="hidden md:flex items-center gap-6 text-sm font-bold text-slate-600 dark:text-slate-350" id="header-desktop-nav">
+          <nav className="hidden md:flex items-center gap-5 text-xs lg:text-sm font-bold text-slate-600 dark:text-slate-300" id="header-desktop-nav" aria-label="Main navigation">
             <button 
               onClick={() => navigateTo("landing")} 
-              className={`hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors ${activeView === "landing" ? "text-indigo-600 dark:text-indigo-400 font-extrabold" : ""}`}
+              className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer ${activeView === "landing" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
               id="nav-btn-home"
             >
               {t("Apps Catalog")}
             </button>
+            <button 
+              onClick={() => navigateTo("about")} 
+              className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer ${activeView === "about" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
+              id="nav-btn-about"
+            >
+              {t("About", "About")}
+            </button>
+            <button 
+              onClick={() => navigateTo("policies")} 
+              className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer ${activeView === "policies" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
+              id="nav-btn-policies"
+            >
+              {t("Policies", "Policies")}
+            </button>
+            <button 
+              onClick={() => navigateTo("faq")} 
+              className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer ${activeView === "faq" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
+              id="nav-btn-faq"
+            >
+              {t("FAQ", "FAQ")}
+            </button>
+            <button 
+              onClick={() => navigateTo("contact")} 
+              className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer ${activeView === "contact" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
+              id="nav-btn-contact"
+            >
+              {t("Contact", "Contact")}
+            </button>
             {hasConsoleAccess(userProfile) && (
               <button 
                 onClick={() => navigateTo("admin")} 
-                className={`hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors flex items-center gap-1 ${activeView === "admin" ? "text-indigo-600 dark:text-indigo-400 font-extrabold" : ""}`}
+                className={`hover:text-violet-700 dark:hover:text-violet-400 transition-colors flex items-center gap-1 cursor-pointer ${activeView === "admin" ? "text-violet-700 dark:text-violet-400 font-extrabold" : ""}`}
                 id="nav-btn-admin"
               >
                 <PlusCircle className="h-4 w-4" /> {t("admin")}
               </button>
             )}
-          </div>
+          </nav>
 
           {/* Quick Config Actions (Language, Theme, Alerts, User) */}
           <div className="flex items-center gap-1 sm:gap-3 shrink-0" id="header-quick-actions">
@@ -2350,6 +2436,40 @@ function AppContent() {
 
           </div>
         </div>
+
+        {/* Mobile Quick Navigation Strip */}
+        <nav className="flex md:hidden items-center gap-2 overflow-x-auto pb-0.5 pt-1 border-t border-slate-100/80 dark:border-slate-800/80 text-[11px] font-bold text-slate-600 dark:text-slate-300" aria-label="Mobile navigation" id="header-mobile-nav">
+          <button
+            onClick={() => navigateTo("landing")}
+            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "landing" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+          >
+            {t("Catalog", "Catalog")}
+          </button>
+          <button
+            onClick={() => navigateTo("about")}
+            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "about" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+          >
+            {t("About", "About")}
+          </button>
+          <button
+            onClick={() => navigateTo("policies")}
+            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "policies" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+          >
+            {t("Policies", "Policies")}
+          </button>
+          <button
+            onClick={() => navigateTo("faq")}
+            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "faq" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+          >
+            {t("FAQ", "FAQ")}
+          </button>
+          <button
+            onClick={() => navigateTo("contact")}
+            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "contact" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+          >
+            {t("Contact", "Contact")}
+          </button>
+        </nav>
       </header>
 
       {renderHtmlBlocksByPlacement("top_of_page")}
@@ -2418,6 +2538,7 @@ function AppContent() {
                 apps={apps}
                 userProfile={userProfile}
                 onSelectApp={(id) => navigateTo("details", id)}
+                onNavigatePage={(view) => navigateTo(view)}
                 onNavigateToTab={(tab) => {
                   if (!userProfile) {
                     setShowAuthModal(true);
@@ -2619,11 +2740,40 @@ function AppContent() {
               )
             )}
 
+            {(activeView as string) === "about" && (
+              <AboutPageView
+                onBack={() => navigateTo("landing")}
+                onNavigate={(view) => navigateTo(view)}
+              />
+            )}
+
+            {(activeView as string) === "policies" && (
+              <PoliciesPageView
+                initialSection={policySection}
+                onBack={() => navigateTo("landing")}
+                onNavigate={(view) => navigateTo(view)}
+              />
+            )}
+
+            {(activeView as string) === "contact" && (
+              <ContactPageView
+                onBack={() => navigateTo("landing")}
+                onNavigate={(view) => navigateTo(view)}
+              />
+            )}
+
+            {(activeView as string) === "faq" && (
+              <FaqPageView
+                onBack={() => navigateTo("landing")}
+                onNavigate={(view) => navigateTo(view)}
+              />
+            )}
+
             {(activeView as string) === "terms" && (
               <div className="space-y-6 max-w-4xl mx-auto bg-white dark:bg-slate-900 p-6 sm:p-10 rounded-3xl border border-slate-100 dark:border-slate-800" id="terms-view">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4">
                   <h2 className="text-2xl font-black text-slate-950 dark:text-white flex items-center gap-1.5">
-                    🛡️ {t("Terms of Service", "Terms of Service")}
+                    {t("Terms of Service", "Terms of Service")}
                   </h2>
                   <button
                     onClick={() => navigateTo("landing")}
@@ -2635,19 +2785,19 @@ function AppContent() {
                   </button>
                 </div>
                 <div className="prose prose-slate dark:prose-invert text-xs sm:text-sm text-slate-600 dark:text-slate-300 space-y-4">
-                  <p>Welcome to <strong>TonyGists App Store</strong>. By accessing our platform, downloading application packages (APKs), or registering as an authorized publisher, you agree to be bound by these terms.</p>
+                  <p>Welcome to <strong>Tonygists App Store</strong>, operated by <strong>Tonygists Media and Tech Hub</strong>. By accessing our marketplace, downloading Android application packages (APKs), or publishing listings, you agree to these terms.</p>
                   
-                  <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">1. License & Downloads</h3>
-                  <p>All applications listed on this platform are property of their respective publishers. Users receive a personal, non-transferable license to install and run the apps for personal use. Redistribution or reverse engineering of APKs is strictly prohibited.</p>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">1. License &amp; Downloads</h3>
+                  <p>Applications listed on Tonygists App Store remain the intellectual property of their respective developers and publishers. Users receive a personal, non-transferable license to download and install listed software for personal use unless otherwise specified by the publisher.</p>
                   
                   <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">2. Publisher Guidelines</h3>
-                  <p>Publishers must ensure their uploaded applications are free from malicious code, viruses, or spyware. TonyGists App Store reserves the right to suspend or delete any application violating security standards.</p>
+                  <p>Publishers must submit accurate application metadata, genuine screenshots, authentic APK binaries, and must not distribute malicious software, spyware, or unauthorized copyrighted material. Listings violating these standards may be suspended or removed.</p>
                   
-                  <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">3. Transactions & Payments</h3>
-                  <p>Paid application licenses are processed securely. All sales of premium apps or digital assets are final. No refunds are issued unless an application package is found completely non-functional on supported target platforms.</p>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">3. Paid Licenses &amp; Refunds</h3>
+                  <p>Free software is distributed at zero cost. Where paid licenses or premium upgrades are offered, digital license activations are final except where a verified billing duplicate or non-functional package on supported target Android versions qualifies under our Refund Policy.</p>
                   
                   <h3 className="font-bold text-slate-900 dark:text-white text-sm uppercase tracking-wider mt-4">4. Limitation of Liability</h3>
-                  <p>TonyGists App Store shall not be liable for any direct, indirect, or consequential damages resulting from the use or inability to use downloaded application packages.</p>
+                  <p>Tonygists App Store and Tonygists Media and Tech Hub are not liable for direct or indirect damages arising from third-party applications, device incompatibility, or improper installation outside supported Android guidelines.</p>
                 </div>
               </div>
             )}
@@ -2845,13 +2995,67 @@ function AppContent() {
 
           <div className="space-y-3" id="footer-col-3">
             <h4 className="text-[10px] uppercase font-black tracking-widest text-slate-450">
-              {aboutInfo.pwaTitle || "Certified PWA"}
+              {aboutInfo.pwaTitle || "Install Tonygists App Store"}
             </h4>
             <p className="text-slate-400 dark:text-slate-500 text-[11px] leading-relaxed">
-              {aboutInfo.pwaDescription || "This application has been optimized to execute as a Progressive Web App (PWA) supporting offline index caching and automatic background updating service workers."}
+              {aboutInfo.pwaDescription || "Add Tonygists App Store to your home screen for quick browsing, download tracking, and instant updates."}
             </p>
-            <div className="text-indigo-600 dark:text-indigo-400 text-[10px] font-black tracking-wide" id="pwa-status-badge">
-              {aboutInfo.pwaBadgeText || "● PLATFORM ENGAGED & SECURED"}
+            <div className="text-violet-700 dark:text-violet-400 text-[10px] font-black tracking-wide" id="pwa-status-badge">
+              {aboutInfo.pwaBadgeText || "Discover. Download. Experience."}
+            </div>
+            <div className="flex flex-wrap gap-3 pt-1 text-[11px]">
+              <a
+                href="/about"
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateTo("about");
+                  }
+                }}
+                className="text-violet-700 dark:text-violet-400 hover:underline font-bold"
+                id="footer-about-link"
+              >
+                About Us
+              </a>
+              <a
+                href="/policies"
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateTo("policies");
+                  }
+                }}
+                className="text-slate-600 dark:text-slate-300 hover:underline font-bold"
+                id="footer-policies-link"
+              >
+                Policies
+              </a>
+              <a
+                href="/faq"
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateTo("faq");
+                  }
+                }}
+                className="text-slate-600 dark:text-slate-300 hover:underline font-bold"
+                id="footer-faq-link"
+              >
+                FAQ
+              </a>
+              <a
+                href="/contact"
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateTo("contact");
+                  }
+                }}
+                className="text-slate-600 dark:text-slate-300 hover:underline font-bold"
+                id="footer-contact-link"
+              >
+                Contact
+              </a>
             </div>
           </div>
         </div>

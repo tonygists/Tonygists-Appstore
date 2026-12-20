@@ -1,6 +1,7 @@
 {
   "name": "Tonygists App Store",
   "short_name": "Tonygists Store",
+  "description": "Discover useful Android applications on Tonygists App Store. Discover. Download. Experience.",
   "icons": [
     {
       "src": "/android-chrome-192x192.png?v=1.0.0",
@@ -13,7 +14,7 @@
       "type": "image/png"
     }
   ],
-  "theme_color": "#4f46e5",
+  "theme_color": "#5b21b6",
   "background_color": "#ffffff",
   "display": "standalone",
   "start_url": "/"

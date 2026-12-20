@@ -151,11 +151,11 @@ export default function AppLogo({ className = "", showText = true, size = "md" }
       </svg>
       {showText && (
         <div className="flex flex-col text-left">
-          <span className="font-sans font-extrabold tracking-tight text-base sm:text-xl leading-none text-gray-900 dark:text-white flex items-center gap-1">
-            Tonygists <span className="text-indigo-600 dark:text-indigo-400">Store</span>
+          <span className="font-sans font-extrabold tracking-tight text-sm sm:text-lg leading-none text-gray-900 dark:text-white flex items-center gap-1">
+            Tonygists <span className="text-violet-700 dark:text-violet-400">App Store</span>
           </span>
-          <span className="text-[8px] sm:text-[10px] font-semibold text-gray-500 dark:text-gray-400 tracking-widest uppercase mt-0.5">
-            Android Market
+          <span className="text-[8px] sm:text-[9px] font-semibold text-gray-500 dark:text-gray-400 tracking-wider uppercase mt-0.5">
+            Discover. Download. Experience.
           </span>
         </div>
       )}

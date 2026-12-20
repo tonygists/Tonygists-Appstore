@@ -74,7 +74,7 @@ import {
   Send,
   Server
 } from "lucide-react";
-import { AppDetails, AppCategory, AppReleaseItem, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
+import { AppDetails, AppCategory, normalizeStoreCategory, AppReleaseItem, Coupon, SalesRecord, DownloadRecord, SystemNotification, Review, UserProfile, AdminPrivileges, PaymentGatewaySettings, PremiumPlan, AboutInfoSettings, AboutInfoItem, SecurityPointItem, PrivacyPolicySection, FraudReport, PremiumRequest, PendingPayment, HtmlBlock, ApkVersionRecord, StorageRetentionSettings, StorageCleanupScanResult, StorageCleanupScanItem, StorageCleanupAuditLog } from "../types";
 import { formatBytes, isExternalApk, getFormattedExternalApkUrl, getFormattedImageUrl, extractGoogleDriveFileId, constructGoogleDriveDirectUrl, isGoogleDriveFolder, isValidGoogleDriveApkInput, GOOGLE_DRIVE_APK_FOLDER_ID, isWebApkPackage, generateWebApkAppId, validatePackageUniqueness, parseVersionFromName } from "../lib/apkUtils";
 import { analyzeApkBinary } from "../lib/apkBinaryParser";
 import { analyzeExternalApkUrl, ExtractedApkMetadata, normalizeExternalApkUrl } from "../lib/externalApkAnalyzer";
@@ -944,8 +944,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [screenshotsList, setScreenshotsList] = useState<string[]>([]);
   const [promoBanner, setPromoBanner] = useState("");
   const [featureGraphic, setFeatureGraphic] = useState("");
-  const [privacyPolicy, setPrivacyPolicy] = useState("https://tonygists.com/privacy");
-  const [termsConditions, setTermsConditions] = useState("https://tonygists.com/terms");
+  const [privacyPolicy, setPrivacyPolicy] = useState("https://appstore.tonygists.name.ng/privacy");
+  const [termsConditions, setTermsConditions] = useState("https://appstore.tonygists.name.ng/terms");
   const [contactEmail, setContactEmail] = useState("tonygists@gmail.com");
   const [websiteLink, setWebsiteLink] = useState("https://www.tonygists.name.ng");
   const [published, setPublished] = useState(true);
@@ -2310,7 +2310,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setAppName(target.name);
     setDeveloper(target.developer || "Tonygists");
     setVerifiedDev(target.verifiedDeveloper ?? true);
-    setCategory(target.category || AppCategory.UTILITIES);
+    setCategory(normalizeStoreCategory(target.category));
     setVersion(target.version || "1.0.0");
     setApkSize(target.apkSize || "15.0 MB");
     setMinAndroid((target.minAndroid || (target as any).min_android || "").trim() || "Android 8.0 (Oreo)");
@@ -2328,8 +2328,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setScreenshotsList(target.screenshots || []);
     setPromoBanner(target.promoBanner || target.featureGraphic || "");
     setFeatureGraphic(target.featureGraphic || target.promoBanner || "");
-    setPrivacyPolicy(target.privacyPolicy || "https://tonygists.com/privacy");
-    setTermsConditions(target.termsConditions || "https://tonygists.com/terms");
+    setPrivacyPolicy(target.privacyPolicy || "https://appstore.tonygists.name.ng/privacy");
+    setTermsConditions(target.termsConditions || "https://appstore.tonygists.name.ng/terms");
     setContactEmail(target.contactEmail || "tonygists@gmail.com");
     setWebsiteLink(target.websiteLink || "https://www.tonygists.name.ng");
     setPublished(target.published ?? true);
@@ -2343,7 +2343,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setIsWebApkDetected(Boolean(target.isWebApk || isWebApkPackage(pkg)));
     setCurrentApkSha256(target.apkSha256 || "");
     setVersionCode(target.versionCode || 1);
-    const existingApkUrl = target.apkUrl || `https://tonygists.com/apks/${target.id || "app"}.apk`;
+    const existingApkUrl = target.apkUrl || `https://appstore.tonygists.name.ng/apks/${target.id || "app"}.apk`;
     setApkUrl(existingApkUrl);
     lastDetectedUrlRef.current = (existingApkUrl || "").trim();
     setExtractedApkMeta(null);
@@ -2469,8 +2469,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setScreenshotsList([]);
     setPromoBanner("");
     setFeatureGraphic("");
-    setPrivacyPolicy("https://tonygists.com/privacy");
-    setTermsConditions("https://tonygists.com/terms");
+    setPrivacyPolicy("https://appstore.tonygists.name.ng/privacy");
+    setTermsConditions("https://appstore.tonygists.name.ng/terms");
     setContactEmail("tonygists@gmail.com");
     setWebsiteLink("https://www.tonygists.name.ng");
     setPublished(true);
@@ -3125,7 +3125,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         setIsEditing(true);
         setEditingAppId(matchedExistingApp.id);
         setAppId(matchedExistingApp.id);
-        if (matchedExistingApp.category) setCategory(matchedExistingApp.category);
+        if (matchedExistingApp.category) setCategory(normalizeStoreCategory(matchedExistingApp.category));
         if (matchedExistingApp.developer) setDeveloper(matchedExistingApp.developer);
         if (matchedExistingApp.shortDescription) setShortDesc(matchedExistingApp.shortDescription);
         if (matchedExistingApp.description) setDescription(matchedExistingApp.description);
@@ -3951,140 +3951,182 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   return (
     <div className="max-w-7xl mx-auto my-6 px-4 space-y-6" id="admin-panel-container">
       {/* Banner / Header */}
-      <div className="bg-gradient-to-r from-slate-900 to-indigo-950 rounded-3xl p-6 text-white flex flex-col md:flex-row items-center justify-between gap-4 shadow-lg" id="admin-banner">
-        <div className="space-y-1 text-center md:text-left">
-          <span className="text-xs font-bold text-indigo-400 uppercase tracking-widest">
-            {isSuperAdmin
-              ? t("Super Admin Console", "Super Admin Console")
-              : isAdmin
-              ? t("Verified Store Administrator", "Verified Store Administrator")
-              : isDeveloper
-              ? t("Developer Console", "Developer Console")
-              : t("Staff Console", "Staff Console")}
-          </span>
-          <h1 className="text-2xl font-black tracking-tight flex items-center gap-2 justify-center md:justify-start">
-            {isAdmin ? t("Tonygists Market Manager", "Tonygists Market Manager") : t("Tonygists Publisher Hub", "Tonygists Publisher Hub")}
-          </h1>
-          <p className="text-xs text-slate-300">
-            {isAdmin 
-              ? `${t("Welcome back, owner", "Welcome back, owner")} ${userEmail}.`
-              : `${t("Welcome back, developer", "Welcome back, developer")} ${userEmail}.`}
-          </p>
+      <div className="bg-gradient-to-br from-[#170c33] via-[#2a125a] to-[#1e1044] border border-violet-500/20 rounded-3xl p-6 text-white space-y-5 shadow-lg" id="admin-banner">
+        <div className="flex flex-col md:flex-row items-center justify-between gap-4">
+          <div className="space-y-1 text-center md:text-left">
+            <span className="text-xs font-bold text-amber-300 uppercase tracking-widest">
+              {isSuperAdmin
+                ? t("Super Admin Console", "Super Admin Console")
+                : isAdmin
+                ? t("Verified Store Administrator", "Verified Store Administrator")
+                : isDeveloper
+                ? t("Developer Console", "Developer Console")
+                : t("Staff Console", "Staff Console")}
+            </span>
+            <h1 className="text-2xl font-black tracking-tight flex items-center gap-2 justify-center md:justify-start">
+              {isAdmin ? t("Tonygists App Store Console", "Tonygists App Store Console") : t("Tonygists Publisher Hub", "Tonygists Publisher Hub")}
+            </h1>
+            <p className="text-xs text-violet-200">
+              {isAdmin
+                ? `${t("Welcome back, owner", "Welcome back, owner")} ${userEmail}.`
+                : `${t("Welcome back, developer", "Welcome back, developer")} ${userEmail}.`}
+            </p>
+          </div>
+          <div className="text-[11px] font-semibold text-violet-200/90 bg-white/10 border border-white/10 rounded-xl px-3.5 py-2">
+            Tonygists Media and Tech Hub • Administration
+          </div>
         </div>
 
-        {/* Navigation Tabs inside banner */}
-        <div className="flex flex-wrap gap-2 justify-center" id="admin-tabs">
+        {/* Organized Navigation Groups */}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 pt-3 border-t border-white/10" id="admin-tabs">
           {[
-            { id: "dashboard", label: t("Dashboard", "Dashboard"), icon: TrendingUp, show: tabVisibility["dashboard"] },
-            { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: tabVisibility["analytics"], count: r2Analytics?.realtimeActiveVisitors || 0 },
-            { id: "apps-manager", label: t("Manage Apps", "Manage Apps"), icon: Grid, show: tabVisibility["apps-manager"] },
-            { id: "add-app", label: isEditing ? t("Edit App", "Edit App") : t("Publish App", "Publish App"), icon: FolderPlus, show: tabVisibility["add-app"] },
-            { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: tabVisibility["apk-versions"] },
-            { id: "fraud-reports", label: t("Fraud Reports", "Fraud Reports"), icon: ShieldAlert, show: tabVisibility["fraud-reports"], count: fraudReports.filter(r => r.status === "Pending").length },
-            { id: "users", label: t("Store Users", "Store Users"), icon: User, show: tabVisibility["users"] },
-            { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: tabVisibility["notifications"] },
-            { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: tabVisibility["reviews"] },
-            { id: "about-settings", label: t("About Section", "About Section"), icon: Info, show: tabVisibility["about-settings"] },
-            { id: "play-store", label: t("Google Play & SEO", "Google Play & SEO"), icon: Smartphone, show: tabVisibility["play-store"] },
-            { id: "countdowns", label: t("Countdowns", "Countdowns"), icon: Clock, show: tabVisibility["countdowns"] },
-            { id: "r2-settings", label: t("Cloudflare R2", "Cloudflare R2"), icon: HardDrive, show: tabVisibility["r2-settings"] },
-            { id: "html-code", label: t("HTML CODE", "HTML CODE"), icon: Code, show: tabVisibility["html-code"] }
-          ].filter(tItem => tItem.show).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            const tabRoute = ADMIN_TAB_TO_ROUTE[tab.id] || `/admin/${tab.id}`;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => {
-                  if (activeTab === "add-app" && isFormDirty && tab.id !== "add-app") {
-                    if (!window.confirm("You have unsaved changes in the App form. Are you sure you want to navigate away?")) {
-                      return;
-                    }
-                    setIsFormDirty(false);
-                  }
-                  if (tab.id === "add-app") {
-                    if (isEditing) {
-                      setActiveTab("add-app");
-                    } else {
-                      startAddApp();
-                    }
-                  } else {
-                    setActiveTab(tab.id as any);
-                  }
-                  setSuccessMsg(null);
-                  setErrorMsg(null);
-                }}
-
-                className={`relative flex items-center gap-1.5 pl-4 pr-14 py-2 rounded-xl text-xs font-bold transition-all group ${
-                  active
-                    ? "bg-white text-indigo-950 shadow-md scale-105"
-                    : "bg-slate-800 hover:bg-slate-700 text-slate-300"
-                }`}
-                id={`admin-tab-btn-${tab.id}`}
+            {
+              groupTitle: "Application Management",
+              tabs: [
+                { id: "dashboard", label: t("Dashboard", "Dashboard"), icon: TrendingUp, show: tabVisibility["dashboard"] },
+                { id: "apps-manager", label: t("Manage Apps", "Manage Apps"), icon: Grid, show: tabVisibility["apps-manager"] },
+                { id: "add-app", label: isEditing ? t("Edit App", "Edit App") : t("Publish App", "Publish App"), icon: FolderPlus, show: tabVisibility["add-app"] },
+              ],
+            },
+            {
+              groupTitle: "Download Management",
+              tabs: [
+                { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: tabVisibility["apk-versions"] },
+                { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: tabVisibility["analytics"], count: r2Analytics?.realtimeActiveVisitors || 0 },
+                { id: "r2-settings", label: t("Storage & Email", "Storage & Email"), icon: HardDrive, show: tabVisibility["r2-settings"] },
+              ],
+            },
+            {
+              groupTitle: "Content Management",
+              tabs: [
+                { id: "about-settings", label: t("About & Policies", "About & Policies"), icon: Info, show: tabVisibility["about-settings"] },
+                { id: "countdowns", label: t("Countdowns", "Countdowns"), icon: Clock, show: tabVisibility["countdowns"] },
+                { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: tabVisibility["reviews"] },
+                { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: tabVisibility["notifications"] },
+                { id: "play-store", label: t("SEO & Distribution", "SEO & Distribution"), icon: Smartphone, show: tabVisibility["play-store"] },
+                { id: "html-code", label: t("HTML Blocks", "HTML Blocks"), icon: Code, show: tabVisibility["html-code"] },
+              ],
+            },
+            {
+              groupTitle: "Security and Administration",
+              tabs: [
+                { id: "users", label: t("Users & Roles", "Users & Roles"), icon: User, show: tabVisibility["users"] },
+                { id: "fraud-reports", label: t("Fraud Reports", "Fraud Reports"), icon: ShieldAlert, show: tabVisibility["fraud-reports"], count: fraudReports.filter(r => r.status === "Pending").length },
+              ],
+            },
+          ]
+            .map((group) => ({
+              ...group,
+              visibleTabs: group.tabs.filter((tItem) => tItem.show),
+            }))
+            .filter((group) => group.visibleTabs.length > 0)
+            .map((group) => (
+              <div
+                key={group.groupTitle}
+                className="bg-black/20 border border-white/10 rounded-2xl p-3 space-y-2"
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span className="truncate">{tab.label}</span>
-                {tab.count !== undefined && tab.count > 0 && (
-                  <span className="ml-1 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black shrink-0">
-                    {tab.count}
-                  </span>
-                )}
-                {/* Options overlay on hover */}
-                <span className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-1 bg-indigo-950/95 dark:bg-slate-900/95 p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-25 shadow-sm border border-slate-700/35">
-                  <a
-                    href={tabRoute}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="Open in New Tab"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                    }}
-                    className="p-1 hover:bg-indigo-850/40 text-slate-300 hover:text-white rounded transition-colors cursor-pointer"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                  <span
-                    title="Copy Link"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      const fullUrl = window.location.origin + tabRoute;
-                      navigator.clipboard.writeText(fullUrl)
-                        .then(() => {
-                          setSuccessMsg(`Copied link to clipboard: ${tabRoute}`);
-                          setTimeout(() => setSuccessMsg(null), 3000);
-                        })
-                        .catch(() => {
-                          setErrorMsg("Failed to copy link.");
-                        });
-                    }}
-                    className="p-1 hover:bg-indigo-850/40 text-slate-300 hover:text-white rounded transition-colors cursor-pointer"
-                  >
-                    <LinkIcon className="h-3 w-3" />
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+                <p className="text-[10px] font-black uppercase tracking-wider text-amber-300/90 px-1">
+                  {group.groupTitle}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {group.visibleTabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = activeTab === tab.id;
+                    const tabRoute = ADMIN_TAB_TO_ROUTE[tab.id] || `/admin/${tab.id}`;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => {
+                          if (activeTab === "add-app" && isFormDirty && tab.id !== "add-app") {
+                            if (!window.confirm("You have unsaved changes in the App form. Are you sure you want to navigate away?")) {
+                              return;
+                            }
+                            setIsFormDirty(false);
+                          }
+                          if (tab.id === "add-app") {
+                            if (isEditing) {
+                              setActiveTab("add-app");
+                            } else {
+                              startAddApp();
+                            }
+                          } else {
+                            setActiveTab(tab.id as any);
+                          }
+                          setSuccessMsg(null);
+                          setErrorMsg(null);
+                        }}
+                        className={`relative flex items-center gap-1.5 pl-3 pr-12 py-2 rounded-xl text-xs font-bold transition-all group ${
+                          active
+                            ? "bg-white text-violet-950 shadow-md"
+                            : "bg-white/10 hover:bg-white/20 text-violet-100"
+                        }`}
+                        id={`admin-tab-btn-${tab.id}`}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{tab.label}</span>
+                        {tab.count !== undefined && tab.count > 0 && (
+                          <span className="ml-1 px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black shrink-0">
+                            {tab.count}
+                          </span>
+                        )}
+                        {/* Options overlay on hover */}
+                        <span className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5 bg-violet-950/95 p-0.5 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-25 shadow-sm border border-white/15">
+                          <a
+                            href={tabRoute}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Open in New Tab"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                            }}
+                            className="p-1 hover:bg-white/15 text-slate-200 hover:text-white rounded transition-colors cursor-pointer"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                          <span
+                            title="Copy Link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              const fullUrl = window.location.origin + tabRoute;
+                              navigator.clipboard.writeText(fullUrl)
+                                .then(() => {
+                                  setSuccessMsg(`Copied link to clipboard: ${tabRoute}`);
+                                  setTimeout(() => setSuccessMsg(null), 3000);
+                                })
+                                .catch(() => {
+                                  setErrorMsg("Failed to copy link.");
+                                });
+                            }}
+                            className="p-1 hover:bg-white/15 text-slate-200 hover:text-white rounded transition-colors cursor-pointer"
+                          >
+                            <LinkIcon className="h-3 w-3" />
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
         </div>
       </div>
 
       {/* Breadcrumbs Navigation */}
       <nav className="flex items-center gap-2 px-4 py-2 bg-slate-50 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400" aria-label="Breadcrumb" id="admin-breadcrumbs">
-        <span className="hover:text-indigo-650 dark:hover:text-indigo-400 transition-colors cursor-pointer" onClick={() => setActiveTab(firstAllowedTab)}>
+        <span className="hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer" onClick={() => setActiveTab(firstAllowedTab)}>
           Admin Console
         </span>
         <span className="text-slate-300 dark:text-slate-700">/</span>
         <span className="text-slate-900 dark:text-white capitalize font-black">
           {activeTab === "analytics" ? "Store & Download Analytics" :
-           activeTab === "apps-manager" ? "Manage Apps" : 
+           activeTab === "apps-manager" ? "Manage Apps" :
            activeTab === "add-app" ? (isEditing ? "Edit App" : "Publish App") :
            activeTab === "fraud-reports" ? "Fraud Reports" :
-           activeTab === "about-settings" ? "About Section" :
-           activeTab === "play-store" ? "Google Play & SEO" :
+           activeTab === "about-settings" ? "About & Policies" :
+           activeTab === "play-store" ? "SEO & Distribution" :
            activeTab === "countdowns" ? "Smart Countdown Manager" :
-           activeTab === "r2-settings" ? "Cloudflare R2 Storage" :
+           activeTab === "r2-settings" ? "Storage & Email Diagnostics" :
            activeTab === "html-code" ? "HTML Code Manager" :
            activeTab.replace("-", " ")}
         </span>
@@ -4970,7 +5012,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           {/* APPS MANAGER TAB */}
           {activeTab === "apps-manager" && (() => {
             const filteredApps = apps.filter((app) => {
-              if (appCategoryFilter !== "ALL" && app.category !== appCategoryFilter) return false;
+              if (appCategoryFilter !== "ALL" && normalizeStoreCategory(app.category) !== appCategoryFilter) return false;
 
               if (appStatusFilter === "live" && !(app.status === "published" || app.published)) return false;
               if (appStatusFilter === "suspended" && app.status !== "suspended") return false;
@@ -5236,7 +5278,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                               <div className="text-[11px] text-slate-500 font-mono space-y-0.5">
                                 <p>Package: <strong className="text-slate-700 dark:text-slate-300">{app.packageName || `com.tonygists.${app.id.replace(/-/g, "")}`}</strong></p>
                                 <p>Version: <span className="font-bold text-slate-700 dark:text-slate-300">{app.version}</span> (Code: <span className="font-bold text-slate-700 dark:text-slate-300">{app.versionCode || 1}</span>) • Size: <span className="font-bold text-slate-700 dark:text-slate-300">{app.apkSize}</span></p>
-                                <p className="line-clamp-1">Binary: <a href={app.apkUrl || `https://tonygists.com/apks/${app.id}.apk`} target="_blank" rel="noreferrer" className="text-indigo-500 hover:underline">{app.apkUrl || `https://tonygists.com/apks/${app.id}.apk`}</a></p>
+                                <p className="line-clamp-1">Binary: <a href={app.apkUrl || `https://appstore.tonygists.name.ng/apks/${app.id}.apk`} target="_blank" rel="noreferrer" className="text-indigo-500 hover:underline">{app.apkUrl || `https://appstore.tonygists.name.ng/apks/${app.id}.apk`}</a></p>
                               </div>
                             </div>
                           </div>
@@ -6728,7 +6770,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       required
                       value={apkUrl}
                       onChange={(e) => setApkUrl(e.target.value)}
-                      placeholder="https://tonygists.com/apks/my-app-v1.apk or binary data url"
+                      placeholder="https://appstore.tonygists.name.ng/apks/my-app-v1.apk or binary data url"
                       className="w-full bg-transparent border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white font-mono"
                     />
                   </div>
@@ -8321,11 +8363,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         setAboutInfo(prev => ({
                           ...prev,
                           customPrivacyPolicyUrl: "/privacy",
-                          customPrivacyPolicyTitle: "Privacy Policy for TonyGists APK Store",
+                          customPrivacyPolicyTitle: "Privacy Policy for Tonygists App Store",
                           privacyPolicyEffectiveDate: "July 28, 2026",
                           privacyPolicyLastUpdated: "July 28, 2026",
-                          privacyPolicyIntro: "Welcome to TonyGists APK Store, available at appstore.tonygists.name.ng.\n\nYour privacy is important to us. This Privacy Policy explains how we collect, use, protect, and process your personal information in compliance with the General Data Protection Regulation (GDPR) (EU) 2016/679 and other applicable privacy laws. GDPR requires organizations to be transparent about what data they collect, why they collect it, how long they keep it, and the rights users have over their personal information.",
-                          privacyPolicyCommitment: "TonyGists APK Store is committed to:\n• Privacy by Design\n• Data Minimization\n• Transparency\n• User Consent\n• Secure Processing\n• User Control\n• Accountability\n• Respecting GDPR rights, including access, correction, deletion, portability, and objection where applicable.",
+                          privacyPolicyIntro: "Welcome to Tonygists App Store, available at appstore.tonygists.name.ng and operated by Tonygists Media and Tech Hub.\n\nYour privacy is important to us. This Privacy Policy explains how we collect, use, protect, and process your personal information in compliance with the General Data Protection Regulation (GDPR) (EU) 2016/679 and other applicable privacy laws.",
+                          privacyPolicyCommitment: "Tonygists App Store is committed to:\n• Privacy by Design\n• Data Minimization\n• Transparency\n• User Consent\n• Secure Processing\n• User Control\n• Accountability\n• Respecting GDPR rights, including access, correction, deletion, portability, and objection where applicable.",
                           privacyPolicySections: DEFAULT_PRIVACY_SECTIONS
                         }));
                       }

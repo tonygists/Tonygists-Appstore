@@ -780,6 +780,14 @@ export function isWorkerHtmlRoute(pathname: string, request: Request): boolean {
     path === "/sitemap" ||
     path === "/site-directory" ||
     path === "/seo-directory" ||
+    path === "/about" ||
+    path === "/contact" ||
+    path === "/faq" ||
+    path === "/policies" ||
+    path === "/download-policy" ||
+    path === "/submission-policy" ||
+    path === "/security-policy" ||
+    path === "/refund-policy" ||
     path === "/terms" ||
     path === "/privacy" ||
     path === "/gdpr" ||
@@ -787,6 +795,8 @@ export function isWorkerHtmlRoute(pathname: string, request: Request): boolean {
     path === "/wishlist" ||
     path === "/downloads" ||
     path === "/purchases" ||
+    path === "/security" ||
+    path === "/account-security" ||
     path === "/admin" ||
     path.startsWith("/admin/")
   ) {

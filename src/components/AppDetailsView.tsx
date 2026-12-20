@@ -11,6 +11,7 @@ import {
   Star, 
   Info, 
   ShieldCheck, 
+  ShieldAlert,
   Clock, 
   Database, 
   Smartphone, 
@@ -34,7 +35,7 @@ import {
   Loader2,
   Check
 } from "lucide-react";
-import { AppDetails, AppCategory, UserProfile } from "../types";
+import { AppDetails, AppCategory, UserProfile, normalizeStoreCategory } from "../types";
 import { toggleWishlist, recordDownload, isValidPermanentImageUrl, toPermanentHttpsUrl, submitFraudReport, uploadFileToLocalServer, db, getInitialReleaseDate, getLastUpdatedDate, formatDateString } from "../firebase";
 import { useDownload } from "../context/DownloadContext";
 import ReviewSection from "./ReviewSection";
@@ -269,10 +270,10 @@ export default function AppDetailsView({
 
   async function handleShare() {
     const shareSlug = (app as any).slug || app.id;
-    const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://www.tonygists.name.ng";
+    const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://appstore.tonygists.name.ng";
     const shareUrl = `${origin}/app/${shareSlug}`;
-    const shareTitle = `${app.name} on TonyGists App Store`;
-    const shareText = `Check out ${app.name} on TonyGists App Store:\n${shareUrl}`;
+    const shareTitle = `${app.name} on Tonygists App Store`;
+    const shareText = `Check out ${app.name} on Tonygists App Store:\n${shareUrl}`;
 
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
@@ -462,10 +463,10 @@ export default function AppDetailsView({
             <div className="flex-1 space-y-2">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-                  {t(app.category, app.category)}
+                  {t(normalizeStoreCategory(displayApp.category), normalizeStoreCategory(displayApp.category))}
                 </span>
                 <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400">
-                  {t("Free APK", "Free APK")}
+                  {displayApp.isFree !== false ? t("Free APK", "Free APK") : `$${displayApp.price || 0}`}
                 </span>
               </div>
 
@@ -473,11 +474,11 @@ export default function AppDetailsView({
                 {app.name}
               </h2>
 
-              <p className="text-sm text-slate-500 dark:text-gray-400 font-semibold flex items-center gap-1.5" id="details-app-dev">
-                {app.developer}
+              <p className="text-sm text-slate-500 dark:text-gray-400 font-semibold flex items-center gap-1.5 flex-wrap" id="details-app-dev">
+                <span>{app.developer || "Tonygists"}</span>
                 {app.verifiedDeveloper && (
-                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 font-bold px-2 py-0.5 rounded-full">
-                    <ShieldCheck className="h-3 w-3 fill-indigo-100 dark:fill-indigo-950" /> {t("Verified Dev", "Verified Dev")}
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 font-bold px-2 py-0.5 rounded-full">
+                    <ShieldCheck className="h-3 w-3" /> {t("Verified Publisher", "Verified Publisher")}
                   </span>
                 )}
               </p>
@@ -487,21 +488,27 @@ export default function AppDetailsView({
           {/* Quick Specifications Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 p-4 bg-slate-50 dark:bg-slate-800/40 rounded-2xl text-center" id="specs-strip">
             <div className="border-r border-slate-200/50 dark:border-slate-700/50 py-1">
-              <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("Rating", "Rating")}</span>
+              <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("Reviews", "Reviews")}</span>
               <span className="text-base font-black text-slate-800 dark:text-slate-200 flex items-center justify-center gap-0.5 mt-1">
-                {app.averageRating} <Star className="h-4 w-4 fill-amber-400 text-amber-400" />
+                {Number(displayApp.reviewsCount || 0) > 0 ? (
+                  <>
+                    {displayApp.averageRating} <Star className="h-4 w-4 fill-amber-400 text-amber-400" />
+                  </>
+                ) : (
+                  <span className="text-xs text-slate-500">{t("No reviews yet", "No reviews yet")}</span>
+                )}
               </span>
             </div>
             <div className="sm:border-r border-slate-200/50 dark:border-slate-700/50 py-1">
               <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("Downloads", "Downloads")}</span>
               <span className="text-base font-black text-slate-800 dark:text-slate-200 block mt-1">
-                {localDownloadsCount.toLocaleString()}+
+                {localDownloadsCount.toLocaleString()}
               </span>
             </div>
             <div className="border-r border-slate-200/50 dark:border-slate-700/50 py-1">
               <span className="text-xs text-slate-400 dark:text-slate-500 font-bold block">{t("File Size", "File Size")}</span>
               <span className="text-base font-black text-slate-800 dark:text-slate-200 block mt-1">
-                {pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || "24.5 MB"}
+                {pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || t("Not specified", "Not specified")}
               </span>
             </div>
             <div className="py-1">
@@ -510,19 +517,47 @@ export default function AppDetailsView({
                 {displayApp.version}
               </span>
               <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mt-1">
-                {t("Last Updated", "Last Updated")}: <strong className="text-indigo-600 dark:text-indigo-400 font-bold">{getLastUpdatedDate(displayApp)}</strong>
+                {t("Last Updated", "Last Updated")}: <strong className="text-violet-700 dark:text-violet-400 font-bold">{getLastUpdatedDate(displayApp)}</strong>
               </span>
             </div>
           </div>
 
-           {/* Download APK/Buy button section */}
-          <div className="p-5 bg-gradient-to-r from-indigo-50 to-purple-50 dark:from-indigo-950/20 dark:to-purple-950/20 rounded-2xl border border-indigo-100/30 dark:border-indigo-900/30 flex flex-col md:flex-row items-center justify-between gap-4" id="main-install-banner">
-            <div className="space-y-1 text-center md:text-left">
-              <span className="text-[10px] font-black text-indigo-600 dark:text-indigo-400 uppercase tracking-widest block">{t("Release Integrity Signed", "Release Integrity Signed")}</span>
-              <h4 className="text-sm font-extrabold text-slate-950 dark:text-white">
-                {appStatus === "open" ? t("Application is installed on your device.", "Application is installed on your device.") : t("Secure download signature ready for Android 14.", "Secure download signature ready for Android 14.")}
-              </h4>
-            </div>
+          {/* Transparent Security & Integrity Status + Download CTA */}
+          {(() => {
+            const releaseSha = displayApp.apkSha256 || displayApp.releaseItems?.find((r) => r.sha256)?.sha256 || "";
+            const hasChecksum = Boolean(releaseSha && releaseSha.trim().length > 0);
+            return (
+              <div className="space-y-3">
+                <div className="p-5 bg-gradient-to-r from-violet-50 to-purple-50 dark:from-violet-950/30 dark:to-purple-950/20 rounded-2xl border border-violet-200/60 dark:border-violet-900/40 flex flex-col md:flex-row items-center justify-between gap-4" id="main-install-banner">
+                  <div className="space-y-1.5 text-center md:text-left">
+                    <div className="flex flex-wrap items-center justify-center md:justify-start gap-1.5">
+                      <span className="text-[10px] font-black text-violet-700 dark:text-violet-300 bg-white/80 dark:bg-slate-900/70 px-2 py-0.5 rounded-full border border-violet-200/60 dark:border-violet-800/60 uppercase tracking-wider">
+                        {t("Publisher Provided", "Publisher Provided")}
+                      </span>
+                      {hasChecksum && (
+                        <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full border border-emerald-200/60 dark:border-emerald-800/60 uppercase tracking-wider">
+                          {t("SHA-256 Checksum Available", "SHA-256 Checksum Available")}
+                        </span>
+                      )}
+                      {displayApp.verifiedDeveloper && (
+                        <span className="text-[10px] font-black text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-full border border-amber-200/60 dark:border-amber-800/60 uppercase tracking-wider">
+                          {t("Verified Developer Profile", "Verified Developer Profile")}
+                        </span>
+                      )}
+                    </div>
+                    <h4 className="text-sm font-extrabold text-slate-950 dark:text-white">
+                      {appStatus === "open"
+                        ? t("Application is registered on your device.", "Application is registered on your device.")
+                        : appStatus === "failed"
+                        ? t("Download unavailable — tap Retry below.", "Download unavailable — tap Retry below.")
+                        : `${t("Android APK v", "Android APK v")}${displayApp.version || "1.0.0"} • ${resolvedMinAndroid}+`}
+                    </h4>
+                    {hasChecksum && (
+                      <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 break-all">
+                        SHA-256: {releaseSha.slice(0, 24)}...
+                      </p>
+                    )}
+                  </div>
 
             {/* Dynamic Play Store style controls */}
              <div className="w-full md:w-auto flex flex-col sm:flex-row items-center gap-3" id="download-actions-dashboard">
@@ -644,18 +679,33 @@ export default function AppDetailsView({
                      </div>
                    )}
 
+                   {appStatus === "failed" && (
+                     <div className="flex flex-col sm:flex-row items-center gap-2 w-full sm:w-auto">
+                       <span className="text-xs font-bold text-rose-600 dark:text-rose-400">
+                         {dlItem?.timeRemaining || "Download failed."}
+                       </span>
+                       <button
+                         onClick={() => handleStartDownload()}
+                         className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                         id="retry-apk-download-btn"
+                       >
+                         <RefreshCw className="h-3.5 w-3.5" /> {t("Retry Download", "Retry Download")}
+                       </button>
+                     </div>
+                   )}
+
                    {(appStatus === "install" || appStatus === "update") && (
                      <div className="flex items-center gap-2 w-full sm:w-auto">
                        <button
                          onClick={() => handleStartDownload()}
-                         className="w-full sm:w-auto px-8 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold shadow-lg shadow-indigo-500/20 transition-all flex items-center justify-center gap-2 active:scale-95"
+                         className="w-full sm:w-auto px-8 py-3 bg-violet-700 hover:bg-violet-800 text-white rounded-xl text-sm font-bold shadow-lg shadow-violet-600/20 transition-all flex items-center justify-center gap-2 active:scale-95 cursor-pointer"
                          id="apk-download-btn"
                        >
-                         <Download className="h-4 w-4" /> {appStatus === "update" ? t("Update APK", "Update APK") : t("Install APK", "Install APK")}
+                         <Download className="h-4 w-4" /> {appStatus === "update" ? t("Update APK", "Update APK") : t("Download APK", "Download APK")}
                        </button>
                        <button
                          onClick={() => handleDirectDownload()}
-                         className="p-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/60 dark:hover:bg-slate-800 rounded-xl text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+                         className="p-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/60 dark:hover:bg-slate-800 rounded-xl text-slate-500 hover:text-violet-700 dark:hover:text-violet-400 transition-colors cursor-pointer"
                          title={t("Direct Download File", "Direct Download File")}
                          id="direct-apk-download-btn"
                        >
@@ -665,6 +715,17 @@ export default function AppDetailsView({
                    )}
              </div>
           </div>
+
+          {/* Transparent Android APK Install Guidance */}
+          <div className="px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 flex items-start gap-2.5" id="android-install-guidance">
+            <Info className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">
+              <strong>Android Installation Guide:</strong> Because this APK is downloaded directly outside Google Play, Android may ask you to allow <em>&ldquo;Install unknown apps&rdquo;</em> for your browser or file manager. Always review requested permissions below before installing.
+            </p>
+          </div>
+              </div>
+            );
+          })()}
 
           {/* Interactive Screen Shots Gallery */}
           <div className="space-y-3" id="screenshot-carousel-gallery">
@@ -942,16 +1003,26 @@ export default function AppDetailsView({
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
                 <span className="text-slate-400">{t("APK Bundle Size", "APK Bundle Size")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right">{pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || "24.5 MB"}</strong>
+                <strong className="text-slate-700 dark:text-slate-300 text-right">{pickNonBlank(displayApp.apkSize, (displayApp as any).apkFileSize, (displayApp as any).fileSize) || t("Not specified", "Not specified")}</strong>
               </div>
               <div className="flex justify-between border-b border-slate-200/40 dark:border-slate-700/40 pb-2">
-                <span className="text-slate-400">{t("License Model", "License Model")}</span>
-                <strong className="text-slate-700 dark:text-slate-300 text-right uppercase">{t("Free open-source", "Free open-source")}</strong>
+                <span className="text-slate-400">{t("Distribution Model", "Distribution Model")}</span>
+                <strong className="text-slate-700 dark:text-slate-300 text-right">
+                  {displayApp.isFree !== false ? t("Free Download", "Free Download") : t("Paid License", "Paid License")}
+                </strong>
               </div>
+              {(displayApp.apkSha256 || displayApp.releaseItems?.find((r) => r.sha256)?.sha256) && (
+                <div className="flex justify-between items-start border-b border-slate-200/40 dark:border-slate-700/40 pb-2 gap-2">
+                  <span className="text-slate-400 shrink-0">SHA-256</span>
+                  <strong className="text-emerald-700 dark:text-emerald-400 text-right font-mono text-[10px] break-all max-w-[68%]">
+                    {displayApp.apkSha256 || displayApp.releaseItems?.find((r) => r.sha256)?.sha256}
+                  </strong>
+                </div>
+              )}
               <div className="flex justify-between pb-1">
                 <span className="text-slate-400">{t("Pricing Tier", "Pricing Tier")}</span>
                 <strong className="text-slate-700 dark:text-slate-300 text-right">
-                  {t("Free download", "Free download")}
+                  {displayApp.isFree !== false ? t("Free", "Free") : `$${displayApp.price || 0}`}
                 </strong>
               </div>
             </div>
@@ -959,16 +1030,22 @@ export default function AppDetailsView({
 
           {/* Contact Developer */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-100 dark:border-slate-800 space-y-3" id="dev-contact-box">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">{t("Developer Contact", "Developer Contact")}</h3>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">{t("Developer Contact & Privacy", "Developer Contact & Privacy")}</h3>
             
             <div className="space-y-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300" id="dev-contacts">
-              <a href={app.websiteLink} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2.5 hover:text-indigo-600 transition-colors" id="dev-web-link">
-                <Globe className="h-4 w-4 text-indigo-500 shrink-0" />
-                <span>{t("Visit Developer Website", "Visit Developer Website")}</span>
+              {displayApp.websiteLink && (
+                <a href={displayApp.websiteLink} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2.5 hover:text-violet-700 dark:hover:text-violet-400 transition-colors" id="dev-web-link">
+                  <Globe className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                  <span>{t("Visit Developer Website", "Visit Developer Website")}</span>
+                </a>
+              )}
+              <a href={`mailto:${displayApp.contactEmail || "tonygists@gmail.com"}`} className="flex items-center gap-2.5 hover:text-violet-700 dark:hover:text-violet-400 transition-colors" id="dev-mail-link">
+                <Mail className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                <span className="truncate">{t("Email Support", "Email Support")} - {displayApp.contactEmail || "tonygists@gmail.com"}</span>
               </a>
-              <a href={`mailto:${app.contactEmail}`} className="flex items-center gap-2.5 hover:text-indigo-600 transition-colors" id="dev-mail-link">
-                <Mail className="h-4 w-4 text-indigo-500 shrink-0" />
-                <span>{t("Email Support", "Email Support")} - {app.contactEmail}</span>
+              <a href={displayApp.privacyPolicy || "/privacy"} target={displayApp.privacyPolicy ? "_blank" : undefined} rel={displayApp.privacyPolicy ? "noopener noreferrer" : undefined} className="flex items-center gap-2.5 hover:text-violet-700 dark:hover:text-violet-400 transition-colors" id="dev-privacy-link">
+                <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>{t("App Privacy Policy", "App Privacy Policy")}</span>
               </a>
             </div>
           </div>
@@ -1290,14 +1367,14 @@ export default function AppDetailsView({
             </p>
 
             <div className="p-2.5 bg-slate-100 dark:bg-slate-800 rounded-xl text-xs font-mono text-slate-700 dark:text-slate-300 truncate select-all">
-              {`${typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://www.tonygists.name.ng"}/app/${(app as any).slug || app.id}`}
+              {`${typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://appstore.tonygists.name.ng"}/app/${(app as any).slug || app.id}`}
             </div>
 
             <div className="flex gap-2 pt-1">
               <button
                 onClick={() => {
                   const shareSlug = (app as any).slug || app.id;
-                  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://www.tonygists.name.ng";
+                  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "https://appstore.tonygists.name.ng";
                   const shareUrl = `${origin}/app/${shareSlug}`;
                   navigator.clipboard.writeText(shareUrl);
                   setShareCopied(true);

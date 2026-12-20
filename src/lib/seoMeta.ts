@@ -210,7 +210,7 @@ export function resolveBestAppImage(
     url: defaultStoreIcon,
     source: "storeDefault",
     mimeType: "image/png",
-    alt: `${appName} - TonyGists App Store`,
+    alt: `${appName} - Tonygists App Store`,
   };
 }
 
@@ -265,13 +265,13 @@ export function buildSeoMetadata(params: {
   const cleanBaseUrl = params.baseUrl.replace(/\/+$/, "").replace(/^http:/i, "https:");
   const reqPath = params.reqPath || "/";
   const query = params.query || {};
-  const siteName = "TonyGists App Store";
+  const siteName = "Tonygists App Store";
 
-  let title = "TonyGists App Store | Download Verified Android APKs";
-  let description = "Discover, download, and manage verified Android APK applications on TonyGists App Store.";
-  let keywords = "TonyGists, Android App Store, APK Download, Free APK, Verified Developers, Android Apps";
+  let title = "Tonygists App Store | Discover and Download Android Apps";
+  let description = "Discover useful Android applications on Tonygists App Store. Explore productivity, education, entertainment, communication, games and digital tools.";
+  let keywords = "Tonygists App Store, Android Apps, APK Download, Android Marketplace, Tonygists Media and Tech Hub, Digital Tools";
   let imageUrl = `${cleanBaseUrl}/android-chrome-512x512.png`;
-  let imageAlt = "TonyGists App Store";
+  let imageAlt = "Tonygists App Store - Discover. Download. Experience.";
   let imageType = "image/png";
   let canonicalUrl = `${cleanBaseUrl}${reqPath === "/" ? "/" : reqPath}`;
   let statusCode = 200;
@@ -295,8 +295,11 @@ export function buildSeoMetadata(params: {
     {
       "@context": "https://schema.org",
       "@type": "Organization",
-      "name": "TonyGists",
+      "name": "Tonygists Media and Tech Hub",
       "url": `${cleanBaseUrl}/`,
+      "sameAs": ["https://www.tonygists.name.ng"],
+      "email": "tonygists@gmail.com",
+      "telephone": "+234 705 801 6223",
       "logo": `${cleanBaseUrl}/android-chrome-512x512.png`,
     },
   ];
@@ -312,24 +315,24 @@ export function buildSeoMetadata(params: {
     if (app) {
       foundApp = true;
       const appSlugOrId = String(app.slug || app.id || extracted.identifier).trim();
-      title = `${app.name} - Download Android APK | TonyGists App Store`;
+      title = `${app.name} - Download Android APK | Tonygists App Store`;
       const rawDesc = String(
         app.shortDescription ||
           app.short_description ||
           app.description ||
           app.fullDescription ||
           app.longDescription ||
-          `Download ${app.name} on TonyGists App Store. Verified safe APK download, latest updates, and developer details.`
+          `Discover and download ${app.name} on Tonygists App Store.`
       );
       description = rawDesc.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
       if (description.length > 240) {
         description = description.substring(0, 237) + "...";
       }
-      keywords = `${app.name}, ${app.category || "App"}, ${app.developer || "TonyGists"}, download ${app.name} apk, android app, TonyGists`;
+      keywords = `${app.name}, ${app.category || "Android App"}, ${app.developer || "Tonygists"}, download ${app.name} apk, Tonygists App Store`;
 
       const resolvedImg = resolveBestAppImage(app, cleanBaseUrl, "preview", params.r2PublicUrl);
       imageUrl = resolvedImg.url;
-      imageAlt = resolvedImg.alt || `${app.name} - TonyGists App Store`;
+      imageAlt = resolvedImg.alt || `${app.name} - Tonygists App Store`;
       imageType = resolvedImg.mimeType;
 
       if (extracted.routePrefix === "query") {
@@ -338,7 +341,7 @@ export function buildSeoMetadata(params: {
         canonicalUrl = `${cleanBaseUrl}/${extracted.routePrefix}/${encodeURIComponent(appSlugOrId)}`;
       }
 
-      jsonLdSchemas.push({
+      const appSchema: Record<string, any> = {
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": app.name,
@@ -355,20 +358,25 @@ export function buildSeoMetadata(params: {
           "priceCurrency": app.priceCurrency || "USD",
           "availability": "https://schema.org/InStock",
         },
-        "aggregateRating": {
-          "@type": "AggregateRating",
-          "ratingValue": String(app.averageRating || 4.8),
-          "reviewCount": String(app.reviewsCount || 15),
-          "bestRating": "5",
-          "worstRating": "1",
-        },
-        "fileSize": app.apkSize || "15 MB",
         "softwareVersion": app.version || "1.0.0",
         "author": {
           "@type": "Organization",
-          "name": app.developer || "TonyGists",
+          "name": app.developer || "Tonygists",
         },
-      });
+      };
+      if (app.apkSize) {
+        appSchema["fileSize"] = app.apkSize;
+      }
+      if (Number(app.reviewsCount) > 0 && Number(app.averageRating) > 0) {
+        appSchema["aggregateRating"] = {
+          "@type": "AggregateRating",
+          "ratingValue": String(app.averageRating),
+          "reviewCount": String(app.reviewsCount),
+          "bestRating": "5",
+          "worstRating": "1",
+        };
+      }
+      jsonLdSchemas.push(appSchema);
 
       jsonLdSchemas.push({
         "@context": "https://schema.org",
@@ -385,31 +393,49 @@ export function buildSeoMetadata(params: {
         ],
       });
     } else {
-      title = "App Not Found - TonyGists App Store";
-      description = "The requested application could not be found or is no longer available on TonyGists App Store.";
-      keywords = "app not found, TonyGists App Store";
+      title = "App Not Found - Tonygists App Store";
+      description = "The requested application could not be found or is no longer available on Tonygists App Store.";
+      keywords = "app not found, Tonygists App Store";
       canonicalUrl =
         extracted.routePrefix === "query"
           ? `${cleanBaseUrl}/?app=${encodeURIComponent(extracted.identifier)}`
           : `${cleanBaseUrl}/${extracted.routePrefix}/${encodeURIComponent(extracted.identifier)}`;
     }
   } else if (q) {
-    title = `${q} Apps & APK Downloads | TonyGists App Store`;
-    description = `Search and download verified ${q} Android APK applications on TonyGists App Store.`;
+    title = `${q} Apps & APK Downloads | Tonygists App Store`;
+    description = `Search and download ${q} Android applications on Tonygists App Store.`;
     canonicalUrl = `${cleanBaseUrl}/search?q=${encodeURIComponent(q)}`;
   } else if (reqPath.startsWith("/category/")) {
     const cat = decodeURIComponent(reqPath.replace(/^\/category\//, "").replace(/\/+$/, "")).toUpperCase();
-    title = `${cat} Android Apps & APK Downloads | TonyGists App Store`;
-    description = `Explore verified ${cat} Android apps and games on TonyGists App Store.`;
+    title = `${cat} Android Apps & APK Downloads | Tonygists App Store`;
+    description = `Explore ${cat} Android applications and digital tools on Tonygists App Store.`;
+  } else if (reqPath === "/about") {
+    title = "About Us | Tonygists App Store";
+    description = "Learn about Tonygists App Store by Tonygists Media and Tech Hub — our mission, vision, and core values.";
+  } else if (reqPath === "/contact") {
+    title = "Contact & Support | Tonygists App Store";
+    description = "Get in touch with Tonygists App Store support at tonygists@gmail.com or +234 705 801 6223.";
+  } else if (reqPath === "/faq") {
+    title = "Frequently Asked Questions | Tonygists App Store";
+    description = "Answers to common questions about downloading and installing Android APKs from Tonygists App Store.";
+  } else if (
+    reqPath === "/policies" ||
+    reqPath === "/download-policy" ||
+    reqPath === "/submission-policy" ||
+    reqPath === "/security-policy" ||
+    reqPath === "/refund-policy"
+  ) {
+    title = "Platform Policies & Safety Standards | Tonygists App Store";
+    description = "Read our Download Policy, Application Submission Policy, Security Policy, and Refund Policy.";
   } else if (reqPath === "/sitemap" || reqPath === "/site-directory" || reqPath === "/seo-directory") {
-    title = "HTML Sitemap - All Apps & APK Downloads | TonyGists App Store";
-    description = "Directory index of verified Android APK applications and categories on TonyGists App Store.";
+    title = "Site Directory | Tonygists App Store";
+    description = "Directory index of Android applications and categories on Tonygists App Store.";
   } else if (reqPath === "/terms") {
-    title = "Terms of Service | TonyGists App Store";
-    description = "Review the terms of service, developer distribution rules, and software licenses for TonyGists App Store.";
+    title = "Terms of Service | Tonygists App Store";
+    description = "Review the terms of service, distribution rules, and software licenses for Tonygists App Store.";
   } else if (reqPath === "/privacy" || reqPath === "/gdpr" || reqPath === "/gdpr-privacy-policy") {
-    title = "Privacy Policy | TonyGists App Store";
-    description = "Learn how TonyGists App Store protects your personal data, transaction security, and device privacy.";
+    title = "Privacy Policy | Tonygists App Store";
+    description = "Learn how Tonygists App Store protects your personal information and device privacy.";
   }
 
   const appStamp = params.app

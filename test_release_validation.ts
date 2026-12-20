@@ -2734,6 +2734,66 @@ async function runTests() {
   assert(widgetScriptText.includes("__TG_PARENT_HOST__"), "Widget script must support srcDoc parent host propagation");
   console.log("  ✓ Smart Countdown Manager (widget, homepage reflection, RBAC, CRUD, schedule, domains, ETag, SSR) verified.");
 
+  // Test 23: Official Branding, Documentation Cleanup, 12 Categories & Public Pages Verification
+  console.log("\n[Test 23] Branding, Documentation Cleanup, Categories & Public Pages Verification:");
+  const readmeContent = fs.readFileSync(path.join(process.cwd(), "README.md"), "utf8");
+  assert(readmeContent.includes("Tonygists App Store"), "README.md must describe Tonygists App Store");
+  assert(!/AI Studio|Google AI Studio|GitHub/i.test(readmeContent), "README.md must not contain dev/deployment write-ups referencing AI Studio or GitHub");
+
+  for (const deletedDoc of ["CLOUDFLARE_MIGRATION.md", "BILLING_OPTIMIZATION.md", "PATCH_NOTES_DISAPPEARING_APPS.md", "PATCH-NOTES.txt"]) {
+    assert(!fs.existsSync(path.join(process.cwd(), deletedDoc)), `Unnecessary dev doc ${deletedDoc} must be removed`);
+  }
+
+  const indexHtmlContent = fs.readFileSync(path.join(process.cwd(), "index.html"), "utf8");
+  assert(
+    indexHtmlContent.includes("Tonygists App Store | Discover and Download Android Apps"),
+    "index.html must contain the official homepage SEO title"
+  );
+  assert(
+    indexHtmlContent.includes("Discover useful Android applications on Tonygists App Store."),
+    "index.html must contain the official homepage SEO description"
+  );
+
+  const { AppCategory, normalizeStoreCategory } = await import("./src/types");
+  const allCats = Object.values(AppCategory);
+  assert.equal(allCats.length, 12, "Marketplace must define the 12 official categories");
+  assert.equal(normalizeStoreCategory("Utilities"), AppCategory.UTILITIES);
+  assert.equal(normalizeStoreCategory("Tools"), AppCategory.UTILITIES);
+  assert.equal(normalizeStoreCategory("Finance"), AppCategory.FINANCE);
+  assert.equal(normalizeStoreCategory("Education"), AppCategory.EDUCATION);
+  assert.equal(normalizeStoreCategory("Social & Communication"), AppCategory.SOCIAL);
+  assert.equal(normalizeStoreCategory("Photography"), AppCategory.PHOTOGRAPHY);
+
+  {
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { AboutPageView, PoliciesPageView, ContactPageView, FaqPageView, STORE_FAQ_ITEMS } = await import("./src/components/PublicInfoPages");
+
+    const aboutHtml = renderToString(React.createElement(AboutPageView, { onBack: () => {}, onNavigate: () => {} }));
+    assert(aboutHtml.includes("Tonygists Media and Tech Hub"), "About page must display official operator");
+    assert(aboutHtml.includes("Accessibility"), "About page must display core values");
+
+    const policiesHtml = renderToString(React.createElement(PoliciesPageView, { initialSection: "security", onBack: () => {}, onNavigate: () => {} }));
+    assert(policiesHtml.includes("Security Policy"), "Policies page must render Security Policy");
+
+    const contactHtml = renderToString(React.createElement(ContactPageView, { onBack: () => {}, onNavigate: () => {} }));
+    assert(contactHtml.includes("tonygists@gmail.com"), "Contact page must display support email");
+    assert(contactHtml.includes("+234 705 801 6223"), "Contact page must display support phone");
+
+    const faqHtml = renderToString(React.createElement(FaqPageView, { onBack: () => {}, onNavigate: () => {} }));
+    assert(faqHtml.includes("Frequently Asked Questions"), "FAQ page must render FAQ heading");
+    assert(faqHtml.includes("Why does Android show a warning for apps outside Google Play?"), "FAQ page must render Android warning question");
+    assert(STORE_FAQ_ITEMS.some((item) => item.a.includes("Install unknown apps")), "FAQ items must include transparent Android installation guidance");
+  }
+
+  for (const infoRoute of ["/about", "/contact", "/faq", "/policies", "/download-policy", "/security-policy"]) {
+    const infoRes = await worker.fetch(new Request(`https://appstore.tonygists.name.ng${infoRoute}`), seoEnv);
+    assert.equal(infoRes.status, 200, `SSR route ${infoRoute} must return HTTP 200`);
+    const infoHtml = await infoRes.text();
+    assert(infoHtml.includes("Tonygists App Store"), `SSR route ${infoRoute} must include Tonygists App Store metadata`);
+  }
+  console.log("  ✓ Official branding, clean README, 12 normalized categories, public info pages SSR, and SEO routes verified.");
+
   realSqlite.close();
 
   console.log("\n==========================================");

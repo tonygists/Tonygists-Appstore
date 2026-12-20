@@ -54,7 +54,7 @@ interface DownloadContextType {
   closeInstaller: () => void;
   installAppDirectly: (appId: string) => void;
   uninstallApp: (appId: string) => void;
-  getAppStatus: (app: AppDetails) => "install" | "update" | "open" | "downloading" | "paused" | "installing" | "completed";
+  getAppStatus: (app: AppDetails) => "install" | "update" | "open" | "downloading" | "paused" | "verifying" | "installing" | "completed" | "failed";
   verifyAppInstallation: (app: AppDetails) => DeviceCheckResult;
   launchInstalledApp: (app: AppDetails) => LaunchResult;
   refreshAppState: (appId?: string) => void;
@@ -122,7 +122,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   // Helper to determine active status of an app in the store
-  const getAppStatus = (app: AppDetails): "install" | "update" | "open" | "downloading" | "paused" | "verifying" | "installing" | "completed" => {
+  const getAppStatus = (app: AppDetails): "install" | "update" | "open" | "downloading" | "paused" | "verifying" | "installing" | "completed" | "failed" => {
     const dlItem = downloads[app.id];
     if (dlItem) {
       if (dlItem.status === "downloading") return "downloading";
@@ -130,6 +130,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (dlItem.status === "verifying") return "verifying";
       if (dlItem.status === "installing") return "installing";
       if (dlItem.status === "completed") return "completed";
+      if (dlItem.status === "failed") return "failed";
     }
 
     const checkRes = verifyDeviceInstallation(app, installedApps);
@@ -237,7 +238,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const isExt = isExternalApk(app);
     if (blockedReason && !isExt) {
       updateStatus(appId, {
-        status: "error",
+        status: "failed",
         progress: 0,
         speed: "Unavailable",
         timeRemaining: blockedReason,
@@ -274,25 +275,25 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       try { document.body.removeChild(nativeLink); } catch {}
     }, 1500);
 
-    // 4. Update UI download progress state seamlessly (Play Store style: Downloading -> Verifying -> Installing)
+    // 4. Update UI download progress state cleanly
     updateStatus(appId, {
       status: "downloading",
       downloadedBytes: 1024 * 512,
-      speed: "4.2 MB/s",
-      timeRemaining: "4s remaining",
+      speed: "Downloading APK",
+      timeRemaining: "Transferring package...",
       progress: 35,
     });
 
     setTimeout(() => {
-      updateStatus(appId, { progress: 85, speed: "6.8 MB/s", timeRemaining: "1s remaining" });
+      updateStatus(appId, { progress: 85, speed: "Finalizing", timeRemaining: "Preparing package..." });
     }, 450);
 
     setTimeout(() => {
       updateStatus(appId, {
         status: "verifying",
         progress: 100,
-        speed: "SHA-256 Check",
-        timeRemaining: "Verifying signature...",
+        speed: app.apkSha256 ? "SHA-256 Metadata" : "Package Check",
+        timeRemaining: app.apkSha256 ? "Checking release metadata..." : "Preparing installer...",
       });
     }, 850);
 
@@ -300,7 +301,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       updateStatus(appId, {
         status: "installing",
         progress: 100,
-        speed: "PackageInstaller",
+        speed: "Installer Ready",
         timeRemaining: "Ready to install",
       });
       launchInstaller(appId);
@@ -347,8 +348,9 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       progress: 0,
       downloadedBytes: 0,
       totalBytes: 0,
-      speed: "0 KB/s",
-      timeRemaining: "Estimating...",
+      speed: "Connecting...",
+      timeRemaining: "Preparing download...",
+      checksum: app.apkSha256 || app.releaseItems?.[0]?.sha256 || undefined,
     };
 
     setDownloads((prev) => ({
