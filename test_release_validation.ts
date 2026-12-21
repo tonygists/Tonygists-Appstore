@@ -2794,6 +2794,72 @@ async function runTests() {
   }
   console.log("  ✓ Official branding, clean README, 12 normalized categories, public info pages SSR, and SEO routes verified.");
 
+  // Test 24: Dynamic Greeting, Date, Live Clock & Timezone Verification
+  console.log("\n[Test 24] Dynamic Greeting, Date, Live Clock & Timezone Verification:");
+  {
+    const {
+      default: GreetingClockCard,
+      getGreetingForHour,
+      extractFirstName,
+      formatFullDate,
+      formatLiveClock,
+      formatUtcOffset,
+      getTimezoneLabel,
+    } = await import("./src/components/GreetingClockCard");
+
+    // Greeting boundaries (12:00 AM - 11:59 AM, 12:00 PM - 4:59 PM, 5:00 PM - 11:59 PM)
+    assert.equal(getGreetingForHour(0), "Good Morning");
+    assert.equal(getGreetingForHour(7), "Good Morning");
+    assert.equal(getGreetingForHour(11), "Good Morning");
+    assert.equal(getGreetingForHour(12), "Good Afternoon");
+    assert.equal(getGreetingForHour(16), "Good Afternoon");
+    assert.equal(getGreetingForHour(17), "Good Evening");
+    assert.equal(getGreetingForHour(23), "Good Evening");
+
+    // First name extraction
+    assert.equal(extractFirstName({ displayName: "Tony GISTS Tv" }), "Tony");
+    assert.equal(extractFirstName({ displayName: "  sarah okonkwo " }), "Sarah");
+    assert.equal(extractFirstName({ displayName: "User" }), "");
+    assert.equal(extractFirstName({ displayName: "   " }), "");
+    assert.equal(extractFirstName(null), "");
+
+    // Sample UTC instant that equals Monday, December 21, 2026 7:35:46 AM in Africa/Lagos (UTC+1)
+    const sampleInstant = new Date("2026-12-21T06:35:46.000Z");
+    assert.equal(formatFullDate(sampleInstant, "Africa/Lagos"), "Monday, December 21, 2026");
+    assert.equal(formatLiveClock(sampleInstant, "Africa/Lagos"), "7:35:46 AM");
+    assert.equal(getTimezoneLabel(sampleInstant, "Africa/Lagos"), "WAT (UTC+1)");
+
+    // Other international timezones
+    assert.equal(formatUtcOffset(0), "UTC+0");
+    assert.equal(formatUtcOffset(60), "UTC+1");
+    assert.equal(formatUtcOffset(-480), "UTC-8");
+    assert.equal(formatUtcOffset(330), "UTC+5:30");
+    assert.equal(getTimezoneLabel(sampleInstant, "Asia/Kolkata"), "IST (UTC+5:30)");
+    assert(getTimezoneLabel(sampleInstant, "America/New_York").includes("UTC-5"), "US Eastern winter must show UTC-5");
+    assert(getTimezoneLabel(sampleInstant, "America/Los_Angeles").includes("UTC-8"), "US Pacific winter must show UTC-8");
+
+    // SSR rendering check with and without user name
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const withNameHtml = renderToString(
+      React.createElement(GreetingClockCard, { userProfile: { displayName: "Tony GISTS Tv", email: "tony@example.com" } })
+    );
+    assert(withNameHtml.includes("Tony"), "GreetingClockCard must render authenticated user's first name");
+    assert(withNameHtml.includes("greeting-clock-time"), "GreetingClockCard must render live clock element");
+    assert(withNameHtml.includes("greeting-timezone"), "GreetingClockCard must render timezone element");
+
+    const anonHtml = renderToString(React.createElement(GreetingClockCard, { userProfile: null }));
+    assert(/Good (Morning|Afternoon|Evening)/.test(anonHtml), "Anonymous GreetingClockCard must render default greeting");
+    assert(!anonHtml.includes("Good Morning, <"), "Must not render dangling comma when name is absent");
+
+    // Ensure LandingPage and AdminPanel reference GreetingClockCard
+    const landingSrc = fs.readFileSync(path.join(process.cwd(), "src", "components", "LandingPage.tsx"), "utf8");
+    const adminSrc = fs.readFileSync(path.join(process.cwd(), "src", "components", "AdminPanel.tsx"), "utf8");
+    assert(landingSrc.includes("<GreetingClockCard"), "Homepage must render GreetingClockCard");
+    assert(adminSrc.includes("<GreetingClockCard"), "Admin dashboard must render GreetingClockCard");
+  }
+  console.log("  ✓ Greeting boundaries, first-name extraction, full date, live clock, global timezones (incl. WAT UTC+1), and SSR verified.");
+
   realSqlite.close();
 
   console.log("\n==========================================");

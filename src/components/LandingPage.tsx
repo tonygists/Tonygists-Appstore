@@ -30,6 +30,7 @@ import AppIcon from "./AppIcon";
 import { useDownload } from "../context/DownloadContext";
 import { safeTrim } from "../lib/safeTrim";
 import StoreHomepageCountdown from "./StoreHomepageCountdown";
+import GreetingClockCard from "./GreetingClockCard";
 import { STORE_FAQ_ITEMS } from "./PublicInfoPages";
 import { useTranslation } from "react-i18next";
 
@@ -223,7 +224,10 @@ export default function LandingPage({
   };
 
   return (
-    <div className="space-y-10 animate-fade-in" id="landing-page-root">
+    <div className="space-y-6 sm:space-y-8 animate-fade-in" id="landing-page-root">
+      {searchQuery === "" && selectedCategory === "All" && (
+        <GreetingClockCard userProfile={userProfile} />
+      )}
       {renderHtmlBlocks?.("homepage")}
       {searchQuery === "" && selectedCategory === "All" && (
         <StoreHomepageCountdown disabled={hasCustomHomepageCountdown} />

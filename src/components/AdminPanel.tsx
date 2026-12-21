@@ -132,6 +132,7 @@ import { uploadFileDirectToR2, R2UploadProgress } from "../lib/r2Uploader";
 import AnalyticsDashboard from "./AnalyticsDashboard";
 import FraudReportModals from "./FraudReportModals";
 import CountdownManager from "./CountdownManager";
+import GreetingClockCard from "./GreetingClockCard";
 import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
@@ -4284,6 +4285,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           {/* DASHBOARD TAB */}
           {activeTab === "dashboard" && tabVisibility["dashboard"] && (
             <div className="space-y-6" id="admin-dashboard-view">
+              <GreetingClockCard
+                userProfile={currentUserProfile || (userEmail ? { displayName: "", email: userEmail } : null)}
+              />
               {/* Bento Stats */}
               <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4" id="stats-bento">
                 <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-100 dark:border-slate-800 flex flex-col justify-between min-h-[110px]">
