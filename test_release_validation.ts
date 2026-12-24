@@ -272,7 +272,7 @@ async function runTests() {
         },
         async first() {
           if (sql.includes("SELECT 1 as ok")) return { ok: 1 };
-          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 14 };
+          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 15 };
           if (sql.includes("FROM users WHERE id = ?")) return memUsers.get(bound[0]) || null;
           if (sql.includes("FROM fraud_reports WHERE id = ?")) return memReports.get(bound[0]) || null;
           return null;
@@ -287,7 +287,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups"
               ].map((name) => ({ name })),
             };
           }
@@ -535,7 +535,7 @@ async function runTests() {
         },
         async first() {
           if (sql.includes("SELECT 1 as ok")) return { ok: 1 };
-          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 14 };
+          if (sql.includes("MAX(version) as ver FROM schema_migrations")) return { ver: 15 };
           if (sql.includes("SELECT id, role FROM users")) {
             const matches = Array.from(rbacUsers.values()).filter(
               (u) => !u.role || !["user", "developer", "admin", "super_admin"].includes(String(u.role).toLowerCase())
@@ -580,7 +580,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups"
               ].map((name) => ({ name })),
             };
           }
@@ -869,6 +869,9 @@ async function runTests() {
     "src/components/AnalyticsDashboard.tsx",
     "src/components/ReviewSection.tsx",
     "src/components/FraudReportModals.tsx",
+    "src/components/PopupManagement.tsx",
+    "src/components/PublicWebsitePopup.tsx",
+    "src/components/PromoPopupModalCard.tsx",
   ];
   for (const relFile of clientFilesToCheck) {
     const content = fs.readFileSync(path.resolve(relFile), "utf-8");
@@ -944,6 +947,8 @@ async function runTests() {
       "reviews",
       "about-settings",
       "play-store",
+      "countdowns",
+      "popups",
       "html-code",
       "r2-settings",
     ] as const;
@@ -2859,6 +2864,287 @@ async function runTests() {
     assert(adminSrc.includes("<GreetingClockCard"), "Admin dashboard must render GreetingClockCard");
   }
   console.log("  ✓ Greeting boundaries, first-name extraction, full date, live clock, global timezones (incl. WAT UTC+1), and SSR verified.");
+
+  // Test 25: Dynamic Website Popup Management (Schema, RBAC, XSS, Create/Draft/Publish/Edit/Schedule/Expire/Disable/Delete, ETag & SSR)
+  console.log("\n[Test 25] Dynamic Website Popup Management End-to-End Verification:");
+  {
+    const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
+    assert.equal(SCHEMA_VERSION, 15, "D1 SCHEMA_VERSION must be 15 after adding website_popups");
+    assert(REQUIRED_TABLES.includes("website_popups"), "REQUIRED_TABLES must include website_popups");
+
+    // Verify website_popups table exists in realSqlite
+    const popTableExists: any = realSqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='website_popups'")
+      .get();
+    assert(popTableExists?.name === "website_popups", "website_popups table must be created in D1/SQLite");
+
+    // 25a. Auth & RBAC enforcement
+    const anonPopRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/popups", { method: "GET" }),
+      mfaEnv
+    );
+    assert.equal(anonPopRes.status, 401, "Anonymous caller must receive 401 on /api/admin/popups");
+
+    const regPopRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/popups", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${cdRegularId}` },
+      }),
+      mfaEnv
+    );
+    assert.equal(regPopRes.status, 403, "Standard user must receive 403 on /api/admin/popups");
+
+    // 25b. Reject unsafe javascript: CTA destination
+    const unsafeDestRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/popups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({
+          title: "Unsafe Popup",
+          headline: "Malicious CTA",
+          buttonText: "Click",
+          buttonActionType: "website",
+          buttonDestination: "javascript:alert(1)",
+        }),
+      }),
+      mfaEnv
+    );
+    assert.equal(unsafeDestRes.status, 400, "javascript: CTA destination must be rejected with HTTP 400");
+
+    // 25c. Create draft popup -> hidden from public endpoint
+    const draftCreateRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/popups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({
+          title: "Holiday Special Offer",
+          businessName: "Tonygists App Store",
+          headline: "Get Early Access to Holiday Releases",
+          description: "Save big on featured premium apps this season.",
+          buttonText: "Shop Deals",
+          buttonActionType: "website",
+          buttonDestination: "https://appstore.tonygists.name.ng",
+          popupStatus: "draft",
+          displayDelay: 3,
+          displayFrequency: "once_per_session",
+          backgroundColor: "#ffffff",
+          buttonColor: "#4f46e5",
+          buttonTextColor: "#ffffff",
+          textColor: "#0f172a",
+          borderRadius: 24,
+          popupWidth: 560,
+          popupMaxHeight: 90,
+        }),
+      }),
+      mfaEnv
+    );
+    assert.equal(draftCreateRes.status, 201, "Admin must create draft popup");
+    const draftJson: any = await draftCreateRes.json();
+    const popupId = draftJson.popup.id;
+    assert.equal(draftJson.popup.popupStatus, "draft");
+    assert.equal(draftJson.popup.effectiveStatus, "draft");
+
+    const publicDraftCheck = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/popups/public/active"),
+      mfaEnv
+    );
+    assert.equal(publicDraftCheck.status, 200);
+    const publicDraftJson: any = await publicDraftCheck.json();
+    assert.equal(publicDraftJson.popup, null, "Draft popup must not appear on /api/popups/public/active");
+
+    // 25d. Publish popup -> immediately appears on public endpoint with ETag & Cache-Control: no-store
+    const publishRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}/publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    );
+    assert.equal(publishRes.status, 200, "Admin must publish popup");
+    const pubJson: any = await publishRes.json();
+    assert.equal(pubJson.popup.popupStatus, "published");
+    assert.equal(pubJson.popup.effectiveStatus, "published");
+
+    const publicLiveRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/popups/public/active"),
+      mfaEnv
+    );
+    assert.equal(publicLiveRes.status, 200);
+    assert(
+      (publicLiveRes.headers.get("cache-control") || "").includes("no-store"),
+      "Public popup active endpoint must disable browser caching (no-store)"
+    );
+    const etag = publicLiveRes.headers.get("etag") || "";
+    assert(etag.startsWith('"tgpop-'), "Public popup active endpoint must emit ETag");
+    const livePayload: any = await publicLiveRes.json();
+    assert.equal(livePayload.popup?.id, popupId);
+    assert.equal(livePayload.popup?.headline, "Get Early Access to Holiday Releases");
+
+    const notModRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/popups/public/active", {
+        headers: { "If-None-Match": etag },
+      }),
+      mfaEnv
+    );
+    assert.equal(notModRes.status, 304, "Matching ETag must return HTTP 304 Not Modified");
+
+    // 25e. Edit popup -> Phone CTA & updated copy reflect immediately on public endpoint
+    const editRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({
+          headline: "Call Tonygists Support Line Now",
+          buttonText: "Call Sales",
+          buttonActionType: "phone",
+          buttonDestination: "+234 705 801 6223",
+          displayFrequency: "once_per_visitor",
+        }),
+      }),
+      mfaEnv
+    );
+    assert.equal(editRes.status, 200);
+    const editedJson: any = await editRes.json();
+    assert.equal(editedJson.popup.buttonActionType, "phone");
+    assert.equal(editedJson.popup.buttonDestination, "+2347058016223");
+    assert.equal(editedJson.popup.version, 3);
+
+    const liveAfterEdit: any = await (
+      await worker.fetch(new Request("https://appstore.tonygists.name.ng/api/popups/public/active"), mfaEnv)
+    ).json();
+    assert.equal(liveAfterEdit.popup?.headline, "Call Tonygists Support Line Now");
+    assert.equal(liveAfterEdit.popup?.buttonDestination, "+2347058016223");
+
+    // 25f. Future startDate -> scheduled (hidden publicly); past endDate -> expired (hidden publicly)
+    const futureStart = new Date(Date.now() + 3600_000).toISOString();
+    const schedFutureRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({ startDate: futureStart, endDate: null }),
+      }),
+      mfaEnv
+    );
+    assert.equal(schedFutureRes.status, 200);
+    assert.equal(((await schedFutureRes.json()) as any).popup.effectiveStatus, "scheduled");
+    const pubWhenScheduled: any = await (
+      await worker.fetch(new Request("https://appstore.tonygists.name.ng/api/popups/public/active"), mfaEnv)
+    ).json();
+    assert.equal(pubWhenScheduled.popup, null, "Scheduled future popup must not display before startDate");
+
+    const pastStart = new Date(Date.now() - 7200_000).toISOString();
+    const pastEnd = new Date(Date.now() - 3600_000).toISOString();
+    const expiredRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({ startDate: pastStart, endDate: pastEnd }),
+      }),
+      mfaEnv
+    );
+    assert.equal(expiredRes.status, 200);
+    assert.equal(((await expiredRes.json()) as any).popup.effectiveStatus, "expired");
+    const pubWhenExpired: any = await (
+      await worker.fetch(new Request("https://appstore.tonygists.name.ng/api/popups/public/active"), mfaEnv)
+    ).json();
+    assert.equal(pubWhenExpired.popup, null, "Expired popup must not display after endDate");
+
+    // Reset schedule so popup goes live again, then Duplicate -> Disable -> Delete
+    await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({ startDate: null, endDate: null }),
+      }),
+      mfaEnv
+    );
+
+    const dupRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}/duplicate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    );
+    assert.equal(dupRes.status, 201);
+    const dupId = ((await dupRes.json()) as any).popup.id;
+
+    const disableRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}/disable`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${mfaUserId}` },
+        body: JSON.stringify({}),
+      }),
+      mfaEnv
+    );
+    assert.equal(disableRes.status, 200);
+    const pubAfterDisable: any = await (
+      await worker.fetch(new Request("https://appstore.tonygists.name.ng/api/popups/public/active"), mfaEnv)
+    ).json();
+    assert.equal(pubAfterDisable.popup, null, "Disabled popup must disappear immediately from public endpoint");
+
+    const del1 = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${popupId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${mfaUserId}` },
+      }),
+      mfaEnv
+    );
+    const del2 = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/popups/${dupId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${mfaUserId}` },
+      }),
+      mfaEnv
+    );
+    assert.equal(del1.status, 200);
+    assert.equal(del2.status, 200);
+
+    // 25g. SSR & Routing verification
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { default: PopupManagement } = await import("./src/components/PopupManagement");
+    const { PublicWebsitePopup } = await import("./src/components/PublicWebsitePopup");
+    const { PromoPopupModalCard } = await import("./src/components/PromoPopupModalCard");
+    const { DEFAULT_POPUP_DRAFT } = await import("./src/lib/popupConfig");
+
+    const mgmtHtml = renderToString(React.createElement(PopupManagement, {}));
+    assert(mgmtHtml.includes("Popup Management"), "PopupManagement SSR must render Popup Management heading");
+    assert(mgmtHtml.includes("Create Popup"), "PopupManagement SSR must render Create Popup button");
+
+    const cardHtml = renderToString(
+      React.createElement(PromoPopupModalCard, {
+        popup: {
+          ...DEFAULT_POPUP_DRAFT,
+          id: "ssr_preview",
+          createdAt: nowCdIso,
+          updatedAt: nowCdIso,
+          version: 1,
+        },
+        isOpen: true,
+        isPreview: true,
+        onClose: () => {},
+      })
+    );
+    assert(cardHtml.includes("Unlock Premium Android Apps"), "PromoPopupModalCard must render headline");
+    assert(cardHtml.includes(DEFAULT_POPUP_DRAFT.buttonText), "PromoPopupModalCard must render CTA text");
+
+    const pubCompHtml = renderToString(React.createElement(PublicWebsitePopup, { disabled: true }));
+    assert.equal(pubCompHtml, "", "Disabled PublicWebsitePopup must render empty string");
+
+    const adminPopupsRouteRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/admin/popups"),
+      seoEnv
+    );
+    assert.equal(adminPopupsRouteRes.status, 200, "Worker SPA fallback must serve /admin/popups");
+
+    const appSrc = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
+    assert(appSrc.includes("/admin/popups"), "App.tsx must register /admin/popups route");
+    assert(appSrc.includes("<PublicWebsitePopup"), "App.tsx must mount PublicWebsitePopup");
+  }
+  console.log("  ✓ Website Popup Management schema, RBAC, XSS validation, lifecycle, schedule, ETag caching, and SSR verified.");
 
   realSqlite.close();
 

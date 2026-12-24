@@ -836,3 +836,53 @@ export interface CountdownEvent {
   version: number;
 }
 
+export type PopupActionType = "website" | "email" | "phone";
+
+export type PopupStatus = "published" | "draft" | "disabled";
+
+export type PopupEffectiveStatus = PopupStatus | "expired" | "scheduled";
+
+export type PopupDisplayFrequency = "once_per_session" | "once_per_visitor" | "every_visit";
+
+export interface WebsitePopup {
+  id: string;
+  title: string;
+  businessName: string;
+  headline: string;
+  description: string;
+  bannerImage: string;
+  bannerImageKey?: string;
+  logo: string;
+  logoKey?: string;
+  buttonText: string;
+  buttonActionType: PopupActionType;
+  buttonDestination: string;
+  emailSubject: string;
+  popupStatus: PopupStatus;
+  effectiveStatus?: PopupEffectiveStatus;
+  displayDelay: number; // seconds
+  displayFrequency: PopupDisplayFrequency;
+  startDate?: string | null;
+  endDate?: string | null;
+  backgroundColor: string;
+  buttonColor: string;
+  buttonTextColor: string;
+  textColor: string;
+  fontFamily: string;
+  borderRadius: number;
+  popupWidth: number;
+  popupMaxHeight: number;
+  overlayOpacity: number;
+  showBusinessHeader: boolean;
+  openInNewTab: boolean;
+  closeOnBackdrop: boolean;
+  closeOnEscape: boolean;
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  publishedAt?: string | null;
+  version: number;
+}
+
+

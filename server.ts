@@ -119,6 +119,13 @@ import {
   type CountdownStorageAdapter,
 } from "./src/lib/countdownService";
 import { buildCountdownWidgetScript } from "./src/lib/countdownWidgetScript";
+import {
+  handlePopupAdminApi,
+  handlePopupPublicApi,
+  canCallerManagePopups,
+  type PopupDbRow,
+  type PopupStorageAdapter,
+} from "./src/lib/popupService";
 
 const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
   ALL_PERMISSIONS.flatMap((p) => [
@@ -541,6 +548,47 @@ try {
     CREATE INDEX IF NOT EXISTS idx_countdown_events_published ON countdown_events(published, is_active);
     CREATE INDEX IF NOT EXISTS idx_countdown_events_default ON countdown_events(is_default);
     CREATE INDEX IF NOT EXISTS idx_countdown_events_target_date ON countdown_events(target_date);
+    CREATE TABLE IF NOT EXISTS website_popups (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      business_name TEXT DEFAULT 'Tonygists App Store',
+      headline TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      banner_image TEXT DEFAULT '',
+      banner_image_key TEXT DEFAULT '',
+      logo TEXT DEFAULT '',
+      logo_key TEXT DEFAULT '',
+      button_text TEXT NOT NULL DEFAULT 'Learn More',
+      button_action_type TEXT NOT NULL DEFAULT 'website',
+      button_destination TEXT NOT NULL DEFAULT '',
+      email_subject TEXT DEFAULT '',
+      popup_status TEXT NOT NULL DEFAULT 'draft',
+      display_delay INTEGER NOT NULL DEFAULT 3,
+      display_frequency TEXT NOT NULL DEFAULT 'once_per_visitor',
+      start_date TEXT,
+      end_date TEXT,
+      background_color TEXT NOT NULL DEFAULT '#ffffff',
+      button_color TEXT NOT NULL DEFAULT '#5b21b6',
+      button_text_color TEXT NOT NULL DEFAULT '#ffffff',
+      text_color TEXT NOT NULL DEFAULT '#0f172a',
+      font_family TEXT NOT NULL DEFAULT 'Plus Jakarta Sans',
+      border_radius INTEGER NOT NULL DEFAULT 20,
+      popup_width INTEGER NOT NULL DEFAULT 540,
+      popup_max_height INTEGER NOT NULL DEFAULT 90,
+      overlay_opacity INTEGER NOT NULL DEFAULT 68,
+      show_business_header INTEGER NOT NULL DEFAULT 1,
+      open_in_new_tab INTEGER NOT NULL DEFAULT 1,
+      close_on_backdrop INTEGER NOT NULL DEFAULT 1,
+      close_on_escape INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT DEFAULT '',
+      updated_by TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      published_at TEXT,
+      version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS idx_website_popups_status_updated ON website_popups(popup_status, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_website_popups_dates ON website_popups(start_date, end_date);
   `);
 } catch (e) {
   console.warn("Failed to ensure MFA tables in local SQLite:", e);
@@ -3183,6 +3231,159 @@ function createExpressCountdownAdapter(): CountdownStorageAdapter {
     },
     logAudit: async (entry) => {
       const id = `cd_audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      await executeD1Sql(
+        "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+        [id, entry.actorId, entry.actorEmail, entry.action, entry.details, new Date().toISOString()]
+      ).catch(() => {});
+    },
+  };
+}
+
+function createExpressPopupAdapter(): PopupStorageAdapter {
+  return {
+    listPopups: async () => {
+      const rows = await executeD1Sql(
+        "SELECT * FROM website_popups ORDER BY updated_at DESC",
+        []
+      ).catch(() => []);
+      return (Array.isArray(rows) ? rows : []) as PopupDbRow[];
+    },
+    getPopupById: async (id: string) => {
+      const clean = String(id || "").trim();
+      if (!clean) return null;
+      const rows = await executeD1Sql(
+        "SELECT * FROM website_popups WHERE id = ? LIMIT 1",
+        [clean]
+      ).catch(() => []);
+      return (rows?.[0] as PopupDbRow) || null;
+    },
+    insertPopup: async (row: PopupDbRow) => {
+      await executeD1Sql(
+        `INSERT INTO website_popups (
+          id, title, business_name, headline, description, banner_image, banner_image_key,
+          logo, logo_key, button_text, button_action_type, button_destination, email_subject,
+          popup_status, display_delay, display_frequency, start_date, end_date,
+          background_color, button_color, button_text_color, text_color, font_family,
+          border_radius, popup_width, popup_max_height, overlay_opacity,
+          show_business_header, open_in_new_tab, close_on_backdrop, close_on_escape,
+          created_by, updated_by, created_at, updated_at, published_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.title,
+          row.business_name,
+          row.headline,
+          row.description,
+          row.banner_image,
+          row.banner_image_key,
+          row.logo,
+          row.logo_key,
+          row.button_text,
+          row.button_action_type,
+          row.button_destination,
+          row.email_subject,
+          row.popup_status,
+          row.display_delay,
+          row.display_frequency,
+          row.start_date,
+          row.end_date,
+          row.background_color,
+          row.button_color,
+          row.button_text_color,
+          row.text_color,
+          row.font_family,
+          row.border_radius,
+          row.popup_width,
+          row.popup_max_height,
+          row.overlay_opacity,
+          row.show_business_header,
+          row.open_in_new_tab,
+          row.close_on_backdrop,
+          row.close_on_escape,
+          row.created_by,
+          row.updated_by,
+          row.created_at,
+          row.updated_at,
+          row.published_at,
+          row.version,
+        ]
+      );
+    },
+    updatePopup: async (row: PopupDbRow) => {
+      await executeD1Sql(
+        `UPDATE website_popups SET
+          title = ?, business_name = ?, headline = ?, description = ?, banner_image = ?, banner_image_key = ?,
+          logo = ?, logo_key = ?, button_text = ?, button_action_type = ?, button_destination = ?, email_subject = ?,
+          popup_status = ?, display_delay = ?, display_frequency = ?, start_date = ?, end_date = ?,
+          background_color = ?, button_color = ?, button_text_color = ?, text_color = ?, font_family = ?,
+          border_radius = ?, popup_width = ?, popup_max_height = ?, overlay_opacity = ?,
+          show_business_header = ?, open_in_new_tab = ?, close_on_backdrop = ?, close_on_escape = ?,
+          updated_by = ?, updated_at = ?, published_at = ?, version = ?
+        WHERE id = ?`,
+        [
+          row.title,
+          row.business_name,
+          row.headline,
+          row.description,
+          row.banner_image,
+          row.banner_image_key,
+          row.logo,
+          row.logo_key,
+          row.button_text,
+          row.button_action_type,
+          row.button_destination,
+          row.email_subject,
+          row.popup_status,
+          row.display_delay,
+          row.display_frequency,
+          row.start_date,
+          row.end_date,
+          row.background_color,
+          row.button_color,
+          row.button_text_color,
+          row.text_color,
+          row.font_family,
+          row.border_radius,
+          row.popup_width,
+          row.popup_max_height,
+          row.overlay_opacity,
+          row.show_business_header,
+          row.open_in_new_tab,
+          row.close_on_backdrop,
+          row.close_on_escape,
+          row.updated_by,
+          row.updated_at,
+          row.published_at,
+          row.version,
+          row.id,
+        ]
+      );
+    },
+    deletePopup: async (id: string) => {
+      await executeD1Sql("DELETE FROM website_popups WHERE id = ?", [id]);
+    },
+    isAssetKeyReferencedElsewhere: async (key: string, excludeId: string) => {
+      const clean = String(key || "").trim();
+      if (!clean) return false;
+      const rows = await executeD1Sql(
+        "SELECT id FROM website_popups WHERE (banner_image_key = ? OR logo_key = ?) AND id != ? LIMIT 1",
+        [clean, clean, excludeId]
+      ).catch(() => []);
+      return Boolean(rows?.[0]?.id);
+    },
+    deleteR2Key: async (key: string) => {
+      const clean = String(key || "").replace(/^\/+/, "").trim();
+      if (!clean || !clean.startsWith("popups/")) return;
+      if (r2Client) {
+        await performVerifiedR2Deletion(clean).catch(() => {});
+      }
+      const diskPath = path.join(process.cwd(), "uploads", clean);
+      if (fs.existsSync(diskPath)) {
+        try { fs.unlinkSync(diskPath); } catch {}
+      }
+    },
+    logAudit: async (entry) => {
+      const id = `pop_audit_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
       await executeD1Sql(
         "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
         [id, entry.actorId, entry.actorEmail, entry.action, entry.details, new Date().toISOString()]
@@ -15608,6 +15809,187 @@ async function startServer() {
     } catch (err: any) {
       console.error("[/api/admin/countdowns] Error:", err?.message || err);
       return res.status(500).json({ success: false, message: "Countdown manager service error." });
+    }
+  });
+
+  // ============================================================================
+  // DYNAMIC WEBSITE POPUP MANAGEMENT: PUBLIC API, ADMIN CRUD & IMAGE UPLOAD
+  // ============================================================================
+  app.options(["/api/popups/public", "/api/popups/public/*"], (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, If-None-Match");
+    res.setHeader("Access-Control-Expose-Headers", "ETag");
+    return res.status(204).end();
+  });
+
+  app.get(["/api/popups/public", "/api/popups/public/:id"], async (req, res) => {
+    try {
+      const result = await handlePopupPublicApi(createExpressPopupAdapter(), {
+        path: req.path,
+        method: req.method.toUpperCase(),
+        headers: {
+          ifNoneMatch: req.headers["if-none-match"] as string | undefined,
+        },
+      });
+      if (!result) {
+        return res.status(404).json({ success: false, message: "Popup endpoint not found." });
+      }
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Expose-Headers", "ETag");
+      if (result.headers) {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      if (result.notModified) {
+        return res.status(304).end();
+      }
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      console.error("[/api/popups/public] Error:", err?.message || err);
+      return res.status(500).json({ success: false, message: "Failed to load active website popup." });
+    }
+  });
+
+  app.post(
+    "/api/admin/popups/upload-image",
+    upload.single("file"),
+    async (req: any, res) => {
+      const authCheck = await verifyExpressRequestIdentity(req);
+      if (!authCheck.ok && "status" in authCheck) {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          try { fs.unlinkSync(req.file.path); } catch {}
+        }
+        return res.status(authCheck.status).json({
+          success: false,
+          ...(authCheck.code ? { code: authCheck.code } : {}),
+          message: authCheck.message,
+        });
+      }
+      const caller = {
+        uid: authCheck.uid,
+        email: authCheck.email,
+        role: authCheck.role,
+        permissions: authCheck.user?.permissions,
+        adminPrivileges: authCheck.user?.adminPrivileges,
+      };
+      if (!canCallerManagePopups(caller)) {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          try { fs.unlinkSync(req.file.path); } catch {}
+        }
+        return res.status(403).json({
+          success: false,
+          message: "Permission denied: missing popup management privilege.",
+        });
+      }
+
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: "No image file uploaded." });
+      }
+      const tempPath = req.file.path;
+      const mime = String(req.file.mimetype || "").toLowerCase();
+      const allowedMimes = ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/avif"];
+      if (!allowedMimes.includes(mime)) {
+        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+        return res.status(400).json({
+          success: false,
+          message: "Unsupported image format. Please upload PNG, JPG, WebP, GIF, or AVIF.",
+        });
+      }
+      if (Number(req.file.size || 0) > 5 * 1024 * 1024) {
+        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+        return res.status(400).json({
+          success: false,
+          message: "Popup image exceeds 5 MB maximum size limit.",
+        });
+      }
+
+      const extMap: Record<string, string> = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/avif": "avif",
+      };
+      const ext = extMap[mime] || "jpg";
+      const popupIdSafe = String(req.body?.popupId || "general").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+      const assetKind = String(req.body?.kind || "banner").trim().toLowerCase() === "logo" ? "logo" : "banner";
+      const storagePath = `popups/${popupIdSafe}/${assetKind}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      const targetDir = path.join(uploadsDir, "popups", popupIdSafe);
+      const targetPath = path.join(uploadsDir, storagePath);
+
+      try {
+        if (!fs.existsSync(targetDir)) {
+          fs.mkdirSync(targetDir, { recursive: true });
+        }
+        fs.renameSync(tempPath, targetPath);
+        const fileBuffer = fs.readFileSync(targetPath);
+
+        if (r2Client) {
+          await uploadToR2(fileBuffer, storagePath, mime).catch((r2Err: any) => {
+            console.warn("[Popup R2 Upload Warning]:", r2Err?.message || r2Err);
+          });
+        }
+
+        const url = `/uploads/${storagePath}`;
+        localFileMapping.set(storagePath, targetPath);
+        localFileMapping.set(url, targetPath);
+
+        return res.json({
+          success: true,
+          url,
+          storagePath,
+          message: "Popup image uploaded successfully.",
+        });
+      } catch (err: any) {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch {}
+        }
+        return res.status(500).json({
+          success: false,
+          message: err?.message || "Failed to save popup image.",
+        });
+      }
+    }
+  );
+
+  app.all(["/api/admin/popups", "/api/admin/popups/*"], async (req: any, res) => {
+    try {
+      const authCheck = await verifyExpressRequestIdentity(req);
+      if (!authCheck.ok && "status" in authCheck) {
+        return res.status(authCheck.status).json({
+          success: false,
+          ...(authCheck.code ? { code: authCheck.code } : {}),
+          message: authCheck.message,
+        });
+      }
+
+      const apiRes = await handlePopupAdminApi(createExpressPopupAdapter(), {
+        path: req.path,
+        method: req.method.toUpperCase(),
+        body: req.body || {},
+        caller: {
+          uid: authCheck.uid,
+          email: authCheck.email,
+          role: authCheck.role,
+          permissions: authCheck.user?.permissions,
+          adminPrivileges: authCheck.user?.adminPrivileges,
+        },
+      });
+      if (!apiRes) {
+        return res.status(404).json({ success: false, message: "Popup admin endpoint not found." });
+      }
+      if (apiRes.headers) {
+        for (const [k, v] of Object.entries(apiRes.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      return res.status(apiRes.status).json(apiRes.body);
+    } catch (err: any) {
+      console.error("[/api/admin/popups] Error:", err?.message || err);
+      return res.status(500).json({ success: false, message: "Popup management service error." });
     }
   });
 

@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -45,6 +45,7 @@ export const REQUIRED_TABLES = [
   "user_two_factor",
   "mfa_challenges",
   "countdown_events",
+  "website_popups",
 ] as const;
 
 export interface D1InitReport {
@@ -559,6 +560,46 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     published_at TEXT,
     version INTEGER DEFAULT 1
   )`,
+
+  website_popups: `CREATE TABLE IF NOT EXISTS website_popups (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    business_name TEXT DEFAULT 'Tonygists App Store',
+    headline TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    banner_image TEXT DEFAULT '',
+    banner_image_key TEXT DEFAULT '',
+    logo TEXT DEFAULT '',
+    logo_key TEXT DEFAULT '',
+    button_text TEXT NOT NULL DEFAULT 'Learn More',
+    button_action_type TEXT NOT NULL DEFAULT 'website',
+    button_destination TEXT NOT NULL DEFAULT '',
+    email_subject TEXT DEFAULT '',
+    popup_status TEXT NOT NULL DEFAULT 'draft',
+    display_delay INTEGER NOT NULL DEFAULT 3,
+    display_frequency TEXT NOT NULL DEFAULT 'once_per_visitor',
+    start_date TEXT,
+    end_date TEXT,
+    background_color TEXT NOT NULL DEFAULT '#ffffff',
+    button_color TEXT NOT NULL DEFAULT '#5b21b6',
+    button_text_color TEXT NOT NULL DEFAULT '#ffffff',
+    text_color TEXT NOT NULL DEFAULT '#0f172a',
+    font_family TEXT NOT NULL DEFAULT 'Plus Jakarta Sans',
+    border_radius INTEGER NOT NULL DEFAULT 20,
+    popup_width INTEGER NOT NULL DEFAULT 540,
+    popup_max_height INTEGER NOT NULL DEFAULT 90,
+    overlay_opacity INTEGER NOT NULL DEFAULT 68,
+    show_business_header INTEGER NOT NULL DEFAULT 1,
+    open_in_new_tab INTEGER NOT NULL DEFAULT 1,
+    close_on_backdrop INTEGER NOT NULL DEFAULT 1,
+    close_on_escape INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    published_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
+  )`,
 };
 
 const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string }>> = {
@@ -797,6 +838,26 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "published_at", definition: "TEXT" },
     { name: "version", definition: "INTEGER DEFAULT 1" },
   ],
+  website_popups: [
+    { name: "business_name", definition: "TEXT DEFAULT 'Tonygists App Store'" },
+    { name: "banner_image_key", definition: "TEXT DEFAULT ''" },
+    { name: "logo_key", definition: "TEXT DEFAULT ''" },
+    { name: "email_subject", definition: "TEXT DEFAULT ''" },
+    { name: "font_family", definition: "TEXT DEFAULT 'Plus Jakarta Sans'" },
+    { name: "button_text_color", definition: "TEXT DEFAULT '#ffffff'" },
+    { name: "border_radius", definition: "INTEGER DEFAULT 20" },
+    { name: "popup_width", definition: "INTEGER DEFAULT 540" },
+    { name: "popup_max_height", definition: "INTEGER DEFAULT 90" },
+    { name: "overlay_opacity", definition: "INTEGER DEFAULT 68" },
+    { name: "show_business_header", definition: "INTEGER DEFAULT 1" },
+    { name: "open_in_new_tab", definition: "INTEGER DEFAULT 1" },
+    { name: "close_on_backdrop", definition: "INTEGER DEFAULT 1" },
+    { name: "close_on_escape", definition: "INTEGER DEFAULT 1" },
+    { name: "created_by", definition: "TEXT DEFAULT ''" },
+    { name: "updated_by", definition: "TEXT DEFAULT ''" },
+    { name: "published_at", definition: "TEXT" },
+    { name: "version", definition: "INTEGER DEFAULT 1" },
+  ],
 };
 
 const CREATE_INDEX_STATEMENTS = [
@@ -840,6 +901,8 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_countdown_events_published ON countdown_events(published, is_active)",
   "CREATE INDEX IF NOT EXISTS idx_countdown_events_default ON countdown_events(is_default)",
   "CREATE INDEX IF NOT EXISTS idx_countdown_events_target_date ON countdown_events(target_date)",
+  "CREATE INDEX IF NOT EXISTS idx_website_popups_status_updated ON website_popups(popup_status, updated_at)",
+  "CREATE INDEX IF NOT EXISTS idx_website_popups_dates ON website_popups(start_date, end_date)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
@@ -1196,7 +1259,7 @@ export async function ensureD1DatabaseInitialized(
       `INSERT OR REPLACE INTO schema_migrations (id, version, name, applied_at, tables_count)
        VALUES (?, ?, ?, ?, ?)`
     )
-    .bind("0009_countdown_events", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema + Countdowns", nowIso, afterTables.length)
+    .bind("0010_website_popups", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema + Website Popups", nowIso, afterTables.length)
     .run();
 
   logs.push(
