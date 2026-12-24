@@ -133,7 +133,6 @@ import AnalyticsDashboard from "./AnalyticsDashboard";
 import FraudReportModals from "./FraudReportModals";
 import CountdownManager from "./CountdownManager";
 import GreetingClockCard from "./GreetingClockCard";
-import PromoPopupBuilder from "./PromoPopupBuilder";
 import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
@@ -160,7 +159,6 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "about-settings": "/admin/about",
   "play-store": "/admin/google-play-seo",
   "countdowns": "/admin/countdowns",
-  "promo-popup": "/admin/promo-popup",
   "html-code": "/admin/html-code",
   "r2-settings": "/admin/r2"
 };
@@ -169,8 +167,8 @@ interface AdminPanelProps {
   userEmail: string;
   onAppModified: () => void | Promise<void>;
   onNotificationsUpdated?: () => void | Promise<void>;
-  activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings";
-  onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings") => void;
+  activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings";
+  onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings") => void;
   currentUserProfile?: UserProfile | null;
 }
 
@@ -350,7 +348,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     "play-store": can("settings.seo_manage"),
     "r2-settings": can("storage.cleanup") || can("audit_logs.view") || can("settings.manage") || can("users.manage_roles") || isAdmin,
     "countdowns": can("countdowns.view") || can("countdowns.create") || can("countdowns.edit") || can("countdowns.publish") || can("countdowns.configure") || can("countdowns.delete") || isAdmin,
-    "promo-popup": isAdmin || can("ads.view") || can("ads.manage") || can("countdowns.view") || can("settings.manage"),
     "html-code": can("ads.view") || can("ads.manage") || can("ads.diagnostics")
   };
 
@@ -4005,7 +4002,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
               tabs: [
                 { id: "about-settings", label: t("About & Policies", "About & Policies"), icon: Info, show: tabVisibility["about-settings"] },
                 { id: "countdowns", label: t("Countdowns", "Countdowns"), icon: Clock, show: tabVisibility["countdowns"] },
-                { id: "promo-popup", label: t("Promo Popup", "Promo Popup"), icon: Sparkles, show: tabVisibility["promo-popup"] },
                 { id: "reviews", label: t("Reviews", "Reviews"), icon: MessageSquare, show: tabVisibility["reviews"] },
                 { id: "notifications", label: t("Broadcaster", "Broadcaster"), icon: Bell, show: tabVisibility["notifications"] },
                 { id: "play-store", label: t("SEO & Distribution", "SEO & Distribution"), icon: Smartphone, show: tabVisibility["play-store"] },
@@ -4131,7 +4127,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
            activeTab === "about-settings" ? "About & Policies" :
            activeTab === "play-store" ? "SEO & Distribution" :
            activeTab === "countdowns" ? "Smart Countdown Manager" :
-           activeTab === "promo-popup" ? "Promotional Popup Builder" :
            activeTab === "r2-settings" ? "Storage & Email Diagnostics" :
            activeTab === "html-code" ? "HTML Code Manager" :
            activeTab.replace("-", " ")}
@@ -4282,7 +4277,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       )}
 
       {/* Main Content Area */}
-      {loading && apps.length === 0 && activeTab !== "promo-popup" ? (
+      {loading && apps.length === 0 ? (
         <div className="py-20 text-center text-sm text-slate-500" id="admin-loading-state">Syncing store dashboards...</div>
       ) : (
         <div className="grid grid-cols-1 gap-6" id="admin-main-grid">
@@ -11105,13 +11100,6 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                 }
               }}
             />
-          )}
-
-          {/* PROMOTIONAL POPUP BUILDER TAB */}
-          {activeTab === "promo-popup" && tabVisibility["promo-popup"] && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-4 sm:p-6 shadow-sm animate-fade-in" id="admin-promo-popup-container">
-              <PromoPopupBuilder embedded onBack={() => setActiveTab("dashboard")} />
-            </div>
           )}
 
           {/* APK VERSIONS TAB */}

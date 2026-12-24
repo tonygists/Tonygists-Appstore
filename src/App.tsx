@@ -41,7 +41,6 @@ import AccountSecuritySettings from "./components/AccountSecuritySettings";
 import ErrorBoundary from "./components/ErrorBoundary";
 import HtmlSitemap from "./components/HtmlSitemap";
 import { AboutPageView, PoliciesPageView, ContactPageView, FaqPageView } from "./components/PublicInfoPages";
-import PromoPopupBuilder from "./components/PromoPopupBuilder";
 import { DownloadProvider } from "./context/DownloadContext";
 import AndroidInstallerModal from "./components/AndroidInstallerModal";
 import AppSandboxOverlay from "./components/AppSandboxOverlay";
@@ -116,7 +115,7 @@ function hasConsoleAccess(profile?: UserProfile | null): boolean {
   return ALL_PERMISSIONS.some((p) => hasUserPermission(profile, p.id));
 }
 
-function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings" {
+function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings" {
   if (!profile) return "apps-manager";
   if (isProtectedOwnerEmail(profile.email) || normalizeUserRole(profile.role) === "super_admin") return "dashboard";
   if (hasUserPermission(profile, "analytics.view_all") || hasUserPermission(profile, "analytics.view_own")) return "dashboard";
@@ -161,7 +160,6 @@ const ADMIN_ROUTE_MAP: { [key: string]: string } = {
   "/admin/google-play-seo": "play-store",
   "/admin/notifications": "notifications",
   "/admin/countdowns": "countdowns",
-  "/admin/promo-popup": "promo-popup",
   "/admin/html-code": "html-code",
   "/admin/apk-versions": "apk-versions",
   "/admin/r2": "r2-settings"
@@ -180,7 +178,6 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "play-store": "/admin/google-play-seo",
   "notifications": "/admin/notifications",
   "countdowns": "/admin/countdowns",
-  "promo-popup": "/admin/promo-popup",
   "html-code": "/admin/html-code",
   "r2-settings": "/admin/r2"
 };
@@ -327,9 +324,9 @@ function AppContent() {
   const [htmlBlocks, setHtmlBlocks] = useState<HtmlBlock[]>([]);
   const [aboutInfo, setAboutInfo] = useState<AboutInfoSettings>(DEFAULT_ABOUT_INFO);
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
-  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "promo-popup" | "terms" | "privacy" | "sitemap">("landing");
+  const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "terms" | "privacy" | "sitemap">("landing");
   const [policySection, setPolicySection] = useState<"all" | "download" | "submission" | "security" | "refund">("all");
-  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
+  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
   // Notifications drawer state
@@ -895,7 +892,7 @@ function AppContent() {
       setPolicySection("refund");
       setActiveView("policies");
       setSelectedAppId(null);
-    } else if (["about", "contact", "faq", "policies", "promo-popup", "wishlist", "downloads", "terms", "security", "account-security"].includes(path.substring(1))) {
+    } else if (["about", "contact", "faq", "policies", "wishlist", "downloads", "terms", "security", "account-security"].includes(path.substring(1))) {
       const sub = path.substring(1);
       if (sub === "policies") setPolicySection("all");
       setActiveView((sub === "account-security" ? "security" : sub) as any);
@@ -971,7 +968,7 @@ function AppContent() {
   }, [apps]);
 
   // Unified navigateTo helper that handles window.history
-  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "promo-popup" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
+  const navigateTo = (view: "landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "terms" | "privacy" | "sitemap", appId: string | null = null) => {
     setActiveView(view);
     setSelectedAppId(appId);
     if (view === "policies") setPolicySection("all");
@@ -1086,7 +1083,6 @@ function AppContent() {
         "about-settings": "About Section - Admin Console",
         "play-store": "Google Play & SEO - Admin Console",
         "countdowns": "Smart Countdown Manager - Admin Console",
-        "promo-popup": "Promotional Popup Builder - Admin Console",
         "apk-versions": "APK Version Management - Admin Console"
       };
 
@@ -1125,7 +1121,7 @@ function AppContent() {
       updateMetaTag('meta[name="twitter:image"]', 'content', defaultImg);
       updateMetaTag('link[rel="image_src"]', 'href', defaultImg);
       updateMetaTag('link[rel="apple-touch-icon"]', 'href', defaultImg);
-    } else if (activeView === "about" || activeView === "contact" || activeView === "faq" || activeView === "policies" || activeView === "promo-popup" || activeView === "terms" || activeView === "privacy") {
+    } else if (activeView === "about" || activeView === "contact" || activeView === "faq" || activeView === "policies" || activeView === "terms" || activeView === "privacy") {
       const pageMeta: Record<string, { title: string; desc: string }> = {
         about: {
           title: "About Us | Tonygists App Store",
@@ -1142,10 +1138,6 @@ function AppContent() {
         policies: {
           title: "Marketplace Policies & Safety Standards | Tonygists App Store",
           desc: "Review Download Policy, Application Submission Policy, Security Policy, and Refund Policy for Tonygists App Store."
-        },
-        "promo-popup": {
-          title: "Promotional Popup Builder & Live Preview | Tonygists App Store",
-          desc: "Customize a responsive promotional popup with Website, Email, or Phone buttons and export clean HTML & vanilla JavaScript."
         },
         terms: {
           title: "Terms of Service | Tonygists App Store",
@@ -1187,7 +1179,7 @@ function AppContent() {
     }
   }, [activeView, selectedAppId, apps, adminActiveTab]);
 
-  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings") => {
+  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings") => {
     setAdminActiveTab(tab);
     const targetPath = ADMIN_TAB_TO_ROUTE[tab] || "/admin/dashboard";
     if (window.location.pathname !== targetPath) {
@@ -2777,12 +2769,6 @@ function AppContent() {
               />
             )}
 
-            {(activeView as string) === "promo-popup" && (
-              <PromoPopupBuilder
-                onBack={() => navigateTo("landing")}
-              />
-            )}
-
             {(activeView as string) === "terms" && (
               <div className="space-y-6 max-w-4xl mx-auto bg-white dark:bg-slate-900 p-6 sm:p-10 rounded-3xl border border-slate-100 dark:border-slate-800" id="terms-view">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4">
@@ -3069,19 +3055,6 @@ function AppContent() {
                 id="footer-contact-link"
               >
                 Contact
-              </a>
-              <a
-                href="/promo-popup"
-                onClick={(e) => {
-                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-                    e.preventDefault();
-                    navigateTo("promo-popup");
-                  }
-                }}
-                className="text-slate-600 dark:text-slate-300 hover:underline font-bold"
-                id="footer-promo-popup-link"
-              >
-                Popup Builder
               </a>
             </div>
           </div>
