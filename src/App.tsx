@@ -116,7 +116,7 @@ function hasConsoleAccess(profile?: UserProfile | null): boolean {
   return ALL_PERMISSIONS.some((p) => hasUserPermission(profile, p.id));
 }
 
-function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings" {
+function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings" {
   if (!profile) return "apps-manager";
   if (isProtectedOwnerEmail(profile.email) || normalizeUserRole(profile.role) === "super_admin") return "dashboard";
   if (hasUserPermission(profile, "analytics.view_all") || hasUserPermission(profile, "analytics.view_own")) return "dashboard";
@@ -161,6 +161,7 @@ const ADMIN_ROUTE_MAP: { [key: string]: string } = {
   "/admin/google-play-seo": "play-store",
   "/admin/notifications": "notifications",
   "/admin/countdowns": "countdowns",
+  "/admin/promo-popup": "promo-popup",
   "/admin/html-code": "html-code",
   "/admin/apk-versions": "apk-versions",
   "/admin/r2": "r2-settings"
@@ -179,6 +180,7 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "play-store": "/admin/google-play-seo",
   "notifications": "/admin/notifications",
   "countdowns": "/admin/countdowns",
+  "promo-popup": "/admin/promo-popup",
   "html-code": "/admin/html-code",
   "r2-settings": "/admin/r2"
 };
@@ -327,7 +329,7 @@ function AppContent() {
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
   const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "promo-popup" | "terms" | "privacy" | "sitemap">("landing");
   const [policySection, setPolicySection] = useState<"all" | "download" | "submission" | "security" | "refund">("all");
-  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
+  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
   // Notifications drawer state
@@ -1084,6 +1086,7 @@ function AppContent() {
         "about-settings": "About Section - Admin Console",
         "play-store": "Google Play & SEO - Admin Console",
         "countdowns": "Smart Countdown Manager - Admin Console",
+        "promo-popup": "Promotional Popup Builder - Admin Console",
         "apk-versions": "APK Version Management - Admin Console"
       };
 
@@ -1184,7 +1187,7 @@ function AppContent() {
     }
   }, [activeView, selectedAppId, apps, adminActiveTab]);
 
-  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "html-code" | "apk-versions" | "r2-settings") => {
+  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "promo-popup" | "html-code" | "apk-versions" | "r2-settings") => {
     setAdminActiveTab(tab);
     const targetPath = ADMIN_TAB_TO_ROUTE[tab] || "/admin/dashboard";
     if (window.location.pathname !== targetPath) {

@@ -944,6 +944,8 @@ async function runTests() {
       "reviews",
       "about-settings",
       "play-store",
+      "countdowns",
+      "promo-popup",
       "html-code",
       "r2-settings",
     ] as const;
@@ -2916,13 +2918,78 @@ async function runTests() {
     assert(builderHtml.includes("Promotional Popup Builder"), "PromoPopupBuilder must render heading");
     assert(builderHtml.includes("Test Full-Screen Popup"), "PromoPopupBuilder must render live modal trigger");
 
-    // Verify Worker SSR route /promo-popup
+    // Verify Worker SSR routes /promo-popup and /admin/promo-popup
     const routeRes = await worker.fetch(new Request("https://appstore.tonygists.name.ng/promo-popup"), seoEnv);
     assert.equal(routeRes.status, 200, "Worker SSR /promo-popup must return HTTP 200");
     const routeHtml = await routeRes.text();
     assert(routeHtml.includes("Promotional Popup Builder"), "SSR /promo-popup metadata must include title");
+
+    const adminRouteRes = await worker.fetch(new Request("https://appstore.tonygists.name.ng/admin/promo-popup"), seoEnv);
+    assert.equal(adminRouteRes.status, 200, "Worker SSR /admin/promo-popup must return HTTP 200");
+
+    // Verify Promo Popup is accessible directly inside AdminPanel
+    const { I18nextProvider } = await import("react-i18next");
+    const i18n = (await import("./src/i18n")).default;
+    const { default: AdminPanel } = await import("./src/components/AdminPanel");
+    const prevW = (globalThis as any).window;
+    const prevLs = (globalThis as any).localStorage;
+    const prevDoc = (globalThis as any).document;
+    if (!(globalThis as any).localStorage) {
+      const store = new Map<string, string>();
+      (globalThis as any).localStorage = {
+        getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => { store.clear(); },
+      };
+    }
+    if (!(globalThis as any).window) {
+      (globalThis as any).window = {
+        location: { origin: "https://appstore.tonygists.name.ng", pathname: "/admin/promo-popup", href: "https://appstore.tonygists.name.ng/admin/promo-popup" },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      };
+    }
+    if (!(globalThis as any).document) {
+      (globalThis as any).document = {
+        documentElement: { classList: { add: () => {}, remove: () => {} } },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+    }
+    try {
+      const adminPromoHtml = renderToString(
+        React.createElement(
+          I18nextProvider,
+          { i18n },
+          React.createElement(AdminPanel, {
+            userEmail: PRIMARY_OWNER_EMAIL,
+            onAppModified: () => {},
+            activeTab: "promo-popup",
+            onTabChange: () => {},
+            currentUserProfile: {
+              uid: "user_super_owner",
+              id: "user_super_owner",
+              email: PRIMARY_OWNER_EMAIL,
+              displayName: "Tony GISTS Tv",
+              role: "super_admin",
+              permissions: syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).permissions,
+              adminPrivileges: syncPermissionsToLegacy(getDefaultPermissionsForRole("super_admin")).adminPrivileges,
+            } as any,
+          })
+        )
+      );
+      assert(adminPromoHtml.includes("admin-tab-btn-promo-popup"), "AdminPanel must render Promo Popup tab button");
+      assert(adminPromoHtml.includes("admin-promo-popup-container"), "AdminPanel must render embedded PromoPopupBuilder");
+    } finally {
+      if (prevW === undefined) delete (globalThis as any).window;
+      if (prevLs === undefined) delete (globalThis as any).localStorage;
+      if (prevDoc === undefined) delete (globalThis as any).document;
+    }
   }
-  console.log("  ✓ Promo popup generator, Website/Email/Phone safety, static deliverables, builder SSR, and route verified.");
+  console.log("  ✓ Promo popup generator, Website/Email/Phone safety, static deliverables, AdminPanel tab, and routes verified.");
 
   realSqlite.close();
 

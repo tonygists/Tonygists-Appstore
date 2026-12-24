@@ -35,6 +35,7 @@ import {
 
 interface PromoPopupBuilderProps {
   onBack: () => void;
+  embedded?: boolean;
 }
 
 type EditorTab = "content" | "design" | "destination" | "behavior";
@@ -62,7 +63,7 @@ function triggerFileDownload(filename: string, content: string, mimeType: string
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export default function PromoPopupBuilder({ onBack }: PromoPopupBuilderProps) {
+export default function PromoPopupBuilder({ onBack, embedded = false }: PromoPopupBuilderProps) {
   const [config, setConfig] = useState<PromoPopupConfig>(() => ({ ...DEFAULT_PROMO_POPUP_CONFIG }));
   const [editorTab, setEditorTab] = useState<EditorTab>("content");
   const [previewDevice, setPreviewDevice] = useState<"desktop" | "mobile">("desktop");
@@ -359,14 +360,16 @@ export default function PromoPopupBuilder({ onBack }: PromoPopupBuilderProps) {
       {/* Top Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-violet-700 dark:hover:text-violet-400 cursor-pointer"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back to Tonygists App Store
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-violet-700 dark:hover:text-violet-400 cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Tonygists App Store
+            </button>
+          )}
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">
             Promotional Popup Builder &amp; Live Preview
           </h1>
