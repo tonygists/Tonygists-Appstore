@@ -2860,6 +2860,70 @@ async function runTests() {
   }
   console.log("  ✓ Greeting boundaries, first-name extraction, full date, live clock, global timezones (incl. WAT UTC+1), and SSR verified.");
 
+  // Test 25: Promotional Popup Generator, Static Files, Destination Modes & Builder SSR
+  console.log("\n[Test 25] Promotional Popup Builder, Vanilla JS Snippet & Standalone HTML:");
+  {
+    const {
+      DEFAULT_PROMO_POPUP_CONFIG,
+      buildDestinationHref,
+      generateEmbeddablePromoScript,
+      generateStandalonePromoHtml,
+    } = await import("./src/lib/promoPopupGenerator");
+
+    // Destination modes + XSS safety
+    assert.equal(
+      buildDestinationHref({ destinationType: "WEBSITE", destinationValue: "example.com/deal", emailSubject: "" }),
+      "https://example.com/deal"
+    );
+    assert.equal(
+      buildDestinationHref({ destinationType: "WEBSITE", destinationValue: "javascript:alert(1)", emailSubject: "" }),
+      "#"
+    );
+    assert.equal(
+      buildDestinationHref({ destinationType: "EMAIL", destinationValue: "hello@example.com", emailSubject: "Promo Offer" }),
+      "mailto:hello@example.com?subject=Promo%20Offer"
+    );
+    assert.equal(
+      buildDestinationHref({ destinationType: "PHONE", destinationValue: "+234 705 801 6223", emailSubject: "" }),
+      "tel:+2347058016223"
+    );
+
+    const snippet = generateEmbeddablePromoScript({
+      ...DEFAULT_PROMO_POPUP_CONFIG,
+      destinationType: "PHONE",
+      destinationValue: "+2347058016223",
+    }, "https://appstore.tonygists.name.ng");
+    assert(snippet.includes("<script>") && snippet.includes("</script>"));
+    assert(snippet.includes("PROMO_CONFIG"));
+    assert(snippet.includes("showOncePerVisitor"));
+    assert(snippet.includes("localStorage"));
+    assert(snippet.includes("https://appstore.tonygists.name.ng/assets/promo-popup-banner.jpg"));
+
+    const standalone = generateStandalonePromoHtml(DEFAULT_PROMO_POPUP_CONFIG, "https://appstore.tonygists.name.ng");
+    assert(standalone.includes("<!DOCTYPE html>"));
+    assert(standalone.includes("Open Popup Now"));
+
+    // Verify real static deliverables exist
+    assert(fs.existsSync(path.join(process.cwd(), "public", "promo-popup.js")), "public/promo-popup.js must exist");
+    assert(fs.existsSync(path.join(process.cwd(), "public", "promo-popup-demo.html")), "public/promo-popup-demo.html must exist");
+    assert(fs.existsSync(path.join(process.cwd(), "public", "assets", "promo-popup-banner.jpg")), "promo banner asset must exist");
+
+    // Verify PromoPopupBuilder SSR renders cleanly
+    const React = (await import("react")).default;
+    const { renderToString } = await import("react-dom/server");
+    const { default: PromoPopupBuilder } = await import("./src/components/PromoPopupBuilder");
+    const builderHtml = renderToString(React.createElement(PromoPopupBuilder, { onBack: () => {} }));
+    assert(builderHtml.includes("Promotional Popup Builder"), "PromoPopupBuilder must render heading");
+    assert(builderHtml.includes("Test Full-Screen Popup"), "PromoPopupBuilder must render live modal trigger");
+
+    // Verify Worker SSR route /promo-popup
+    const routeRes = await worker.fetch(new Request("https://appstore.tonygists.name.ng/promo-popup"), seoEnv);
+    assert.equal(routeRes.status, 200, "Worker SSR /promo-popup must return HTTP 200");
+    const routeHtml = await routeRes.text();
+    assert(routeHtml.includes("Promotional Popup Builder"), "SSR /promo-popup metadata must include title");
+  }
+  console.log("  ✓ Promo popup generator, Website/Email/Phone safety, static deliverables, builder SSR, and route verified.");
+
   realSqlite.close();
 
   console.log("\n==========================================");

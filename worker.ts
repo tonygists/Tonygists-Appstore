@@ -783,6 +783,7 @@ export function isWorkerHtmlRoute(pathname: string, request: Request): boolean {
     path === "/about" ||
     path === "/contact" ||
     path === "/faq" ||
+    path === "/promo-popup" ||
     path === "/policies" ||
     path === "/download-policy" ||
     path === "/submission-policy" ||

@@ -418,6 +418,9 @@ export function buildSeoMetadata(params: {
   } else if (reqPath === "/faq") {
     title = "Frequently Asked Questions | Tonygists App Store";
     description = "Answers to common questions about downloading and installing Android APKs from Tonygists App Store.";
+  } else if (reqPath === "/promo-popup") {
+    title = "Promotional Popup Builder & Live Preview | Tonygists App Store";
+    description = "Customize a responsive promotional popup with Website, Email, or Phone links and export clean HTML & vanilla JavaScript.";
   } else if (
     reqPath === "/policies" ||
     reqPath === "/download-policy" ||

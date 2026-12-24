@@ -16576,7 +16576,7 @@ async function getCachedAppsList() {
     });
 
     // Handle HTML routes first to ensure transformHtmlForSEO injects page-specific og:image and meta tags
-    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/about", "/contact", "/faq", "/policies", "/download-policy", "/submission-policy", "/security-policy", "/refund-policy", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/admin/*", "/wishlist", "/downloads", "/purchases", "/security", "/account-security", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
+    app.get(["/", "/app/*", "/apps/*", "/category/*", "/search", "/about", "/contact", "/faq", "/promo-popup", "/policies", "/download-policy", "/submission-policy", "/security-policy", "/refund-policy", "/sitemap", "/site-directory", "/seo-directory", "/admin", "/admin/*", "/wishlist", "/downloads", "/purchases", "/security", "/account-security", "/terms", "/privacy", "/gdpr", "/gdpr-privacy-policy"], async (req, res, next) => {
       try {
         const url = req.originalUrl;
         const host = req.get("x-forwarded-host") || req.get("host") || "appstore.tonygists.name.ng";
