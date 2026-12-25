@@ -9,18 +9,24 @@ interface AppLogoProps {
   className?: string;
   showText?: boolean;
   size?: "sm" | "md" | "lg" | "xl";
+  hideTaglineOnMobile?: boolean;
 }
 
-export default function AppLogo({ className = "", showText = true, size = "md" }: AppLogoProps) {
+export default function AppLogo({
+  className = "",
+  showText = true,
+  size = "md",
+  hideTaglineOnMobile = false,
+}: AppLogoProps) {
   const dimensions = {
-    sm: "h-8 w-8",
+    sm: hideTaglineOnMobile ? "h-7 w-7 sm:h-8 sm:w-8" : "h-8 w-8",
     md: "h-12 w-12",
     lg: "h-20 w-20",
     xl: "h-32 w-32"
   }[size];
 
   return (
-    <div className={`flex items-center gap-2 sm:gap-3 ${className}`}>
+    <div className={`flex items-center ${hideTaglineOnMobile ? "gap-1.5 sm:gap-2.5 min-w-0" : "gap-2 sm:gap-3"} ${className}`}>
       {/* High-fidelity SVG of the Tonygists App Store Shopping Bag Logo */}
       <svg
         className={`${dimensions} shrink-0 filter drop-shadow-md select-none transition-transform hover:scale-105 duration-300`}
@@ -150,11 +156,21 @@ export default function AppLogo({ className = "", showText = true, size = "md" }
         </defs>
       </svg>
       {showText && (
-        <div className="flex flex-col text-left">
-          <span className="font-sans font-extrabold tracking-tight text-sm sm:text-lg leading-none text-gray-900 dark:text-white flex items-center gap-1">
+        <div className={`flex flex-col text-left ${hideTaglineOnMobile ? "min-w-0" : ""}`}>
+          <span
+            className={`font-sans font-extrabold tracking-tight leading-none text-gray-900 dark:text-white flex items-center whitespace-nowrap ${
+              hideTaglineOnMobile
+                ? "gap-0.5 sm:gap-1 text-[12.5px] min-[390px]:text-[13.5px] sm:text-lg"
+                : "gap-1 text-sm sm:text-lg"
+            }`}
+          >
             Tonygists <span className="text-violet-700 dark:text-violet-400">App Store</span>
           </span>
-          <span className="text-[8px] sm:text-[9px] font-semibold text-gray-500 dark:text-gray-400 tracking-wider uppercase mt-0.5">
+          <span
+            className={`${
+              hideTaglineOnMobile ? "hidden sm:block" : "block"
+            } text-[8px] sm:text-[9px] font-semibold text-gray-500 dark:text-gray-400 tracking-wider uppercase mt-0.5 whitespace-nowrap`}
+          >
             Discover. Download. Experience.
           </span>
         </div>

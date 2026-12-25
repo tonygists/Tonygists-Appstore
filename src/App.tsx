@@ -2176,14 +2176,14 @@ function AppContent() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-300" id="app-viewport">
       
       {/* GLOBAL HEADER BAR */}
-      <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-2 sm:py-3.5 px-2 sm:px-4 flex flex-col gap-1.5" id="global-header">
+      <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-2 sm:py-3.5 px-2 sm:px-4 flex flex-col gap-1 sm:gap-1.5" id="global-header">
         {renderHtmlBlocksByPlacement("header")}
-        <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-1.5 sm:gap-4">
-          
-          {/* Logo element */}
-          <div className="cursor-pointer shrink-0" onClick={() => navigateTo("landing")} id="header-logo-container">
-            <AppLogo showText={true} size="sm" />
-          </div>
+        <div className="max-w-7xl mx-auto w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-4 min-w-0">
+          <div className="w-full sm:w-auto flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-1.5 gap-y-1 sm:gap-4 min-w-0 sm:flex-1">
+            {/* Logo element */}
+            <div className="cursor-pointer min-w-0 shrink-0" onClick={() => navigateTo("landing")} id="header-logo-container">
+              <AppLogo showText={true} size="sm" hideTaglineOnMobile={true} />
+            </div>
 
           {/* Nav Links Toolbar Desktop */}
           <nav className="hidden md:flex items-center gap-5 text-xs lg:text-sm font-bold text-slate-600 dark:text-slate-300" id="header-desktop-nav" aria-label="Main navigation">
@@ -2234,19 +2234,20 @@ function AppContent() {
           </nav>
 
           {/* Quick Config Actions (Language, Theme, Alerts, User) */}
-          <div className="flex items-center gap-1 sm:gap-3 shrink-0" id="header-quick-actions">
+          <div className="flex items-center gap-1 min-[390px]:gap-1.5 sm:gap-2.5 md:gap-3 shrink-0 ml-auto sm:ml-0" id="header-quick-actions">
             
             {/* Admin Console Quick Mobile Button */}
             {hasConsoleAccess(userProfile) && (
               <button
                 onClick={() => navigateTo("admin")}
-                className={`p-1.5 sm:p-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black shrink-0 ${
+                className={`h-7 w-7 sm:h-auto sm:w-auto sm:p-2 rounded-xl transition-all flex items-center justify-center gap-1.5 text-xs font-black shrink-0 ${
                   activeView === "admin"
                     ? "bg-indigo-600 text-white shadow-md shadow-indigo-500/10"
                     : "bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 text-indigo-600 dark:text-indigo-400"
                 }`}
                 id="btn-admin-mobile-quick"
                 title="Admin Console"
+                aria-label="Admin Console"
               >
                 <PlusCircle className="h-4 w-4" />
                 <span className="hidden sm:inline">{t("Admin")}</span>
@@ -2257,9 +2258,10 @@ function AppContent() {
             <div className="relative shrink-0" ref={langPickerRef} id="lang-picker-dropdown">
               <button
                 onClick={() => setShowLangPicker(!showLangPicker)}
-                className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-500 dark:text-slate-450 transition-colors flex items-center gap-1 text-xs font-bold"
+                className="h-7 w-7 sm:h-auto sm:w-auto sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-500 dark:text-slate-450 transition-colors flex items-center justify-center gap-1 text-xs font-bold"
                 id="btn-lang-picker"
                 title={t("Select Language", "Select Language")}
+                aria-label={t("Select Language", "Select Language")}
               >
                 <Globe className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
                 <span className="uppercase hidden sm:inline">{getLangBadge(lang)}</span>
@@ -2272,7 +2274,7 @@ function AppContent() {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: 8, scale: 0.95 }}
                     transition={{ duration: 0.15 }}
-                    className="absolute right-0 top-11 w-52 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-2 shadow-2xl z-50 max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60"
+                    className="absolute right-0 top-9 sm:top-11 w-52 max-w-[calc(100vw-1rem)] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-2 shadow-2xl z-50 max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60"
                   >
                     <div className="px-2.5 py-1.5 mb-1 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                       {t("Select Language", "Select Language")}
@@ -2312,7 +2314,7 @@ function AppContent() {
             {/* Dark mode button toggle */}
             <button
               onClick={() => setDarkMode(!darkMode)}
-              className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors shrink-0"
+              className="h-7 w-7 sm:h-auto sm:w-auto sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center shrink-0"
               id="btn-theme-toggle"
               title={darkMode ? t("Switch to light mode", "Switch to light mode") : t("Switch to dark mode", "Switch to dark mode")}
               aria-label={darkMode ? t("Switch to light mode", "Switch to light mode") : t("Switch to dark mode", "Switch to dark mode")}
@@ -2334,7 +2336,7 @@ function AppContent() {
                       setShowNotifDrawer(true);
                       refreshNotifications();
                     }}
-                    className="p-1.5 sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors relative"
+                    className="h-7 w-7 sm:h-auto sm:w-auto sm:p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-600 dark:text-slate-300 transition-colors flex items-center justify-center relative"
                     id="btn-notifications-drawer-toggle"
                     title={t("Notifications", "Notifications")}
                     aria-label={t("Notifications", "Notifications")}
@@ -2342,7 +2344,7 @@ function AppContent() {
                     <Bell className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
                     {unreadCount > 0 && (
                       <span
-                        className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-indigo-600 text-white text-[10px] font-black rounded-full flex items-center justify-center shadow-sm"
+                        className="absolute -top-1 -right-0.5 sm:-right-1 min-w-[16px] h-[16px] sm:min-w-[18px] sm:h-[18px] px-0.5 sm:px-1 bg-indigo-600 text-white text-[9px] sm:text-[10px] font-black rounded-full flex items-center justify-center shadow-sm tabular-nums"
                         id="notif-unread-badge"
                       >
                         {unreadCount > 9 ? "9+" : unreadCount}
@@ -2362,18 +2364,19 @@ function AppContent() {
               >
                 <button 
                   onClick={() => setShowUserMenu(!showUserMenu)}
-                  className="flex items-center gap-1.5 p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors" 
+                  className="flex items-center p-0.5 sm:p-1 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0" 
                   id="btn-user-menu"
+                  aria-label={userProfile.displayName || "User menu"}
                 >
                   <img
                     src={userProfile.photoURL || `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(userProfile.displayName)}`}
                     alt={userProfile.displayName}
-                    className="h-7 w-7 sm:h-8 sm:w-8 rounded-full object-cover border border-slate-100 dark:border-slate-800"
+                    className="h-7 w-7 sm:h-8 sm:w-8 rounded-full object-cover border border-slate-200 dark:border-slate-700"
                     referrerPolicy="no-referrer"
                   />
                 </button>
 
-                <div className={`absolute right-0 top-10 w-52 bg-white dark:bg-slate-900 rounded-2xl border border-slate-100 dark:border-slate-800 p-2 shadow-xl transition-all animate-fade-in z-50 ${showUserMenu ? "block" : "hidden group-hover:block"}`}>
+                <div className={`absolute right-0 top-9 sm:top-10 w-52 max-w-[calc(100vw-1rem)] bg-white dark:bg-slate-900 rounded-2xl border border-slate-100 dark:border-slate-800 p-2 shadow-xl transition-all animate-fade-in z-50 ${showUserMenu ? "block" : "hidden group-hover:block"}`}>
                   <div className="px-2 py-1.5 border-b border-slate-100 dark:border-slate-800/80 mb-1.5 space-y-1">
                     <div className="flex items-center justify-between gap-1.5">
                       <p className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{userProfile.displayName}</p>
@@ -2431,7 +2434,7 @@ function AppContent() {
             ) : (
               <button
                 onClick={() => { setIsSignUp(false); setShowAuthModal(true); }}
-                className="px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] sm:text-xs font-extrabold tracking-tight transition-all shadow-md shadow-indigo-500/10 shrink-0 flex items-center justify-center"
+                className="px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] sm:text-xs font-extrabold tracking-tight transition-all shadow-md shadow-indigo-500/10 shrink-0 whitespace-nowrap flex items-center justify-center"
                 id="btn-signin-modal-trigger"
               >
                 {t("signin")}
@@ -2439,37 +2442,47 @@ function AppContent() {
             )}
 
           </div>
+          </div>
+
+          {/* Mobile Brand Tagline Line (keeps full tagline legible without clipping header icons) */}
+          <p
+            onClick={() => navigateTo("landing")}
+            className="sm:hidden text-[8.5px] font-semibold text-gray-500 dark:text-gray-400 tracking-[0.12em] uppercase leading-none pl-[34px] -mt-0.5 truncate cursor-pointer"
+            id="header-mobile-tagline"
+          >
+            Discover. Download. Experience.
+          </p>
         </div>
 
         {/* Mobile Quick Navigation Strip */}
-        <nav className="flex md:hidden items-center gap-2 overflow-x-auto pb-0.5 pt-1 border-t border-slate-100/80 dark:border-slate-800/80 text-[11px] font-bold text-slate-600 dark:text-slate-300" aria-label="Mobile navigation" id="header-mobile-nav">
+        <nav className="flex md:hidden items-center justify-between gap-1 overflow-x-auto pb-0.5 pt-1 border-t border-slate-100/80 dark:border-slate-800/80 text-[11px] font-bold text-slate-600 dark:text-slate-300" aria-label="Mobile navigation" id="header-mobile-nav">
           <button
             onClick={() => navigateTo("landing")}
-            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "landing" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+            className={`px-2 py-1 rounded-lg shrink-0 whitespace-nowrap ${activeView === "landing" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
           >
             {t("Catalog", "Catalog")}
           </button>
           <button
             onClick={() => navigateTo("about")}
-            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "about" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+            className={`px-2 py-1 rounded-lg shrink-0 whitespace-nowrap ${activeView === "about" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
           >
             {t("About", "About")}
           </button>
           <button
             onClick={() => navigateTo("policies")}
-            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "policies" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+            className={`px-2 py-1 rounded-lg shrink-0 whitespace-nowrap ${activeView === "policies" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
           >
             {t("Policies", "Policies")}
           </button>
           <button
             onClick={() => navigateTo("faq")}
-            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "faq" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+            className={`px-2 py-1 rounded-lg shrink-0 whitespace-nowrap ${activeView === "faq" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
           >
             {t("FAQ", "FAQ")}
           </button>
           <button
             onClick={() => navigateTo("contact")}
-            className={`px-2.5 py-1 rounded-lg shrink-0 ${activeView === "contact" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
+            className={`px-2 py-1 rounded-lg shrink-0 whitespace-nowrap ${activeView === "contact" ? "bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 font-extrabold" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}
           >
             {t("Contact", "Contact")}
           </button>
