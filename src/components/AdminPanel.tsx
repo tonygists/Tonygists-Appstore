@@ -703,6 +703,45 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   // About info state
   const [aboutInfo, setAboutInfo] = useState<AboutInfoSettings>(DEFAULT_ABOUT_INFO);
   const [isSavingAbout, setIsSavingAbout] = useState(false);
+  const [isAboutDirty, setIsAboutDirty] = useState(false);
+  const isAboutDirtyRef = useRef(false);
+  const updateAboutInfoDraft = (updater: React.SetStateAction<AboutInfoSettings>) => {
+    isAboutDirtyRef.current = true;
+    setIsAboutDirty(true);
+    setAboutInfo(updater);
+  };
+  const handleSaveAboutInfo = async () => {
+    setIsSavingAbout(true);
+    setSuccessMsg(null);
+    setErrorMsg(null);
+    try {
+      const payloadToSave: AboutInfoSettings = {
+        ...aboutInfo,
+        aboutItems: (aboutInfo.aboutItems || []).map((it, idx) => ({
+          ...it,
+          id: typeof it.id === "string" && it.id.trim() ? it.id : `item-${Date.now()}-${idx}`
+        })),
+        securityPoints: (aboutInfo.securityPoints || []).map((pt, idx) => ({
+          ...pt,
+          id: typeof pt.id === "string" && pt.id.trim() ? pt.id : `sec-${Date.now()}-${idx}`
+        }))
+      };
+      const result = await saveAboutInfo(payloadToSave);
+      const savedData: AboutInfoSettings =
+        result?.data && typeof result.data === "object"
+          ? { ...DEFAULT_ABOUT_INFO, ...payloadToSave, ...result.data }
+          : payloadToSave;
+      isAboutDirtyRef.current = false;
+      setIsAboutDirty(false);
+      setAboutInfo(savedData);
+      setSuccessMsg("About Section configuration updated successfully!");
+      if (onAppModified) await onAppModified();
+    } catch (e: any) {
+      setErrorMsg("Failed to save About Section settings: " + (e?.message || String(e)));
+    } finally {
+      setIsSavingAbout(false);
+    }
+  };
   const [newItemLabel, setNewItemLabel] = useState("");
   const [newItemValue, setNewItemValue] = useState("");
   const [newItemIsLink, setNewItemIsLink] = useState(false);
@@ -1635,7 +1674,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         setPaymentSettings(pSettings);
         setPremiumRequests(pReqs);
       }
-      if (canFetchAbout && aInfo) setAboutInfo(aInfo);
+      if (canFetchAbout && aInfo && !isAboutDirtyRef.current) setAboutInfo(aInfo);
       if (canFetchHtml && allHtmlBlocks) {
         setHtmlBlocks(allHtmlBlocks);
         localStorage.setItem("html_blocks_cache", JSON.stringify(allHtmlBlocks));
@@ -7959,29 +7998,23 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     Add, edit, or delete items, security disclosures, and PWA details displayed in the public store footer.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={isSavingAbout}
-                  onClick={async () => {
-                    setIsSavingAbout(true);
-                    setSuccessMsg(null);
-                    setErrorMsg(null);
-                    try {
-                      await saveAboutInfo(aboutInfo);
-                      setSuccessMsg("About Section configuration updated successfully!");
-                      if (onAppModified) await onAppModified();
-                    } catch (e: any) {
-                      setErrorMsg("Failed to save About Section settings: " + (e?.message || String(e)));
-                    } finally {
-                      setIsSavingAbout(false);
-                    }
-                  }}
-                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-2 self-start sm:self-auto cursor-pointer"
-                  id="save-about-settings-btn"
-                >
-                  <CheckCircle className="h-4 w-4" />
-                  {isSavingAbout ? "Saving..." : "Save About Settings"}
-                </button>
+                  <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                    {isAboutDirty && (
+                      <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                        Unsaved changes
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isSavingAbout}
+                      onClick={handleSaveAboutInfo}
+                      className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-2 cursor-pointer"
+                      id="save-about-settings-btn"
+                    >
+                      <CheckCircle className="h-4 w-4" />
+                      {isSavingAbout ? "Saving..." : "Save About Settings"}
+                    </button>
+                  </div>
               </div>
 
               {/* Column 1: About Info Items */}
@@ -7992,7 +8025,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <input
                       type="text"
                       value={aboutInfo.aboutTitle || ""}
-                      onChange={(e) => setAboutInfo(prev => ({ ...prev, aboutTitle: e.target.value }))}
+                      onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, aboutTitle: e.target.value }))}
                       className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white"
                       placeholder="About TonyGists App Store"
                     />
@@ -8009,9 +8042,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           value={item.label}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setAboutInfo(prev => ({
+                            updateAboutInfoDraft(prev => ({
                               ...prev,
-                              aboutItems: prev.aboutItems.map(it => it.id === item.id ? { ...it, label: val } : it)
+                              aboutItems: prev.aboutItems.map((it, i) => i === idx ? { ...it, label: val } : it)
                             }));
                           }}
                           placeholder="Label (e.g. Version:)"
@@ -8022,9 +8055,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           value={item.value}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setAboutInfo(prev => ({
+                            updateAboutInfoDraft(prev => ({
                               ...prev,
-                              aboutItems: prev.aboutItems.map(it => it.id === item.id ? { ...it, value: val } : it)
+                              aboutItems: prev.aboutItems.map((it, i) => i === idx ? { ...it, value: val } : it)
                             }));
                           }}
                           placeholder="Value (e.g. 1.0.0)"
@@ -8036,9 +8069,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             checked={!!item.isLink}
                             onChange={(e) => {
                               const checked = e.target.checked;
-                              setAboutInfo(prev => ({
+                              updateAboutInfoDraft(prev => ({
                                 ...prev,
-                                aboutItems: prev.aboutItems.map(it => it.id === item.id ? { ...it, isLink: checked } : it)
+                                aboutItems: prev.aboutItems.map((it, i) => i === idx ? { ...it, isLink: checked } : it)
                               }));
                             }}
                             className="rounded border-slate-300 text-indigo-600"
@@ -8051,9 +8084,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             value={item.linkUrl || ""}
                             onChange={(e) => {
                               const val = e.target.value;
-                              setAboutInfo(prev => ({
+                              updateAboutInfoDraft(prev => ({
                                 ...prev,
-                                aboutItems: prev.aboutItems.map(it => it.id === item.id ? { ...it, linkUrl: val } : it)
+                                aboutItems: prev.aboutItems.map((it, i) => i === idx ? { ...it, linkUrl: val } : it)
                               }));
                             }}
                             placeholder="URL (e.g. https://...)"
@@ -8063,9 +8096,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <button
                           type="button"
                           onClick={() => {
-                            setAboutInfo(prev => ({
+                            updateAboutInfoDraft(prev => ({
                               ...prev,
-                              aboutItems: prev.aboutItems.filter(it => it.id !== item.id)
+                              aboutItems: prev.aboutItems.filter((_, i) => i !== idx)
                             }));
                           }}
                           className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer self-end sm:self-auto"
@@ -8126,7 +8159,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             isLink: newItemIsLink,
                             linkUrl: newItemIsLink ? newItemLinkUrl.trim() : ""
                           };
-                          setAboutInfo(prev => ({ ...prev, aboutItems: [...prev.aboutItems, newItem] }));
+                          updateAboutInfoDraft(prev => ({ ...prev, aboutItems: [...prev.aboutItems, newItem] }));
                           setNewItemLabel("");
                           setNewItemValue("");
                           setNewItemIsLink(false);
@@ -8138,6 +8171,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       </button>
                     </div>
                   </div>
+                  <div className="flex justify-end pt-2">
+                    <button
+                      type="button"
+                      disabled={isSavingAbout}
+                      onClick={handleSaveAboutInfo}
+                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle className="h-3.5 w-3.5" />
+                      {isSavingAbout ? "Saving..." : "Save About Changes"}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -8148,7 +8192,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   <input
                     type="text"
                     value={aboutInfo.securityTitle || ""}
-                    onChange={(e) => setAboutInfo(prev => ({ ...prev, securityTitle: e.target.value }))}
+                    onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, securityTitle: e.target.value }))}
                     className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white"
                     placeholder="Security & Integrity"
                   />
@@ -8164,7 +8208,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           value={pt.text}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setAboutInfo(prev => ({
+                            updateAboutInfoDraft(prev => ({
                               ...prev,
                               securityPoints: prev.securityPoints.map(p => p.id === pt.id ? { ...p, text: val } : p)
                             }));
@@ -8174,7 +8218,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <button
                           type="button"
                           onClick={() => {
-                            setAboutInfo(prev => ({
+                            updateAboutInfoDraft(prev => ({
                               ...prev,
                               securityPoints: prev.securityPoints.filter(p => p.id !== pt.id)
                             }));
@@ -8205,7 +8249,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           id: `sec-${Date.now()}`,
                           text: newSecurityText.trim()
                         };
-                        setAboutInfo(prev => ({ ...prev, securityPoints: [...prev.securityPoints, newPt] }));
+                        updateAboutInfoDraft(prev => ({ ...prev, securityPoints: [...prev.securityPoints, newPt] }));
                         setNewSecurityText("");
                       }}
                       className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap"
@@ -8224,7 +8268,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <input
                       type="text"
                       value={aboutInfo.pwaTitle || ""}
-                      onChange={(e) => setAboutInfo(prev => ({ ...prev, pwaTitle: e.target.value }))}
+                      onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, pwaTitle: e.target.value }))}
                       className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white"
                       placeholder="Certified PWA"
                     />
@@ -8235,7 +8279,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     <input
                       type="text"
                       value={aboutInfo.pwaBadgeText || ""}
-                      onChange={(e) => setAboutInfo(prev => ({ ...prev, pwaBadgeText: e.target.value }))}
+                      onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, pwaBadgeText: e.target.value }))}
                       className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-indigo-600 dark:text-indigo-400"
                       placeholder="● PLATFORM ENGAGED & SECURED"
                     />
@@ -8247,7 +8291,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   <textarea
                     rows={3}
                     value={aboutInfo.pwaDescription || ""}
-                    onChange={(e) => setAboutInfo(prev => ({ ...prev, pwaDescription: e.target.value }))}
+                    onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, pwaDescription: e.target.value }))}
                     className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs text-slate-900 dark:text-white"
                     placeholder="This application has been optimized to execute as a Progressive Web App..."
                   />
@@ -8289,7 +8333,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       <button
                         type="button"
                         disabled={!(isSuperAdmin || can("settings.seo_manage"))}
-                        onClick={() => setAboutInfo(prev => ({ ...prev, showPublicSeoLinks: !prev.showPublicSeoLinks }))}
+                        onClick={() => updateAboutInfoDraft(prev => ({ ...prev, showPublicSeoLinks: !prev.showPublicSeoLinks }))}
                         className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
                           aboutInfo.showPublicSeoLinks ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
                         } ${!(isSuperAdmin || can("settings.seo_manage")) ? 'opacity-50 cursor-not-allowed' : ''}`}
@@ -8326,7 +8370,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           type="text"
                           disabled={!(isSuperAdmin || can("settings.seo_manage"))}
                           value={aboutInfo.customSeoPageUrl || "/site-directory"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, customSeoPageUrl: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, customSeoPageUrl: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-indigo-600 dark:text-indigo-400"
                           placeholder="/site-directory"
                         />
@@ -8337,7 +8381,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           type="text"
                           disabled={!(isSuperAdmin || can("settings.seo_manage"))}
                           value={aboutInfo.customSeoPageTitle || "TonyGists App Store Site Directory & Index"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, customSeoPageTitle: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, customSeoPageTitle: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
                           placeholder="TonyGists App Store Site Directory & Index"
                         />
@@ -8369,7 +8413,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                     type="button"
                     onClick={() => {
                       if (window.confirm("Are you sure you want to reset the Privacy Policy to the default official 16-section GDPR policy?")) {
-                        setAboutInfo(prev => ({
+                        updateAboutInfoDraft(prev => ({
                           ...prev,
                           customPrivacyPolicyUrl: "/privacy",
                           customPrivacyPolicyTitle: "Privacy Policy for Tonygists App Store",
@@ -8398,7 +8442,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                       </span>
                       <button
                         type="button"
-                        onClick={() => setAboutInfo(prev => ({ ...prev, showPublicPrivacyPolicy: !(prev.showPublicPrivacyPolicy ?? true) }))}
+                        onClick={() => updateAboutInfoDraft(prev => ({ ...prev, showPublicPrivacyPolicy: !(prev.showPublicPrivacyPolicy ?? true) }))}
                         className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
                           (aboutInfo.showPublicPrivacyPolicy ?? true) ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
                         }`}
@@ -8434,7 +8478,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <input
                           type="text"
                           value={aboutInfo.customPrivacyPolicyUrl || "/privacy"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, customPrivacyPolicyUrl: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, customPrivacyPolicyUrl: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-emerald-600 dark:text-emerald-400"
                           placeholder="/privacy"
                         />
@@ -8444,7 +8488,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <input
                           type="text"
                           value={aboutInfo.customPrivacyPolicyTitle || "Privacy Policy for TonyGists APK Store"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, customPrivacyPolicyTitle: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, customPrivacyPolicyTitle: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
                           placeholder="Privacy Policy for TonyGists APK Store"
                         />
@@ -8454,7 +8498,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <input
                           type="text"
                           value={aboutInfo.privacyPolicyEffectiveDate || "July 28, 2026"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, privacyPolicyEffectiveDate: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, privacyPolicyEffectiveDate: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
                           placeholder="July 28, 2026"
                         />
@@ -8464,7 +8508,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                         <input
                           type="text"
                           value={aboutInfo.privacyPolicyLastUpdated || "July 28, 2026"}
-                          onChange={(e) => setAboutInfo(prev => ({ ...prev, privacyPolicyLastUpdated: e.target.value }))}
+                          onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, privacyPolicyLastUpdated: e.target.value }))}
                           className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
                           placeholder="July 28, 2026"
                         />
@@ -8479,7 +8523,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   <textarea
                     rows={3}
                     value={aboutInfo.privacyPolicyIntro || ""}
-                    onChange={(e) => setAboutInfo(prev => ({ ...prev, privacyPolicyIntro: e.target.value }))}
+                    onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, privacyPolicyIntro: e.target.value }))}
                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs text-slate-900 dark:text-white"
                     placeholder="Welcome to TonyGists APK Store..."
                   />
@@ -8503,7 +8547,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             value={sec.title}
                             onChange={(e) => {
                               const val = e.target.value;
-                              setAboutInfo(prev => {
+                              updateAboutInfoDraft(prev => {
                                 const current = prev.privacyPolicySections || DEFAULT_PRIVACY_SECTIONS;
                                 return {
                                   ...prev,
@@ -8517,7 +8561,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           <button
                             type="button"
                             onClick={() => {
-                              setAboutInfo(prev => {
+                              updateAboutInfoDraft(prev => {
                                 const current = prev.privacyPolicySections || DEFAULT_PRIVACY_SECTIONS;
                                 return {
                                   ...prev,
@@ -8536,7 +8580,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           value={sec.content}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setAboutInfo(prev => {
+                            updateAboutInfoDraft(prev => {
                               const current = prev.privacyPolicySections || DEFAULT_PRIVACY_SECTIONS;
                               return {
                                 ...prev,
@@ -8580,7 +8624,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             title: newPrivacySectionTitle.trim(),
                             content: newPrivacySectionContent.trim()
                           };
-                          setAboutInfo(prev => {
+                          updateAboutInfoDraft(prev => {
                             const current = prev.privacyPolicySections || DEFAULT_PRIVACY_SECTIONS;
                             return {
                               ...prev,
@@ -8604,11 +8648,29 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   <textarea
                     rows={3}
                     value={aboutInfo.privacyPolicyCommitment || ""}
-                    onChange={(e) => setAboutInfo(prev => ({ ...prev, privacyPolicyCommitment: e.target.value }))}
+                    onChange={(e) => updateAboutInfoDraft(prev => ({ ...prev, privacyPolicyCommitment: e.target.value }))}
                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs text-slate-900 dark:text-white"
                     placeholder="TonyGists APK Store is committed to..."
                   />
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+                {isAboutDirty && (
+                  <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
+                    Unsaved changes
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={isSavingAbout}
+                  onClick={handleSaveAboutInfo}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md transition-all active:scale-95 flex items-center gap-2 cursor-pointer"
+                  id="save-about-settings-btn-bottom"
+                >
+                  <CheckCircle className="h-4 w-4" />
+                  {isSavingAbout ? "Saving..." : "Save About Settings"}
+                </button>
               </div>
             </div>
           )}

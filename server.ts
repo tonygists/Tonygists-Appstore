@@ -6920,16 +6920,35 @@ async function startServer() {
         }
       }
 
-      const col = loadLocalCollection(colName);
-      const docData = col[docId];
-      if (!docData) {
-        return res.status(404).json({ success: false, error: "Document not found" });
-      }
-      const payloadData = colName === "users" ? sanitizeUserOutput({ id: docId, ...docData }) : { id: docId, ...docData };
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       res.setHeader("Pragma", "no-cache");
       res.setHeader("Expires", "0");
       res.setHeader("Surrogate-Control", "no-store");
+
+      if (colName === "settings") {
+        const kvRows = await executeD1Sql(
+          "SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1",
+          [colName, docId]
+        ).catch(() => []);
+        if (kvRows?.[0]?.data) {
+          try {
+            const parsed = JSON.parse(String(kvRows[0].data));
+            if (parsed && typeof parsed === "object") {
+              return res.json({ success: true, data: { id: docId, ...parsed } });
+            }
+          } catch {}
+        }
+      }
+
+      const col = loadLocalCollection(colName);
+      const docData = col[docId];
+      if (!docData) {
+        if (colName === "settings" && (docId === "about" || docId === "about_info")) {
+          return res.json({ success: true, data: null });
+        }
+        return res.status(404).json({ success: false, error: "Document not found" });
+      }
+      const payloadData = colName === "users" ? sanitizeUserOutput({ id: docId, ...docData }) : { id: docId, ...docData };
       return res.json({ success: true, data: payloadData });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || String(err) });
@@ -6973,7 +6992,21 @@ async function startServer() {
       }
 
       const col = loadLocalCollection(colName);
-      const existing = col[docId] || {};
+      let existing = col[docId] || {};
+      if (colName === "settings") {
+        const kvRows = await executeD1Sql(
+          "SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1",
+          [colName, docId]
+        ).catch(() => []);
+        if (kvRows?.[0]?.data) {
+          try {
+            const parsed = JSON.parse(String(kvRows[0].data));
+            if (parsed && typeof parsed === "object") {
+              existing = { ...existing, ...parsed };
+            }
+          } catch {}
+        }
+      }
 
       const incoming = { ...req.body };
       // Never allow privilege self-escalation via /api/db/users/:uid
@@ -7009,12 +7042,28 @@ async function startServer() {
         }
       }
 
+      const nowIso = new Date().toISOString();
       const merged = colName === "apps" 
         ? mergeAndProtectApp(existing, incoming)
-        : { ...existing, ...incoming };
+        : colName === "settings"
+          ? { ...existing, ...incoming, id: incoming.id || existing.id || docId, updatedAt: nowIso }
+          : { ...existing, ...incoming };
+
+      if (colName === "settings") {
+        await executeD1Sql(
+          `INSERT INTO kv_documents (collection, id, data, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+          [colName, docId, JSON.stringify(merged), nowIso]
+        );
+      }
 
       col[docId] = merged;
       saveLocalCollection(colName);
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      res.setHeader("Surrogate-Control", "no-store");
       return res.json({ success: true, data: colName === "users" ? sanitizeUserOutput({ id: docId, ...merged }) : { id: docId, ...merged } });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || String(err) });

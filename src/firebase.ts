@@ -1017,6 +1017,7 @@ export async function saveAboutInfo(info: any) {
   const res = await fetch("/api/db/settings/about", {
     method: "POST",
     headers,
+    cache: "no-store",
     body: JSON.stringify(info)
   });
   if (!res.ok) {
@@ -1729,10 +1730,34 @@ export async function saveStorageRetentionSettings(settings: any) {
 
 export async function getAboutInfo(): Promise<AboutInfoSettings> {
   try {
-    const res = await fetch("/api/db/settings/about");
+    const res = await fetch(`/api/db/settings/about?t=${Date.now()}`, {
+      cache: "no-store",
+      headers: {
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache"
+      }
+    });
     if (res.ok) {
       const data = await res.json();
-      if (data && data.data) return { ...DEFAULT_ABOUT_INFO, ...data.data };
+      if (data && data.data && typeof data.data === "object") {
+        const merged: AboutInfoSettings = { ...DEFAULT_ABOUT_INFO, ...data.data };
+        if (Array.isArray(data.data.aboutItems)) {
+          merged.aboutItems = data.data.aboutItems.map((it: any, idx: number) => ({
+            id: typeof it?.id === "string" && it.id.trim() ? it.id : `item-${idx}`,
+            label: typeof it?.label === "string" ? it.label : "",
+            value: typeof it?.value === "string" ? it.value : "",
+            isLink: Boolean(it?.isLink),
+            linkUrl: typeof it?.linkUrl === "string" ? it.linkUrl : ""
+          }));
+        }
+        if (Array.isArray(data.data.securityPoints)) {
+          merged.securityPoints = data.data.securityPoints.map((pt: any, idx: number) => ({
+            id: typeof pt?.id === "string" && pt.id.trim() ? pt.id : `sec-${idx}`,
+            text: typeof pt?.text === "string" ? pt.text : ""
+          }));
+        }
+        return merged;
+      }
     }
   } catch (_) {}
   return DEFAULT_ABOUT_INFO;

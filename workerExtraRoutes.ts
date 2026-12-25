@@ -4542,17 +4542,25 @@ export async function handleExtendedWorkerRoutes(
       }
     }
 
+    const noStoreDbHeaders = {
+      ...headers,
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+      "Pragma": "no-cache",
+      "Expires": "0",
+      "Surrogate-Control": "no-store"
+    };
+
     if (method === "GET") {
       const row: any = await env.DB.prepare(
         "SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1"
       ).bind(colName, docId).first().catch(() => null);
       if (!row?.data) {
-        return Response.json({ success: true, data: null }, { headers });
+        return Response.json({ success: true, data: null }, { headers: noStoreDbHeaders });
       }
       try {
-        return Response.json({ success: true, data: JSON.parse(row.data) }, { headers });
+        return Response.json({ success: true, data: JSON.parse(row.data) }, { headers: noStoreDbHeaders });
       } catch {
-        return Response.json({ success: true, data: null }, { headers });
+        return Response.json({ success: true, data: null }, { headers: noStoreDbHeaders });
       }
     }
 
@@ -4580,12 +4588,12 @@ export async function handleExtendedWorkerRoutes(
         VALUES (?, ?, ?, ?)
         ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
       `).bind(colName, docId, JSON.stringify(record), now).run();
-      return Response.json({ success: true, data: record }, { headers });
+      return Response.json({ success: true, data: record }, { headers: noStoreDbHeaders });
     }
 
     if (method === "DELETE") {
       await env.DB.prepare("DELETE FROM kv_documents WHERE collection = ? AND id = ?").bind(colName, docId).run().catch(() => {});
-      return Response.json({ success: true, id: docId }, { headers });
+      return Response.json({ success: true, id: docId }, { headers: noStoreDbHeaders });
     }
   }
 
