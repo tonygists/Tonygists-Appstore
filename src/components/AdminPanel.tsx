@@ -134,6 +134,7 @@ import FraudReportModals from "./FraudReportModals";
 import CountdownManager from "./CountdownManager";
 import PopupManagement from "./PopupManagement";
 import GreetingClockCard from "./GreetingClockCard";
+import AutoReviewManager from "./AutoReviewManager";
 import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
@@ -290,6 +291,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [isLoadingR2Diagnostics, setIsLoadingR2Diagnostics] = useState(false);
   const [isBatchMigratingApks, setIsBatchMigratingApks] = useState(false);
   const [isEditorialReview, setIsEditorialReview] = useState(false);
+  const [autoReviewFocusTick, setAutoReviewFocusTick] = useState(0);
 
   // Publishing Diagnostics & Audit Logs State
   const [publishingDiagnostics, setPublishingDiagnostics] = useState<any | null>(null);
@@ -7839,11 +7841,24 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
 
           {/* REVIEWS TAB */}
           {activeTab === "reviews" && tabVisibility["reviews"] && (
-            <div className="bg-white dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-6" id="reviews-manager">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5 pb-2 border-b border-slate-100 dark:border-slate-800">
-                <MessageSquare className="h-4 w-4 text-indigo-500" />
-                Moderate Customer Reviews
-              </h3>
+            <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-6" id="reviews-manager">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <MessageSquare className="h-4 w-4 text-indigo-500" />
+                  Moderate Customer Reviews
+                </h3>
+                {(can("reviews.reply") || can("reviews.moderate")) && (
+                  <button
+                    type="button"
+                    onClick={() => setAutoReviewFocusTick((n) => n + 1)}
+                    id="open-auto-review-generator-btn"
+                    className="self-start sm:self-auto inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Auto Generate Reviews
+                  </button>
+                )}
+              </div>
 
               {/* WRITE AN APP REVIEW FORM */}
               {(can("reviews.reply") || can("reviews.moderate")) && (
@@ -7938,6 +7953,19 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   </div>
                 </form>
                 </div>
+              )}
+
+              {/* ADVANCED AUTO REVIEW GENERATOR & MANAGEMENT WORKSPACE */}
+              {(can("reviews.reply") || can("reviews.moderate")) && (
+                <AutoReviewManager
+                  apps={apps}
+                  canModerate={can("reviews.moderate") || isSuperAdmin || isAdmin}
+                  canManageSettings={can("settings.manage") || can("reviews.moderate") || isSuperAdmin || isAdmin}
+                  focusTrigger={autoReviewFocusTick}
+                  onReviewsChanged={() => {
+                    loadData();
+                  }}
+                />
               )}
 
               <div className="space-y-4" id="moderator-reviews-list">

@@ -65,6 +65,29 @@ import {
   type PopupDbRow,
   type PopupStorageAdapter,
 } from "./src/lib/popupService";
+import {
+  DEFAULT_AUTO_REVIEW_SETTINGS,
+  computeCommentFingerprint,
+  isReservedReviewerName,
+  normalizeReviewerName,
+  sanitizeLanguage,
+  sanitizeReviewStatus,
+  clampRating,
+  type AppMetadataForPrompt,
+  type AppReviewStats,
+  type AutoReviewSettings,
+  type ReviewGenerationJob,
+  type ReviewerNameRecord,
+} from "./src/lib/autoReviewConfig";
+import {
+  handleAutoReviewApiRoute,
+  formatReviewRow,
+  callCloudflareWorkersAi,
+  callGeminiInteractionsRest,
+  type AutoReviewStorageAdapter,
+  type ReviewDbRow,
+  type ReviewListQuery,
+} from "./src/lib/autoReviewService";
 
 export interface WorkerEnv {
   DB: D1Database;
@@ -81,6 +104,10 @@ export interface WorkerEnv {
   EMAIL_FROM?: string;
   MFA_ENCRYPTION_KEY?: string;
   TOTP_ENCRYPTION_SECRET?: string;
+  AI?: any;
+  GEMINI_API_KEY?: string;
+  REVIEW_QUEUE?: any;
+  TURNSTILE_SECRET_KEY?: string;
   ASSETS?: Fetcher | {
     fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   };
@@ -749,6 +776,417 @@ export function createWorkerPopupAdapter(env: WorkerEnv): PopupStorageAdapter {
         .run()
         .catch(() => {});
     },
+  };
+}
+
+function parseWorkerJsonStringArray(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map((x) => String(x || "").trim()).filter(Boolean);
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map((x) => String(x || "").trim()).filter(Boolean);
+    } catch {
+      return raw.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  return [];
+}
+
+function mapWorkerAppMeta(row: any): AppMetadataForPrompt {
+  return {
+    id: String(row.id || ""),
+    name: String(row.name || row.id || "Unknown App"),
+    description: String(row.description || row.short_description || ""),
+    shortDescription: String(row.short_description || ""),
+    fullDescription: String(row.full_description || row.long_description || ""),
+    category: String(row.category || "Android App"),
+    developer: String(row.developer || "Tonygists Media and Tech Hub"),
+    version: String(row.version || "1.0"),
+    apkFileSize: String(row.apk_file_size || ""),
+    minAndroid: String(row.min_android || "Android 8.0+"),
+    targetAndroid: String(row.target_android || "Android 14"),
+    keyFeatures: parseWorkerJsonStringArray(row.key_features),
+    permissions: parseWorkerJsonStringArray(row.permissions_required),
+    price: Number(row.price || 0),
+    isFree: row.is_free === undefined ? true : Boolean(row.is_free),
+    tags: parseWorkerJsonStringArray(row.tags),
+  };
+}
+
+function emptyWorkerReviewStats(appId: string): AppReviewStats {
+  return {
+    appId,
+    totalPublished: 0,
+    totalAiEditorial: 0,
+    totalOfficialEditorial: 0,
+    totalCustomer: 0,
+    totalPending: 0,
+    totalDrafts: 0,
+    totalRejected: 0,
+    averageRating: 0,
+    distribution: [0, 0, 0, 0, 0],
+  };
+}
+
+function mapWorkerStatsRow(appId: string, row: any): AppReviewStats {
+  const totalPublished = Number(row?.total_published || 0);
+  const avgRaw = totalPublished > 0 ? Number(row?.avg_rating || 0) : 0;
+  return {
+    appId,
+    totalPublished,
+    totalAiEditorial: Number(row?.total_ai_editorial || 0),
+    totalOfficialEditorial: Number(row?.total_official_editorial || 0),
+    totalCustomer: Number(row?.total_customer || 0),
+    totalPending: Number(row?.total_pending || 0),
+    totalDrafts: Number(row?.total_drafts || 0),
+    totalRejected: Number(row?.total_rejected || 0),
+    averageRating: totalPublished > 0 ? Math.round(avgRaw * 10) / 10 : 0,
+    distribution: [
+      Number(row?.star_1 || 0),
+      Number(row?.star_2 || 0),
+      Number(row?.star_3 || 0),
+      Number(row?.star_4 || 0),
+      Number(row?.star_5 || 0),
+    ],
+  };
+}
+
+const WORKER_REVIEW_STATS_SQL = `
+  COUNT(CASE WHEN status = 'published' THEN 1 END) AS total_published,
+  COUNT(CASE WHEN status = 'published' AND (ai_generated = 1 OR review_type = 'ai_editorial') THEN 1 END) AS total_ai_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND (review_type = 'editorial' OR is_editorial = 1) THEN 1 END) AS total_official_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'customer' AND is_editorial = 0 THEN 1 END) AS total_customer,
+  COUNT(CASE WHEN status = 'pending' THEN 1 END) AS total_pending,
+  COUNT(CASE WHEN status = 'draft' THEN 1 END) AS total_drafts,
+  COUNT(CASE WHEN status = 'rejected' THEN 1 END) AS total_rejected,
+  AVG(CASE WHEN status = 'published' THEN rating END) AS avg_rating,
+  COUNT(CASE WHEN status = 'published' AND ROUND(rating) <= 1 THEN 1 END) AS star_1,
+  COUNT(CASE WHEN status = 'published' AND ROUND(rating) = 2 THEN 1 END) AS star_2,
+  COUNT(CASE WHEN status = 'published' AND ROUND(rating) = 3 THEN 1 END) AS star_3,
+  COUNT(CASE WHEN status = 'published' AND ROUND(rating) = 4 THEN 1 END) AS star_4,
+  COUNT(CASE WHEN status = 'published' AND ROUND(rating) >= 5 THEN 1 END) AS star_5
+`;
+
+function mapWorkerJobRow(row: any): ReviewGenerationJob {
+  return {
+    id: String(row.id || ""),
+    jobType: row.job_type === "bulk" ? "bulk" : "single",
+    targetAppIds: parseWorkerJsonStringArray(row.target_app_ids),
+    requestedPerApp: Number(row.requested_per_app || 1),
+    writingStyle: String(row.writing_style || "Professional"),
+    language: String(row.language || "English"),
+    status: (["queued", "processing", "completed", "partial", "failed"].includes(row.status) ? row.status : "queued") as ReviewGenerationJob["status"],
+    totalTargetCount: Number(row.total_target_count || 0),
+    generatedCount: Number(row.generated_count || 0),
+    failedCount: Number(row.failed_count || 0),
+    appsTotal: Number(row.apps_total || 0),
+    appsProcessed: Number(row.apps_processed || 0),
+    provider: String(row.provider || ""),
+    model: String(row.model || ""),
+    errorSummary: String(row.error_summary || ""),
+    createdBy: String(row.created_by || ""),
+    createdByEmail: String(row.created_by_email || ""),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || row.created_at || new Date().toISOString()),
+    completedAt: row.completed_at ? String(row.completed_at) : null,
+  };
+}
+
+export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorageAdapter {
+  return {
+    listApps: async () => {
+      const res = await env.DB.prepare(
+        "SELECT id, name, description, short_description, full_description, long_description, category, developer, version, apk_file_size, min_android, target_android, key_features, permissions_required, price, is_free FROM apps ORDER BY name ASC"
+      ).all().catch(() => ({ results: [] }));
+      return ((res?.results || []) as any[]).map(mapWorkerAppMeta);
+    },
+    getAppById: async (id: string) => {
+      const row = await env.DB.prepare(
+        "SELECT id, name, description, short_description, full_description, long_description, category, developer, version, apk_file_size, min_android, target_android, key_features, permissions_required, price, is_free FROM apps WHERE LOWER(id) = LOWER(?) LIMIT 1"
+      ).bind(id).first().catch(() => null);
+      return row ? mapWorkerAppMeta(row) : null;
+    },
+    listReviews: async (query: ReviewListQuery) => {
+      const where: string[] = [];
+      const args: any[] = [];
+      if (query.appId && query.appId !== "all") {
+        where.push("LOWER(app_id) = LOWER(?)");
+        args.push(query.appId);
+      }
+      if (query.status && query.status !== "all") {
+        where.push("status = ?");
+        args.push(query.status);
+      }
+      if (query.reviewType && query.reviewType !== "all") {
+        if (query.reviewType === "editorial_all") {
+          where.push("(review_type IN ('editorial', 'ai_editorial') OR is_editorial = 1 OR ai_generated = 1)");
+        } else {
+          where.push("review_type = ?");
+          args.push(query.reviewType);
+        }
+      }
+      if (query.aiGenerated === "true" || query.aiGenerated === "1") {
+        where.push("(ai_generated = 1 OR review_type = 'ai_editorial')");
+      } else if (query.aiGenerated === "false" || query.aiGenerated === "0") {
+        where.push("(ai_generated = 0 AND review_type != 'ai_editorial')");
+      }
+      if (query.rating && query.rating >= 1 && query.rating <= 5) {
+        where.push("ROUND(rating) = ?");
+        args.push(Math.round(query.rating));
+      }
+      if (query.search && query.search.trim()) {
+        const q = `%${query.search.trim().toLowerCase()}%`;
+        where.push("(LOWER(COALESCE(reviewer_name, user_name, '')) LIKE ? OR LOWER(COALESCE(comment, '')) LIKE ? OR LOWER(COALESCE(app_id, '')) LIKE ?)");
+        args.push(q, q, q);
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+      let orderSql = "ORDER BY created_at DESC";
+      if (query.sort === "oldest") orderSql = "ORDER BY created_at ASC";
+      else if (query.sort === "highest") orderSql = "ORDER BY rating DESC, created_at DESC";
+      else if (query.sort === "lowest") orderSql = "ORDER BY rating ASC, created_at DESC";
+      else if (query.sort === "helpful") orderSql = "ORDER BY helpful_count DESC, created_at DESC";
+
+      const limit = Math.max(1, Math.min(200, Number(query.limit || 25)));
+      const page = Math.max(1, Number(query.page || 1));
+      const offset = (page - 1) * limit;
+
+      const cntRow: any = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM reviews ${whereSql}`).bind(...args).first().catch(() => null);
+      const res = await env.DB.prepare(`SELECT * FROM reviews ${whereSql} ${orderSql} LIMIT ? OFFSET ?`).bind(...args, limit, offset).all().catch(() => ({ results: [] }));
+      return { rows: (res?.results || []) as ReviewDbRow[], total: Number(cntRow?.cnt || 0) };
+    },
+    getReviewById: async (id: string) => {
+      const row = await env.DB.prepare("SELECT * FROM reviews WHERE id = ? LIMIT 1").bind(id).first().catch(() => null);
+      return (row as ReviewDbRow) || null;
+    },
+    insertReview: async (row: ReviewDbRow) => {
+      await env.DB.prepare(
+        `INSERT INTO reviews (
+          id, app_id, user_id, user_name, reviewer_name, user_email, rating, comment,
+          helpful_count, is_editorial, editorial_title, review_type, ai_generated, status,
+          writing_style, language, comment_hash, generation_job_id, approved_at, approved_by,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        row.id, row.app_id, row.user_id, row.user_name, row.reviewer_name, row.user_email,
+        row.rating, row.comment, row.helpful_count, row.is_editorial, row.editorial_title,
+        row.review_type, row.ai_generated, row.status, row.writing_style, row.language,
+        row.comment_hash, row.generation_job_id, row.approved_at, row.approved_by,
+        row.created_at, row.updated_at
+      ).run();
+    },
+    updateReview: async (id: string, patch: Partial<ReviewDbRow>) => {
+      const keys = Object.keys(patch) as Array<keyof ReviewDbRow>;
+      if (keys.length === 0) return;
+      const setClause = keys.map((k) => `${k} = ?`).join(", ");
+      const values = keys.map((k) => (patch[k] === undefined ? null : patch[k]));
+      await env.DB.prepare(`UPDATE reviews SET ${setClause} WHERE id = ?`).bind(...values, id).run();
+    },
+    deleteReview: async (id: string) => {
+      await env.DB.prepare("DELETE FROM reviews WHERE id = ?").bind(id).run();
+    },
+    getAppReviewStats: async (appId: string) => {
+      const row = await env.DB.prepare(`SELECT ${WORKER_REVIEW_STATS_SQL} FROM reviews WHERE LOWER(app_id) = LOWER(?)`).bind(appId).first().catch(() => null);
+      return row ? mapWorkerStatsRow(appId, row) : emptyWorkerReviewStats(appId);
+    },
+    syncAppAggregates: async (appId: string) => {
+      const row = await env.DB.prepare(`SELECT ${WORKER_REVIEW_STATS_SQL} FROM reviews WHERE LOWER(app_id) = LOWER(?)`).bind(appId).first().catch(() => null);
+      const stats = row ? mapWorkerStatsRow(appId, row) : emptyWorkerReviewStats(appId);
+      const nextAvg = stats.totalPublished > 0 ? stats.averageRating : 5.0;
+      await env.DB.prepare("UPDATE apps SET reviews_count = ?, average_rating = ? WHERE LOWER(id) = LOWER(?)").bind(stats.totalPublished, nextAvg, appId).run().catch(() => {});
+      return stats;
+    },
+    getAllAppsReviewStats: async () => {
+      const res = await env.DB.prepare(`SELECT app_id, ${WORKER_REVIEW_STATS_SQL} FROM reviews GROUP BY LOWER(app_id)`).all().catch(() => ({ results: [] }));
+      return ((res?.results || []) as any[]).map((r) => mapWorkerStatsRow(String(r.app_id || ""), r));
+    },
+    getExistingCommentHashesForApp: async (appId: string) => {
+      const res = await env.DB.prepare("SELECT comment_hash, comment FROM reviews WHERE LOWER(app_id) = LOWER(?)").bind(appId).all().catch(() => ({ results: [] }));
+      const out = new Set<string>();
+      for (const r of (res?.results || []) as any[]) {
+        if (r.comment_hash) out.add(String(r.comment_hash));
+        else if (r.comment) out.add(computeCommentFingerprint(String(r.comment)));
+      }
+      return out;
+    },
+    getAllNormalizedReviewerNames: async () => {
+      const out = new Set<string>();
+      const [regRes, revRes] = await Promise.all([
+        env.DB.prepare("SELECT normalized_name FROM reviewer_names").all().catch(() => ({ results: [] })),
+        env.DB.prepare("SELECT reviewer_name, user_name FROM reviews").all().catch(() => ({ results: [] })),
+      ]);
+      for (const r of (regRes?.results || []) as any[]) {
+        if (r.normalized_name) out.add(String(r.normalized_name));
+      }
+      for (const r of (revRes?.results || []) as any[]) {
+        const n = normalizeReviewerName(String(r.reviewer_name || r.user_name || ""));
+        if (n) out.add(n);
+      }
+      return out;
+    },
+    listReviewerNames: async (params) => {
+      const where: string[] = [];
+      const args: any[] = [];
+      if (params.search && params.search.trim()) {
+        where.push("LOWER(display_name) LIKE ?");
+        args.push(`%${params.search.trim().toLowerCase()}%`);
+      }
+      if (params.appId && params.appId !== "all") {
+        where.push("LOWER(COALESCE(app_id, '')) = LOWER(?)");
+        args.push(params.appId);
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+      const limit = Math.max(1, Math.min(200, Number(params.limit || 50)));
+      const page = Math.max(1, Number(params.page || 1));
+      const offset = (page - 1) * limit;
+      const cntRow: any = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM reviewer_names ${whereSql}`).bind(...args).first().catch(() => null);
+      const res = await env.DB.prepare(`SELECT * FROM reviewer_names ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`).bind(...args, limit, offset).all().catch(() => ({ results: [] }));
+      return {
+        total: Number(cntRow?.cnt || 0),
+        rows: ((res?.results || []) as any[]).map((r) => ({
+          id: String(r.id),
+          displayName: String(r.display_name),
+          normalizedName: String(r.normalized_name),
+          appId: r.app_id ? String(r.app_id) : null,
+          reviewId: r.review_id ? String(r.review_id) : null,
+          source: r.source === "manual" ? "manual" : "auto",
+          createdAt: String(r.created_at || new Date().toISOString()),
+        })) as ReviewerNameRecord[],
+      };
+    },
+    getReviewerNameById: async (id: string) => {
+      const r: any = await env.DB.prepare("SELECT * FROM reviewer_names WHERE id = ? LIMIT 1").bind(id).first().catch(() => null);
+      if (!r) return null;
+      return {
+        id: String(r.id),
+        displayName: String(r.display_name),
+        normalizedName: String(r.normalized_name),
+        appId: r.app_id ? String(r.app_id) : null,
+        reviewId: r.review_id ? String(r.review_id) : null,
+        source: r.source === "manual" ? "manual" : "auto",
+        createdAt: String(r.created_at || new Date().toISOString()),
+      };
+    },
+    insertReviewerName: async (rec: ReviewerNameRecord) => {
+      await env.DB.prepare(
+        "INSERT INTO reviewer_names (id, display_name, normalized_name, app_id, review_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(rec.id, rec.displayName, rec.normalizedName, rec.appId, rec.reviewId, rec.source, rec.createdAt).run();
+    },
+    updateReviewerName: async (id: string, displayName: string, normalizedName: string) => {
+      await env.DB.prepare("UPDATE reviewer_names SET display_name = ?, normalized_name = ? WHERE id = ?").bind(displayName, normalizedName, id).run();
+    },
+    deleteReviewerName: async (id: string) => {
+      await env.DB.prepare("DELETE FROM reviewer_names WHERE id = ?").bind(id).run();
+    },
+    createJob: async (job: ReviewGenerationJob) => {
+      await env.DB.prepare(
+        `INSERT INTO review_generation_jobs (
+          id, job_type, target_app_ids, requested_per_app, writing_style, language, status,
+          total_target_count, generated_count, failed_count, apps_total, apps_processed,
+          provider, model, error_summary, created_by, created_by_email, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        job.id, job.jobType, JSON.stringify(job.targetAppIds), job.requestedPerApp,
+        job.writingStyle, job.language, job.status, job.totalTargetCount,
+        job.generatedCount, job.failedCount, job.appsTotal, job.appsProcessed,
+        job.provider, job.model, job.errorSummary, job.createdBy, job.createdByEmail,
+        job.createdAt, job.updatedAt, job.completedAt
+      ).run();
+    },
+    updateJob: async (job: ReviewGenerationJob) => {
+      await env.DB.prepare(
+        `UPDATE review_generation_jobs SET
+          status = ?, generated_count = ?, failed_count = ?, apps_processed = ?,
+          provider = ?, model = ?, error_summary = ?, updated_at = ?, completed_at = ?
+        WHERE id = ?`
+      ).bind(
+        job.status, job.generatedCount, job.failedCount, job.appsProcessed,
+        job.provider, job.model, job.errorSummary, job.updatedAt, job.completedAt, job.id
+      ).run();
+    },
+    getJob: async (id: string) => {
+      const row = await env.DB.prepare("SELECT * FROM review_generation_jobs WHERE id = ? LIMIT 1").bind(id).first().catch(() => null);
+      return row ? mapWorkerJobRow(row) : null;
+    },
+    listJobs: async (limit: number) => {
+      const res = await env.DB.prepare("SELECT * FROM review_generation_jobs ORDER BY created_at DESC LIMIT ?").bind(Math.max(1, Math.min(100, limit))).all().catch(() => ({ results: [] }));
+      return ((res?.results || []) as any[]).map(mapWorkerJobRow);
+    },
+    getSettings: async () => {
+      try {
+        const row: any = await env.DB.prepare("SELECT data_json FROM kv_documents WHERE collection = 'settings' AND id = 'auto_review' LIMIT 1").first().catch(() => null);
+        if (row?.data_json) {
+          return { ...DEFAULT_AUTO_REVIEW_SETTINGS, ...JSON.parse(String(row.data_json)) };
+        }
+      } catch {}
+      return { ...DEFAULT_AUTO_REVIEW_SETTINGS };
+    },
+    saveSettings: async (settings: AutoReviewSettings) => {
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO kv_documents (collection, id, data_json, updated_at)
+         VALUES ('settings', 'auto_review', ?, ?)
+         ON CONFLICT(collection, id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
+      ).bind(JSON.stringify(settings), now).run();
+    },
+    logAudit: async (entry) => {
+      const auditId = `rev_audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await env.DB.prepare(
+        "INSERT INTO audit_logs (id, admin_id, admin_email, action, details, timestamp) VALUES (?, ?, ?, ?, ?, ?)"
+      ).bind(auditId, entry.actorId, entry.actorEmail, entry.action, entry.details, new Date().toISOString()).run().catch(() => {});
+    },
+    getProviderStatus: () => {
+      const geminiConfigured = Boolean(String(env.GEMINI_API_KEY || "").trim());
+      const workersAiConfigured = Boolean(env.AI && typeof env.AI.run === "function");
+      const queueConfigured = Boolean(env.REVIEW_QUEUE && typeof env.REVIEW_QUEUE.send === "function");
+      const turnstileConfigured = Boolean(String(env.TURNSTILE_SECRET_KEY || "").trim());
+      const missingNotes: string[] = [];
+      if (!geminiConfigured && !workersAiConfigured) {
+        missingNotes.push("Neither GEMINI_API_KEY secret nor Cloudflare Workers AI binding (AI) is configured.");
+      }
+      if (!queueConfigured) {
+        missingNotes.push("REVIEW_QUEUE binding is optional — bulk jobs will run inline with live progress tracking.");
+      }
+      return {
+        configured: geminiConfigured || workersAiConfigured,
+        geminiConfigured,
+        workersAiConfigured,
+        queueConfigured,
+        turnstileConfigured,
+        activeProviderLabel: workersAiConfigured && geminiConfigured
+          ? "Cloudflare Workers AI + Gemini API"
+          : geminiConfigured
+            ? "Gemini Interactions API (gemini-helium)"
+            : workersAiConfigured
+              ? "Cloudflare Workers AI"
+              : "Not Configured",
+        missingNotes,
+      };
+    },
+    generateWithAi: async ({ prompt, systemInstruction, expectedCount, preferredProvider }) => {
+      const geminiKey = String(env.GEMINI_API_KEY || "").trim();
+      const hasWorkersAi = Boolean(env.AI && typeof env.AI.run === "function");
+      const tryWorkersAi = () => callCloudflareWorkersAi({ aiBinding: env.AI, prompt, systemInstruction, expectedCount });
+      const tryGemini = () => callGeminiInteractionsRest({ apiKey: geminiKey, prompt, systemInstruction, expectedCount });
+
+      if (preferredProvider === "workers_ai" && hasWorkersAi) return await tryWorkersAi();
+      if (preferredProvider === "gemini" && geminiKey) return await tryGemini();
+      if (geminiKey) return await tryGemini();
+      if (hasWorkersAi) return await tryWorkersAi();
+
+      const err: any = new Error("AI provider is not configured on this Cloudflare Worker. Set GEMINI_API_KEY or bind Workers AI (env.AI).");
+      err.status = 503;
+      throw err;
+    },
+    enqueueBulkJob: env.REVIEW_QUEUE && typeof env.REVIEW_QUEUE.send === "function"
+      ? async (jobId: string) => {
+          try {
+            await env.REVIEW_QUEUE.send({ jobId });
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      : undefined,
   };
 }
 
@@ -1631,29 +2069,99 @@ export async function handleExtendedWorkerRoutes(
     }, { headers });
   }
 
-  // 4. REVIEWS BY APP ID: GET/POST/PUT/DELETE /api/apps/:appId/reviews*
+  // 4. REVIEWS & AUTO REVIEW GENERATOR API
+  const reviewStatsMatch = path.match(/^\/api\/apps\/([^\/]+)\/reviews\/stats$/);
+  if (reviewStatsMatch && method === "GET") {
+    await ensureAuxTables(env.DB);
+    const apiRes = await handleAutoReviewApiRoute({
+      path,
+      method,
+      query: (() => {
+        const q: Record<string, string | undefined> = {};
+        url.searchParams.forEach((v, k) => { q[k] = v; });
+        return q;
+      })(),
+      body: {},
+      caller: null,
+      adapter: createWorkerAutoReviewAdapter(env),
+    });
+    if (apiRes) {
+      return Response.json(apiRes.body, { status: apiRes.status, headers: { ...headers, ...(apiRes.headers || {}) } });
+    }
+  }
+
+  if (path === "/api/admin/reviews" || path.startsWith("/api/admin/reviews/")) {
+    await ensureAuxTables(env.DB);
+    const authRes = await verifyWorkerUser(request, env);
+    if (!authRes.ok && "status" in authRes) {
+      return Response.json(
+        { success: false, ...(authRes.code ? { code: authRes.code } : {}), message: authRes.message },
+        { status: authRes.status, headers }
+      );
+    }
+    const body = ["POST", "PUT", "PATCH"].includes(method) ? await request.json().catch(() => ({})) : {};
+    try {
+      const apiRes = await handleAutoReviewApiRoute({
+        path,
+        method,
+        query: (() => {
+        const q: Record<string, string | undefined> = {};
+        url.searchParams.forEach((v, k) => { q[k] = v; });
+        return q;
+      })(),
+        body,
+        caller: {
+          uid: authRes.uid,
+          email: authRes.email,
+          role: authRes.role,
+          permissions: authRes.profile?.permissions,
+          adminPrivileges: authRes.profile?.adminPrivileges,
+        },
+        adapter: createWorkerAutoReviewAdapter(env),
+      });
+      if (apiRes) {
+        return Response.json(apiRes.body, { status: apiRes.status, headers: { ...headers, ...(apiRes.headers || {}) } });
+      }
+    } catch (err: any) {
+      const status = Number(err?.status || 500);
+      return Response.json(
+        { success: false, message: err?.message || "Review management service error." },
+        { status: status >= 400 && status < 600 ? status : 500, headers }
+      );
+    }
+  }
+
   const reviewsBaseMatch = path.match(/^\/api\/apps\/([^\/]+)\/reviews$/);
   if (reviewsBaseMatch) {
     const rawAppId = decodeURIComponent(reviewsBaseMatch[1]);
+    await ensureAuxTables(env.DB);
+    const adapter = createWorkerAutoReviewAdapter(env);
     if (method === "GET") {
-      const { results } = await env.DB.prepare(
-        "SELECT * FROM reviews WHERE LOWER(app_id) = LOWER(?) ORDER BY created_at DESC LIMIT 100"
-      ).bind(rawAppId).all().catch(() => ({ results: [] }));
-
-      const reviews = (results || []).map((r: any) => ({
-        id: r.id,
-        appId: r.app_id,
-        userId: r.user_id || "anon",
-        userName: r.user_name || "Verified User",
-        userEmail: r.user_email || "",
-        rating: Number(r.rating || 5),
-        comment: r.comment || "",
-        helpfulCount: Number(r.helpful_count || 0),
-        isEditorial: Boolean(r.is_editorial),
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      }));
-      return Response.json({ success: true, reviews }, { headers });
+      const includeAll = url.searchParams.get("includeAll") === "true";
+      let statusFilter: string | undefined = "published";
+      if (includeAll) {
+        const permAuth = await verifyWorkerUser(request, env);
+        if (permAuth.ok && (permAuth.role === "super_admin" || permAuth.role === "admin" || hasUserPermission(permAuth.profile, "reviews.moderate"))) {
+          statusFilter = undefined;
+        }
+      }
+      const page = Math.max(1, parseInt(url.searchParams.get("page") || "1") || 1);
+      const limit = parseInt(url.searchParams.get("limit") || "200") || 200;
+      const [listRes, stats] = await Promise.all([
+        adapter.listReviews({ appId: rawAppId, status: statusFilter, sort: "newest", page, limit }),
+        adapter.getAppReviewStats(rawAppId),
+      ]);
+      return Response.json({
+        success: true,
+        reviews: listRes.rows.map(formatReviewRow),
+        total: listRes.total,
+        page,
+        stats: {
+          ...stats,
+          averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
+          reviewsCount: stats.totalPublished,
+        },
+      }, { headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" } });
     }
 
     if (method === "POST") {
@@ -1664,42 +2172,74 @@ export async function handleExtendedWorkerRoutes(
         if (!permAuth.ok && "status" in permAuth) {
           return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
         }
-        if (permAuth.ok) {
-          editorialActor = { uid: permAuth.uid, email: permAuth.email };
+        if (permAuth.ok) editorialActor = { uid: permAuth.uid, email: permAuth.email };
+      }
+
+      const settings = await adapter.getSettings();
+      const turnstileSecret = String(env.TURNSTILE_SECRET_KEY || "").trim();
+      if (!editorialActor && settings.turnstileEnabledForPublic && turnstileSecret) {
+        const token = String(body.turnstileToken || "").trim();
+        if (!token) {
+          return Response.json({ success: false, message: "Security verification token is required." }, { status: 400, headers });
+        }
+        const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ secret: turnstileSecret, response: token }).toString(),
+        }).then((r) => r.json()).catch(() => ({ success: false }));
+        if (!(verifyRes as any)?.success) {
+          return Response.json({ success: false, message: "Security verification failed. Please retry." }, { status: 403, headers });
         }
       }
+
       const id = body.id || `review-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const now = new Date().toISOString();
-      const userName = body.userName || body.author || "Verified User";
-      const rating = Math.min(5, Math.max(1, Number(body.rating || 5)));
-      const comment = String(body.comment || body.text || "").trim();
-
-      if (!comment) {
-        return Response.json({ success: false, message: "Review comment cannot be empty." }, { status: 400, headers });
+      let userName = String(body.userName || body.reviewerName || body.author || "Verified User").trim();
+      if (!editorialActor && isReservedReviewerName(userName)) {
+        userName = "Verified User";
+      }
+      const rating = clampRating(body.rating, 5);
+      const comment = String(body.comment || body.text || "").trim().slice(0, 2000);
+      if (comment.length < 3) {
+        return Response.json({ success: false, message: "Review comment must be at least 3 characters." }, { status: 400, headers });
       }
 
-      await ensureAppsMissingColumns(env.DB);
-      await env.DB.prepare(`
-        INSERT INTO reviews (id, app_id, user_id, user_name, user_email, rating, comment, helpful_count, is_editorial, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-      `).bind(
-        id, rawAppId, editorialActor?.uid || body.userId || "anon",
-        userName, editorialActor?.email || body.userEmail || "",
-        rating, comment, body.isEditorial ? 1 : 0, now, now
-      ).run();
-
-      await env.DB.prepare(`
-        UPDATE apps SET
-          reviews_count = (SELECT COUNT(*) FROM reviews WHERE LOWER(app_id) = LOWER(?)),
-          average_rating = COALESCE((SELECT AVG(rating) FROM reviews WHERE LOWER(app_id) = LOWER(?)), 5.0)
-        WHERE LOWER(id) = LOWER(?)
-      `).bind(rawAppId, rawAppId, rawAppId).run().catch(() => {});
-
-      const review = {
-        id, appId: rawAppId, userId: editorialActor?.uid || body.userId || "anon", userName, rating, comment,
-        helpfulCount: 0, isEditorial: Boolean(body.isEditorial), createdAt: now, updatedAt: now
+      const isEd = Boolean(body.isEditorial && editorialActor);
+      const row: ReviewDbRow = {
+        id,
+        app_id: rawAppId,
+        user_id: editorialActor?.uid || body.userId || "anon",
+        user_name: userName,
+        reviewer_name: userName,
+        user_email: editorialActor?.email || body.userEmail || "",
+        rating,
+        comment,
+        helpful_count: 0,
+        is_editorial: isEd ? 1 : 0,
+        editorial_title: isEd ? String(body.editorialTitle || "Official Store Editorial") : "",
+        review_type: isEd ? "editorial" : "customer",
+        ai_generated: 0,
+        status: "published",
+        writing_style: "",
+        language: sanitizeLanguage(body.language),
+        comment_hash: computeCommentFingerprint(comment),
+        generation_job_id: "",
+        approved_at: now,
+        approved_by: editorialActor?.uid || null,
+        created_at: now,
+        updated_at: now,
       };
-      return Response.json({ success: true, review }, { headers });
+      await adapter.insertReview(row);
+      const stats = await adapter.syncAppAggregates(rawAppId);
+      return Response.json({
+        success: true,
+        review: formatReviewRow(row),
+        stats: {
+          ...stats,
+          averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
+          reviewsCount: stats.totalPublished,
+        },
+      }, { headers });
     }
   }
 
@@ -1707,52 +2247,56 @@ export async function handleExtendedWorkerRoutes(
   if (reviewItemMatch) {
     const rawAppId = decodeURIComponent(reviewItemMatch[1]);
     const reviewId = decodeURIComponent(reviewItemMatch[2]);
+    await ensureAuxTables(env.DB);
+    const adapter = createWorkerAutoReviewAdapter(env);
     if (method === "PUT") {
       const userAuth = await verifyWorkerUser(request, env);
       if (!userAuth.ok && "status" in userAuth) {
         return Response.json({ success: false, message: userAuth.message }, { status: userAuth.status, headers });
       }
-      const existingReview: any = await env.DB.prepare("SELECT * FROM reviews WHERE id = ? LIMIT 1").bind(reviewId).first().catch(() => null);
+      const existingReview = await adapter.getReviewById(reviewId);
       if (!existingReview) {
         return Response.json({ success: false, message: "Review not found." }, { status: 404, headers });
       }
       const isAuthor = existingReview.user_id && existingReview.user_id === (userAuth as any).uid;
-      const canModerate = hasUserPermission((userAuth as any).profile, "reviews.moderate");
+      const canModerate = (userAuth as any).role === "super_admin" || (userAuth as any).role === "admin" || hasUserPermission((userAuth as any).profile, "reviews.moderate");
       if (!isAuthor && !canModerate) {
         return Response.json({ success: false, message: "Forbidden: Missing required privilege (reviews.moderate)." }, { status: 403, headers });
       }
       const body: any = await request.json().catch(() => ({}));
-      const now = new Date().toISOString();
-      await env.DB.prepare(
-        "UPDATE reviews SET rating = COALESCE(?, rating), comment = COALESCE(?, comment), updated_at = ? WHERE id = ?"
-      ).bind(body.rating !== undefined ? Number(body.rating) : null, body.comment ?? null, now, reviewId).run();
-
-      await env.DB.prepare(`
-        UPDATE apps SET
-          average_rating = COALESCE((SELECT AVG(rating) FROM reviews WHERE LOWER(app_id) = LOWER(?)), 5.0)
-        WHERE LOWER(id) = LOWER(?)
-      `).bind(rawAppId, rawAppId).run().catch(() => {});
-
-      return Response.json({ success: true, review: { id: reviewId, ...body, updatedAt: now } }, { headers });
+      const patch: Partial<ReviewDbRow> = { updated_at: new Date().toISOString() };
+      if (body.rating !== undefined) patch.rating = clampRating(body.rating, existingReview.rating);
+      if (body.comment !== undefined) {
+        const cleanComment = String(body.comment).trim().slice(0, 2000);
+        patch.comment = cleanComment;
+        patch.comment_hash = computeCommentFingerprint(cleanComment);
+      }
+      if (body.userName !== undefined && String(body.userName).trim()) {
+        const cleanName = String(body.userName).trim().slice(0, 80);
+        patch.user_name = cleanName;
+        patch.reviewer_name = cleanName;
+      }
+      if (canModerate && body.status) {
+        patch.status = sanitizeReviewStatus(body.status, existingReview.status as any);
+      }
+      await adapter.updateReview(reviewId, patch);
+      const updated = await adapter.getReviewById(reviewId);
+      await adapter.syncAppAggregates(rawAppId);
+      return Response.json({ success: true, review: updated ? formatReviewRow(updated) : null }, { headers });
     }
     if (method === "DELETE") {
       const userAuth = await verifyWorkerUser(request, env);
       if (!userAuth.ok && "status" in userAuth) {
         return Response.json({ success: false, message: userAuth.message }, { status: userAuth.status, headers });
       }
-      const existingReview: any = await env.DB.prepare("SELECT * FROM reviews WHERE id = ? LIMIT 1").bind(reviewId).first().catch(() => null);
+      const existingReview = await adapter.getReviewById(reviewId);
       const isAuthor = existingReview && existingReview.user_id && existingReview.user_id === (userAuth as any).uid;
-      const canModerate = hasUserPermission((userAuth as any).profile, "reviews.moderate");
+      const canModerate = (userAuth as any).role === "super_admin" || (userAuth as any).role === "admin" || hasUserPermission((userAuth as any).profile, "reviews.moderate");
       if (!isAuthor && !canModerate) {
         return Response.json({ success: false, message: "Forbidden: Missing required privilege (reviews.moderate)." }, { status: 403, headers });
       }
-      await env.DB.prepare("DELETE FROM reviews WHERE id = ?").bind(reviewId).run();
-      await env.DB.prepare(`
-        UPDATE apps SET
-          reviews_count = (SELECT COUNT(*) FROM reviews WHERE LOWER(app_id) = LOWER(?)),
-          average_rating = COALESCE((SELECT AVG(rating) FROM reviews WHERE LOWER(app_id) = LOWER(?)), 5.0)
-        WHERE LOWER(id) = LOWER(?)
-      `).bind(rawAppId, rawAppId, rawAppId).run().catch(() => {});
+      await adapter.deleteReview(reviewId);
+      await adapter.syncAppAggregates(rawAppId);
       return Response.json({ success: true, message: "Review deleted." }, { headers });
     }
   }

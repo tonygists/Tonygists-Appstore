@@ -11,7 +11,7 @@ import {
 } from "./src/lib/dateFormat";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -46,6 +46,8 @@ export const REQUIRED_TABLES = [
   "mfa_challenges",
   "countdown_events",
   "website_popups",
+  "reviewer_names",
+  "review_generation_jobs",
 ] as const;
 
 export interface D1InitReport {
@@ -181,11 +183,22 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     app_id TEXT NOT NULL,
     user_id TEXT,
     user_name TEXT,
+    reviewer_name TEXT DEFAULT '',
     user_email TEXT,
     rating REAL DEFAULT 5.0,
     comment TEXT,
     helpful_count INTEGER DEFAULT 0,
     is_editorial INTEGER DEFAULT 0,
+    editorial_title TEXT DEFAULT '',
+    review_type TEXT NOT NULL DEFAULT 'customer',
+    ai_generated INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'published',
+    writing_style TEXT DEFAULT '',
+    language TEXT DEFAULT 'English',
+    comment_hash TEXT DEFAULT '',
+    generation_job_id TEXT DEFAULT '',
+    approved_at TEXT,
+    approved_by TEXT,
     created_at TEXT,
     updated_at TEXT
   )`,
@@ -600,6 +613,39 @@ const CREATE_TABLE_STATEMENTS: Record<string, string> = {
     published_at TEXT,
     version INTEGER NOT NULL DEFAULT 1
   )`,
+
+  reviewer_names: `CREATE TABLE IF NOT EXISTS reviewer_names (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL UNIQUE,
+    app_id TEXT,
+    review_id TEXT,
+    source TEXT NOT NULL DEFAULT 'auto',
+    created_at TEXT NOT NULL
+  )`,
+
+  review_generation_jobs: `CREATE TABLE IF NOT EXISTS review_generation_jobs (
+    id TEXT PRIMARY KEY,
+    job_type TEXT NOT NULL DEFAULT 'single',
+    target_app_ids TEXT NOT NULL DEFAULT '[]',
+    requested_per_app INTEGER NOT NULL DEFAULT 1,
+    writing_style TEXT NOT NULL DEFAULT 'Balanced',
+    language TEXT NOT NULL DEFAULT 'English',
+    status TEXT NOT NULL DEFAULT 'queued',
+    total_target_count INTEGER NOT NULL DEFAULT 0,
+    generated_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    apps_total INTEGER NOT NULL DEFAULT 0,
+    apps_processed INTEGER NOT NULL DEFAULT 0,
+    provider TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    error_summary TEXT DEFAULT '',
+    created_by TEXT DEFAULT '',
+    created_by_email TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  )`,
 };
 
 const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string }>> = {
@@ -669,6 +715,17 @@ const EXPECTED_COLUMNS: Record<string, Array<{ name: string; definition: string 
     { name: "comment", definition: "TEXT" },
     { name: "helpful_count", definition: "INTEGER DEFAULT 0" },
     { name: "is_editorial", definition: "INTEGER DEFAULT 0" },
+    { name: "reviewer_name", definition: "TEXT DEFAULT ''" },
+    { name: "editorial_title", definition: "TEXT DEFAULT ''" },
+    { name: "review_type", definition: "TEXT DEFAULT 'customer'" },
+    { name: "ai_generated", definition: "INTEGER DEFAULT 0" },
+    { name: "status", definition: "TEXT DEFAULT 'published'" },
+    { name: "writing_style", definition: "TEXT DEFAULT ''" },
+    { name: "language", definition: "TEXT DEFAULT 'English'" },
+    { name: "comment_hash", definition: "TEXT DEFAULT ''" },
+    { name: "generation_job_id", definition: "TEXT DEFAULT ''" },
+    { name: "approved_at", definition: "TEXT" },
+    { name: "approved_by", definition: "TEXT" },
     { name: "created_at", definition: "TEXT" },
     { name: "updated_at", definition: "TEXT" },
   ],
@@ -903,6 +960,14 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_countdown_events_target_date ON countdown_events(target_date)",
   "CREATE INDEX IF NOT EXISTS idx_website_popups_status_updated ON website_popups(popup_status, updated_at)",
   "CREATE INDEX IF NOT EXISTS idx_website_popups_dates ON website_popups(start_date, end_date)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_app_status ON reviews(app_id, status)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_app_type ON reviews(app_id, review_type)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_comment_hash ON reviews(app_id, comment_hash)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_status_created ON reviews(status, created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_job_id ON reviews(generation_job_id)",
+  "CREATE INDEX IF NOT EXISTS idx_reviewer_names_norm ON reviewer_names(normalized_name)",
+  "CREATE INDEX IF NOT EXISTS idx_reviewer_names_app ON reviewer_names(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_generation_jobs(status, created_at)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
@@ -1252,6 +1317,20 @@ export async function ensureD1DatabaseInitialized(
     restoredFromR2Catalog = await restoreEmptyAppsFromR2Catalog(db, bucket, logs);
   }
 
+  // Backfill legacy reviews safely so existing ratings remain published and classified accurately
+  try {
+    await db
+      .prepare(
+        `UPDATE reviews
+         SET reviewer_name = COALESCE(NULLIF(reviewer_name, ''), NULLIF(user_name, ''), 'Verified User'),
+             review_type = CASE WHEN COALESCE(review_type, '') = '' THEN (CASE WHEN is_editorial = 1 THEN 'editorial' ELSE 'customer' END) ELSE review_type END,
+             status = CASE WHEN COALESCE(status, '') = '' THEN 'published' ELSE status END
+         WHERE reviewer_name IS NULL OR reviewer_name = '' OR review_type IS NULL OR review_type = '' OR status IS NULL OR status = ''`
+      )
+      .run()
+      .catch(() => {});
+  } catch {}
+
   // 7. Record applied migration version
   const nowIso = new Date().toISOString();
   await db
@@ -1259,7 +1338,7 @@ export async function ensureD1DatabaseInitialized(
       `INSERT OR REPLACE INTO schema_migrations (id, version, name, applied_at, tables_count)
        VALUES (?, ?, ?, ?, ?)`
     )
-    .bind("0010_website_popups", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema + Website Popups", nowIso, afterTables.length)
+    .bind("0011_auto_review_generator", SCHEMA_VERSION, "Complete Tonygists App Store D1 Schema + Auto Review Generator", nowIso, afterTables.length)
     .run();
 
   logs.push(

@@ -365,6 +365,7 @@ export interface Review {
   appId: string;
   userId: string;
   userName: string;
+  reviewerName?: string;
   userPhoto?: string;
   userEmail?: string;
   rating: number;
@@ -375,6 +376,15 @@ export interface Review {
   helpfulUsers?: string[];
   isEditorial?: boolean;
   editorialTitle?: string;
+  reviewType?: "customer" | "editorial" | "ai_editorial";
+  aiGenerated?: boolean;
+  status?: "draft" | "pending" | "published" | "rejected";
+  writingStyle?: string;
+  language?: string;
+  commentHash?: string;
+  generationJobId?: string;
+  approvedAt?: string | null;
+  approvedBy?: string | null;
 }
 
 export interface Coupon {

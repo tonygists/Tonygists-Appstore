@@ -287,7 +287,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs"
               ].map((name) => ({ name })),
             };
           }
@@ -580,7 +580,7 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs"
               ].map((name) => ({ name })),
             };
           }
@@ -2869,7 +2869,7 @@ async function runTests() {
   console.log("\n[Test 25] Dynamic Website Popup Management End-to-End Verification:");
   {
     const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
-    assert.equal(SCHEMA_VERSION, 15, "D1 SCHEMA_VERSION must be 15 after adding website_popups");
+    assert.equal(SCHEMA_VERSION, 16, "D1 SCHEMA_VERSION must be 16 after adding auto review generator schema");
     assert(REQUIRED_TABLES.includes("website_popups"), "REQUIRED_TABLES must include website_popups");
 
     // Verify website_popups table exists in realSqlite
@@ -3145,6 +3145,220 @@ async function runTests() {
     assert(appSrc.includes("<PublicWebsitePopup"), "App.tsx must mount PublicWebsitePopup");
   }
   console.log("  ✓ Website Popup Management schema, RBAC, XSS validation, lifecycle, schedule, ETag caching, and SSR verified.");
+
+  // Test 26: Advanced Auto Review Generator & SQL Aggregation Verification
+  console.log("\n[Test 26] Advanced Auto Review Generator & SQL Aggregation Verification:");
+  {
+    const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
+    assert.equal(SCHEMA_VERSION, 16);
+    assert(REQUIRED_TABLES.includes("reviewer_names"), "REQUIRED_TABLES must include reviewer_names");
+    assert(REQUIRED_TABLES.includes("review_generation_jobs"), "REQUIRED_TABLES must include review_generation_jobs");
+
+    for (const tbl of ["reviewer_names", "review_generation_jobs"]) {
+      const exists: any = realSqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+        .get(tbl);
+      assert(exists?.name === tbl, `${tbl} table must exist in D1/SQLite`);
+    }
+
+    const revCols = new Set(
+      (realSqlite.prepare("PRAGMA table_info(reviews)").all() as any[]).map((c: any) => String(c.name))
+    );
+    for (const col of [
+      "reviewer_name",
+      "editorial_title",
+      "review_type",
+      "ai_generated",
+      "status",
+      "writing_style",
+      "language",
+      "comment_hash",
+      "generation_job_id",
+      "approved_at",
+      "approved_by",
+    ]) {
+      assert(revCols.has(col), `reviews table must include column ${col}`);
+    }
+
+    const {
+      generateUniqueDisplayNames,
+      isReservedReviewerName,
+      computeCommentFingerprint,
+      buildEditorialBatchPrompt,
+    } = await import("./src/lib/autoReviewConfig");
+    const {
+      parseAiDraftArray,
+      handleAutoReviewApiRoute,
+    } = await import("./src/lib/autoReviewService");
+    const { createWorkerAutoReviewAdapter } = await import("./workerExtraRoutes");
+
+    // 26a. Unique name generator & anti-impersonation
+    const existingSet = new Set<string>(["admin", "administrator"]);
+    const generatedNames = generateUniqueDisplayNames(25, existingSet);
+    assert.equal(generatedNames.length, 25, "Must generate 25 unique display names");
+    const uniqueLower = new Set(generatedNames.map((n) => n.toLowerCase()));
+    assert.equal(uniqueLower.size, 25, "All generated reviewer display names must be unique");
+    assert(isReservedReviewerName("Administrator"), "Administrator must be blocked as reserved");
+    assert(isReservedReviewerName("Tonygists Admin"), "Tonygists Admin must be blocked as reserved");
+
+    // 26b. Duplicate comment fingerprinting
+    const h1 = computeCommentFingerprint("Great app metadata and clean interface!");
+    const h2 = computeCommentFingerprint("  great   app metadata and clean interface!! ");
+    assert.equal(h1, h2, "Normalized comment fingerprints must match to prevent duplicates");
+
+    // 26c. Prompt anti-fabrication rules & JSON parsing
+    const promptText = buildEditorialBatchPrompt({
+      app: {
+        id: "app_test_a",
+        name: "Focus Note Pro",
+        category: "Productivity",
+        version: "2.4.0",
+        apkFileSize: "18 MB",
+        minAndroid: "Android 9.0",
+        description: "Offline notes app with local backups.",
+        keyFeatures: ["Local markdown", "Dark mode"],
+      },
+      count: 2,
+      style: "Technical",
+      language: "English",
+      ratings: [4, 5],
+      avoidComments: [],
+    });
+    assert(promptText.includes("Focus Note Pro"), "Prompt must include target app name");
+    assert(promptText.includes("18 MB"), "Prompt must include APK size");
+
+    const parsedDrafts = parseAiDraftArray(
+      '```json\n[{"rating":4,"comment":"Focus Note Pro lists offline markdown storage and local backups for Android 9.0+."}]\n```',
+      [4]
+    );
+    assert.equal(parsedDrafts.length, 1, "parseAiDraftArray must unwrap fenced JSON safely");
+    assert.equal(parsedDrafts[0].rating, 4);
+
+    // 26d. Auth & RBAC enforcement on /api/admin/reviews/overview
+    const unauthOverview = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/reviews/overview"),
+      mfaEnv
+    );
+    assert.equal(unauthOverview.status, 401, "Unauthenticated access to /api/admin/reviews/overview must be 401");
+
+    // 26e. Full draft -> approve -> publish -> count -> app isolation lifecycle using real D1 SQLite adapter
+    realSqlite
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_a", "Iso Alpha", "Utilities", "Alpha test utility", "1.0.0");
+    realSqlite
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_b", "Iso Beta", "Games", "Beta test game", "1.0.0");
+
+    const baseAdapter = createWorkerAutoReviewAdapter(mfaEnv);
+    let mockDraftSeq = 0;
+    const mockAiAdapter = {
+      ...baseAdapter,
+      getProviderStatus: () => ({
+        configured: true,
+        geminiConfigured: true,
+        workersAiConfigured: false,
+        queueConfigured: false,
+        turnstileConfigured: false,
+        activeProviderLabel: "Test AI Provider",
+        missingNotes: [],
+      }),
+      generateWithAi: async ({ expectedCount }: any) => ({
+        provider: "gemini",
+        model: "gemini-helium",
+        items: Array.from({ length: expectedCount }, (_, idx) => {
+          mockDraftSeq++;
+          return {
+            rating: idx % 2 === 0 ? 4 : 5,
+            comment: `Editorial note #${mockDraftSeq} evaluating listed features and Android compatibility of the specified application listing.`,
+          };
+        }),
+      }),
+    };
+    const adminCaller = { uid: "rev_admin_test", email: "admin@tonygists.name.ng", role: "super_admin" };
+
+    // Generate 2 drafts for Iso Alpha
+    const genRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/generate",
+      method: "POST",
+      query: {},
+      body: { appId: "app_review_iso_a", count: 2, writingStyle: "Technical", language: "English" },
+      caller: adminCaller,
+      adapter: mockAiAdapter,
+    });
+    assert.equal(genRes?.status, 200, "Generate endpoint should return 200");
+    const createdReviews = genRes?.body?.reviews || [];
+    assert.equal(createdReviews.length, 2, "Should persist 2 draft reviews");
+    assert(createdReviews.every((r: any) => r.status === "draft" && r.aiGenerated === true && r.reviewType === "ai_editorial"));
+
+    // Drafts must NOT count in public published totals
+    const statsBeforePublish = await baseAdapter.getAppReviewStats("app_review_iso_a");
+    assert.equal(statsBeforePublish.totalPublished, 0, "Drafts must not inflate published count");
+    assert.equal(statsBeforePublish.totalDrafts, 2, "Draft count must be 2");
+
+    // Publish 1 review for Iso Alpha
+    const publishRes = await handleAutoReviewApiRoute({
+      path: `/api/admin/reviews/${createdReviews[0].id}`,
+      method: "PATCH",
+      query: {},
+      body: { status: "published" },
+      caller: adminCaller,
+      adapter: mockAiAdapter,
+    });
+    assert.equal(publishRes?.status, 200);
+
+    const statsAfterPublish = await baseAdapter.getAppReviewStats("app_review_iso_a");
+    assert.equal(statsAfterPublish.totalPublished, 1, "Published count must be 1");
+    assert.equal(statsAfterPublish.totalAiEditorial, 1, "AI editorial count must be 1");
+    assert.equal(statsAfterPublish.totalDrafts, 1, "Remaining draft count must be 1");
+
+    // App isolation: Iso Beta must remain 0
+    const statsBeta = await baseAdapter.getAppReviewStats("app_review_iso_b");
+    assert.equal(statsBeta.totalPublished, 0, "App isolation: Iso Beta must have 0 published reviews");
+    assert.equal(statsBeta.totalDrafts, 0, "App isolation: Iso Beta must have 0 drafts");
+
+    // Bulk generation job across both apps
+    const bulkRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-generate",
+      method: "POST",
+      query: {},
+      body: { appIds: ["app_review_iso_a", "app_review_iso_b"], perApp: 1, writingStyle: "Balanced", language: "English" },
+      caller: adminCaller,
+      adapter: mockAiAdapter,
+    });
+    assert.equal(bulkRes?.status, 200);
+    assert.equal(bulkRes?.body?.job?.appsProcessed, 2, "Bulk job must process both apps");
+    assert.equal(bulkRes?.body?.job?.generatedCount, 2, "Bulk job must generate 1 draft per app");
+
+    // Honest 503 when unconfigured
+    const unconfAdapter = {
+      ...baseAdapter,
+      getProviderStatus: () => ({
+        configured: false,
+        geminiConfigured: false,
+        workersAiConfigured: false,
+        queueConfigured: false,
+        turnstileConfigured: false,
+        activeProviderLabel: "Not Configured",
+        missingNotes: ["Missing API key"],
+      }),
+    };
+    const unconfRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/generate",
+      method: "POST",
+      query: {},
+      body: { appId: "app_review_iso_a", count: 1 },
+      caller: adminCaller,
+      adapter: unconfAdapter,
+    });
+    assert.equal(unconfRes?.status, 503, "Unconfigured AI provider must return HTTP 503, never fake drafts");
+
+    // Clean up test rows
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_review_iso_a', 'app_review_iso_b')").run();
+    realSqlite.prepare("DELETE FROM reviewer_names WHERE app_id IN ('app_review_iso_a', 'app_review_iso_b')").run();
+    realSqlite.prepare("DELETE FROM review_generation_jobs").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_review_iso_a', 'app_review_iso_b')").run();
+  }
+  console.log("  ✓ Auto Review Generator schema, unique names, duplicate hashes, RBAC, SQL aggregation, app isolation, bulk jobs & 503 guard verified.");
 
   realSqlite.close();
 

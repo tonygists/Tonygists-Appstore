@@ -1,0 +1,1636 @@
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import {
+  Sparkles,
+  RefreshCw,
+  CheckCircle2,
+  XCircle,
+  Edit3,
+  Trash2,
+  Search,
+  Layers,
+  Users,
+  BarChart3,
+  History,
+  Settings,
+  FileText,
+  ShieldCheck,
+  MessageSquare,
+  AlertCircle,
+  Loader2,
+  Plus,
+  Save,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  CheckSquare,
+  Square,
+  Send,
+  X,
+} from "lucide-react";
+import { AppDetails, Review } from "../types";
+import { getClientAuthHeaders } from "../firebase";
+import {
+  REVIEW_LANGUAGES,
+  REVIEW_PRESET_COUNTS,
+  REVIEW_WRITING_STYLES,
+  DEFAULT_AUTO_REVIEW_SETTINGS,
+  type AppReviewStats,
+  type AutoReviewSettings,
+  type ReviewGenerationJob,
+  type ReviewWritingStyle,
+  type ReviewerNameRecord,
+} from "../lib/autoReviewConfig";
+
+type SubSection =
+  | "generator"
+  | "management"
+  | "drafts"
+  | "editorial"
+  | "customer"
+  | "names"
+  | "bulk"
+  | "analytics"
+  | "history"
+  | "settings";
+
+interface ProviderStatus {
+  configured: boolean;
+  geminiConfigured: boolean;
+  workersAiConfigured: boolean;
+  queueConfigured: boolean;
+  turnstileConfigured: boolean;
+  activeProviderLabel: string;
+  missingNotes: string[];
+}
+
+interface OverviewTotals {
+  totalPublished: number;
+  totalAiEditorial: number;
+  totalOfficialEditorial: number;
+  totalCustomer: number;
+  totalPending: number;
+  totalDrafts: number;
+  totalRejected: number;
+  averageRating: number;
+  uniqueReviewerNames: number;
+}
+
+interface AutoReviewManagerProps {
+  apps: AppDetails[];
+  canModerate: boolean;
+  canManageSettings: boolean;
+  onReviewsChanged?: (appId?: string) => void;
+  focusTrigger?: number;
+}
+
+async function apiFetch<T = any>(url: string, init?: RequestInit): Promise<T> {
+  const authHeaders = await getClientAuthHeaders();
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders,
+      ...(init?.headers || {}),
+    },
+    cache: "no-store",
+  });
+  const data = await res.json().catch(() => ({ success: false, message: `HTTP ${res.status}` }));
+  if (!res.ok || data?.success === false) {
+    throw new Error(data?.message || data?.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+const SUB_TABS: Array<{ id: SubSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: "generator", label: "Auto Generator", icon: Sparkles },
+  { id: "management", label: "All Reviews", icon: Layers },
+  { id: "drafts", label: "Drafts", icon: FileText },
+  { id: "editorial", label: "Editorial", icon: ShieldCheck },
+  { id: "customer", label: "Customer", icon: MessageSquare },
+  { id: "names", label: "Reviewer Names", icon: Users },
+  { id: "bulk", label: "Bulk Generate", icon: Send },
+  { id: "analytics", label: "Analytics", icon: BarChart3 },
+  { id: "history", label: "History", icon: History },
+  { id: "settings", label: "Settings", icon: Settings },
+];
+
+export default function AutoReviewManager({
+  apps,
+  canModerate,
+  canManageSettings,
+  onReviewsChanged,
+  focusTrigger,
+}: AutoReviewManagerProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [section, setSection] = useState<SubSection>("generator");
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const showBanner = useCallback((ok: boolean, text: string) => {
+    setBanner({ ok, text });
+    setTimeout(() => {
+      setBanner((prev) => (prev?.text === text ? null : prev));
+    }, 6500);
+  }, []);
+
+  // Overview / Analytics / Provider Readiness
+  const [loadingOverview, setLoadingOverview] = useState(true);
+  const [totals, setTotals] = useState<OverviewTotals>({
+    totalPublished: 0,
+    totalAiEditorial: 0,
+    totalOfficialEditorial: 0,
+    totalCustomer: 0,
+    totalPending: 0,
+    totalDrafts: 0,
+    totalRejected: 0,
+    averageRating: 0,
+    uniqueReviewerNames: 0,
+  });
+  const [perAppStats, setPerAppStats] = useState<AppReviewStats[]>([]);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [jobs, setJobs] = useState<ReviewGenerationJob[]>([]);
+  const [settings, setSettings] = useState<AutoReviewSettings>({ ...DEFAULT_AUTO_REVIEW_SETTINGS });
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // Single Generator form
+  const [genAppId, setGenAppId] = useState<string>("");
+  const [genCount, setGenCount] = useState<number>(5);
+  const [genCustomCount, setGenCustomCount] = useState<string>("");
+  const [genStyle, setGenStyle] = useState<ReviewWritingStyle>("Professional");
+  const [genLanguage, setGenLanguage] = useState<string>("English");
+  const [genMinRating, setGenMinRating] = useState<number>(3);
+  const [genMaxRating, setGenMaxRating] = useState<number>(5);
+  const [generating, setGenerating] = useState(false);
+  const [latestGenerated, setLatestGenerated] = useState<Review[]>([]);
+
+  // Review List / Management / Drafts / Editorial / Customer
+  const [reviews, setReviews] = useState<Review[]>([]);
+  const [reviewsTotal, setReviewsTotal] = useState(0);
+  const [reviewsPage, setReviewsPage] = useState(1);
+  const [loadingReviews, setLoadingReviews] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterAppId, setFilterAppId] = useState("all");
+  const [filterStatus, setFilterStatus] = useState("all");
+  const [filterType, setFilterType] = useState("all");
+  const [filterRating, setFilterRating] = useState("all");
+  const [sortBy, setSortBy] = useState<"newest" | "oldest" | "highest" | "lowest" | "helpful">("newest");
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [editingReview, setEditingReview] = useState<Review | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editComment, setEditComment] = useState("");
+  const [editRating, setEditRating] = useState(4);
+  const [editStatus, setEditStatus] = useState<"draft" | "pending" | "published" | "rejected">("draft");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Reviewer Names
+  const [namesList, setNamesList] = useState<ReviewerNameRecord[]>([]);
+  const [namesTotal, setNamesTotal] = useState(0);
+  const [namesSearch, setNamesSearch] = useState("");
+  const [loadingNames, setLoadingNames] = useState(false);
+  const [manualName, setManualName] = useState("");
+  const [batchNameCount, setBatchNameCount] = useState(10);
+  const [editingNameId, setEditingNameId] = useState<string | null>(null);
+  const [editingNameVal, setEditingNameVal] = useState("");
+
+  // Bulk Generation
+  const [bulkAppIds, setBulkAppIds] = useState<Record<string, boolean>>({});
+  const [bulkPerApp, setBulkPerApp] = useState<number>(3);
+  const [bulkStyle, setBulkStyle] = useState<ReviewWritingStyle>("Balanced");
+  const [bulkLanguage, setBulkLanguage] = useState<string>("English");
+  const [startingBulk, setStartingBulk] = useState(false);
+  const [activeBulkJob, setActiveBulkJob] = useState<ReviewGenerationJob | null>(null);
+
+  const appNameMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const a of apps) m.set(a.id.toLowerCase(), a.name);
+    return m;
+  }, [apps]);
+
+  useEffect(() => {
+    if (!genAppId && apps.length > 0) setGenAppId(apps[0].id);
+  }, [apps, genAppId]);
+
+  useEffect(() => {
+    if (focusTrigger && focusTrigger > 0) {
+      setSection("generator");
+      rootRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [focusTrigger]);
+
+  const loadOverview = useCallback(async () => {
+    setLoadingOverview(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/overview");
+      setTotals(data.totals || totals);
+      setPerAppStats(Array.isArray(data.perAppStats) ? data.perAppStats : []);
+      setProviderStatus(data.providerStatus || null);
+      setJobs(Array.isArray(data.recentJobs) ? data.recentJobs : []);
+      if (data.settings) {
+        setSettings(data.settings);
+        setGenStyle(data.settings.defaultWritingStyle || "Professional");
+        setGenLanguage(data.settings.defaultLanguage || "English");
+        setGenMinRating(Number(data.settings.minRating || 3));
+        setGenMaxRating(Number(data.settings.maxRating || 5));
+        setBulkStyle(data.settings.defaultWritingStyle || "Balanced");
+        setBulkLanguage(data.settings.defaultLanguage || "English");
+      }
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to load review overview.");
+    } finally {
+      setLoadingOverview(false);
+    }
+  }, [showBanner]);
+
+  const loadReviews = useCallback(
+    async (opts?: { page?: number; forceSection?: SubSection }) => {
+      const activeSec = opts?.forceSection || section;
+      if (!["management", "drafts", "editorial", "customer"].includes(activeSec)) return;
+      setLoadingReviews(true);
+      try {
+        const params = new URLSearchParams();
+        params.set("page", String(opts?.page ?? reviewsPage));
+        params.set("limit", "20");
+        params.set("sort", sortBy);
+        if (searchQuery.trim()) params.set("search", searchQuery.trim());
+        if (filterAppId !== "all") params.set("appId", filterAppId);
+        if (filterRating !== "all") params.set("rating", filterRating);
+
+        if (activeSec === "drafts") {
+          params.set("status", "draft");
+        } else if (activeSec === "editorial") {
+          params.set("status", "published");
+          params.set("reviewType", "editorial_all");
+        } else if (activeSec === "customer") {
+          params.set("reviewType", "customer");
+          if (filterStatus !== "all") params.set("status", filterStatus);
+        } else {
+          if (filterStatus !== "all") params.set("status", filterStatus);
+          if (filterType !== "all") params.set("reviewType", filterType);
+        }
+
+        const data = await apiFetch<any>(`/api/admin/reviews?${params.toString()}`);
+        setReviews(Array.isArray(data.reviews) ? data.reviews : []);
+        setReviewsTotal(Number(data.total || 0));
+        setSelectedIds({});
+      } catch (err: any) {
+        showBanner(false, err?.message || "Failed to load reviews.");
+      } finally {
+        setLoadingReviews(false);
+      }
+    },
+    [section, reviewsPage, sortBy, searchQuery, filterAppId, filterStatus, filterType, filterRating, showBanner]
+  );
+
+  const loadNames = useCallback(async () => {
+    setLoadingNames(true);
+    try {
+      const params = new URLSearchParams({ limit: "60" });
+      if (namesSearch.trim()) params.set("search", namesSearch.trim());
+      const data = await apiFetch<any>(`/api/admin/reviews/names?${params.toString()}`);
+      setNamesList(Array.isArray(data.names) ? data.names : []);
+      setNamesTotal(Number(data.total || 0));
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to load reviewer names.");
+    } finally {
+      setLoadingNames(false);
+    }
+  }, [namesSearch, showBanner]);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (["management", "drafts", "editorial", "customer"].includes(section)) {
+      loadReviews();
+    } else if (section === "names") {
+      loadNames();
+    }
+  }, [section, reviewsPage, sortBy, filterAppId, filterStatus, filterType, filterRating]);
+
+  // Poll active bulk job progress while queued or processing
+  useEffect(() => {
+    if (!activeBulkJob || !["queued", "processing"].includes(activeBulkJob.status)) return;
+    const timer = setInterval(async () => {
+      try {
+        const data = await apiFetch<any>(`/api/admin/reviews/jobs/${encodeURIComponent(activeBulkJob.id)}`);
+        if (data?.job) {
+          setActiveBulkJob(data.job);
+          if (!["queued", "processing"].includes(data.job.status)) {
+            loadOverview();
+            showBanner(
+              data.job.status !== "failed",
+              `Bulk job ${data.job.status}: ${data.job.generatedCount} generated, ${data.job.failedCount} failed across ${data.job.appsProcessed}/${data.job.appsTotal} apps.`
+            );
+          }
+        }
+      } catch {}
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [activeBulkJob, loadOverview, showBanner]);
+
+  const effectiveGenCount = useMemo(() => {
+    const custom = parseInt(genCustomCount, 10);
+    if (!isNaN(custom) && custom > 0) return Math.min(custom, settings.maxDraftsPerRequest || 100);
+    return Math.min(genCount, settings.maxDraftsPerRequest || 100);
+  }, [genCount, genCustomCount, settings.maxDraftsPerRequest]);
+
+  async function handleGenerateSingle(e: React.FormEvent) {
+    e.preventDefault();
+    if (!genAppId) {
+      showBanner(false, "Please select an application first.");
+      return;
+    }
+    setGenerating(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          appId: genAppId,
+          count: effectiveGenCount,
+          writingStyle: genStyle,
+          language: genLanguage,
+          minRating: genMinRating,
+          maxRating: genMaxRating,
+        }),
+      });
+      const created: Review[] = Array.isArray(data.drafts)
+        ? data.drafts
+        : Array.isArray(data.reviews)
+          ? data.reviews
+          : [];
+      setLatestGenerated(created);
+      showBanner(
+        true,
+        `Saved ${created.length} AI editorial draft${created.length === 1 ? "" : "s"} (${data.provider || data.job?.provider || "AI"} / ${data.model || data.job?.model || "model"}). Review and approve before publishing.`
+      );
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to generate review drafts.");
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  async function handleQuickStatus(rev: Review, status: "published" | "draft" | "rejected") {
+    try {
+      await apiFetch(`/api/admin/reviews/${encodeURIComponent(rev.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      setLatestGenerated((prev) => prev.map((r) => (r.id === rev.id ? { ...r, status } : r)));
+      showBanner(true, `Review moved to ${status}.`);
+      loadOverview();
+      loadReviews();
+      onReviewsChanged?.(rev.appId);
+    } catch (err: any) {
+      showBanner(false, err?.message || "Status update failed.");
+    }
+  }
+
+  async function handleDeleteReview(rev: Review) {
+    try {
+      await apiFetch(`/api/admin/reviews/${encodeURIComponent(rev.id)}`, { method: "DELETE" });
+      setConfirmDeleteId(null);
+      setLatestGenerated((prev) => prev.filter((r) => r.id !== rev.id));
+      showBanner(true, "Review deleted.");
+      loadOverview();
+      loadReviews();
+      onReviewsChanged?.(rev.appId);
+    } catch (err: any) {
+      showBanner(false, err?.message || "Delete failed.");
+    }
+  }
+
+  async function handleRegenerateReview(rev: Review) {
+    setRegeneratingId(rev.id);
+    try {
+      const data = await apiFetch<any>(`/api/admin/reviews/${encodeURIComponent(rev.id)}/regenerate`, {
+        method: "POST",
+        body: JSON.stringify({ writingStyle: rev.writingStyle || genStyle, language: rev.language || genLanguage }),
+      });
+      if (data.review) {
+        setLatestGenerated((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
+        setReviews((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
+      }
+      showBanner(true, "Review draft regenerated.");
+    } catch (err: any) {
+      showBanner(false, err?.message || "Regeneration failed.");
+    } finally {
+      setRegeneratingId(null);
+    }
+  }
+
+  function startEdit(rev: Review) {
+    setEditingReview(rev);
+    setEditName(rev.reviewerName || rev.userName || "");
+    setEditComment(rev.comment || "");
+    setEditRating(rev.rating || 4);
+    setEditStatus((rev.status as any) || "draft");
+  }
+
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingReview) return;
+    setSavingEdit(true);
+    try {
+      const data = await apiFetch<any>(`/api/admin/reviews/${encodeURIComponent(editingReview.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          reviewerName: editName.trim(),
+          comment: editComment.trim(),
+          rating: editRating,
+          status: editStatus,
+        }),
+      });
+      if (data.review) {
+        setLatestGenerated((prev) => prev.map((r) => (r.id === editingReview.id ? data.review : r)));
+        setReviews((prev) => prev.map((r) => (r.id === editingReview.id ? data.review : r)));
+      }
+      setEditingReview(null);
+      showBanner(true, "Review updated successfully.");
+      loadOverview();
+      onReviewsChanged?.(editingReview.appId);
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to update review.");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleBulkAction(action: "publish" | "draft" | "reject" | "delete") {
+    const ids = Object.keys(selectedIds).filter((id) => selectedIds[id]);
+    if (ids.length === 0) return;
+    try {
+      await apiFetch("/api/admin/reviews/bulk-action", {
+        method: "POST",
+        body: JSON.stringify({ ids, action }),
+      });
+      showBanner(true, `Applied "${action}" to ${ids.length} review(s).`);
+      loadOverview();
+      loadReviews();
+      onReviewsChanged?.();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Bulk action failed.");
+    }
+  }
+
+  async function handleAddManualName(e: React.FormEvent) {
+    e.preventDefault();
+    if (!manualName.trim()) return;
+    try {
+      await apiFetch("/api/admin/reviews/names", {
+        method: "POST",
+        body: JSON.stringify({ displayName: manualName.trim() }),
+      });
+      setManualName("");
+      showBanner(true, "Reviewer name added.");
+      loadNames();
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Could not add reviewer name.");
+    }
+  }
+
+  async function handleGenerateNames() {
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/names/generate", {
+        method: "POST",
+        body: JSON.stringify({ count: batchNameCount }),
+      });
+      showBanner(true, `Generated ${(data.names || []).length} unique reviewer names.`);
+      loadNames();
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to generate names.");
+    }
+  }
+
+  async function handleSaveNameEdit(id: string) {
+    try {
+      await apiFetch(`/api/admin/reviews/names/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ displayName: editingNameVal.trim() }),
+      });
+      setEditingNameId(null);
+      showBanner(true, "Reviewer name updated.");
+      loadNames();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Could not update reviewer name.");
+    }
+  }
+
+  async function handleDeleteName(id: string) {
+    try {
+      await apiFetch(`/api/admin/reviews/names/${encodeURIComponent(id)}`, { method: "DELETE" });
+      showBanner(true, "Reviewer name removed.");
+      loadNames();
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Delete failed.");
+    }
+  }
+
+  async function handleStartBulk(e: React.FormEvent) {
+    e.preventDefault();
+    const targetAppIds = Object.keys(bulkAppIds).filter((id) => bulkAppIds[id]);
+    if (targetAppIds.length === 0) {
+      showBanner(false, "Select at least one application for bulk generation.");
+      return;
+    }
+    setStartingBulk(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/bulk-generate", {
+        method: "POST",
+        body: JSON.stringify({
+          appIds: targetAppIds,
+          perApp: bulkPerApp,
+          writingStyle: bulkStyle,
+          language: bulkLanguage,
+        }),
+      });
+      if (data.job) {
+        setActiveBulkJob(data.job);
+        showBanner(
+          true,
+          data.queued
+            ? `Bulk job queued across ${targetAppIds.length} app(s). Tracking live progress below.`
+            : `Bulk job finished (${data.job.status}): ${data.job.generatedCount} generated, ${data.job.failedCount} failed.`
+        );
+      }
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Bulk generation failed.");
+    } finally {
+      setStartingBulk(false);
+    }
+  }
+
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingSettings(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/settings", {
+        method: "POST",
+        body: JSON.stringify(settings),
+      });
+      if (data.settings) setSettings(data.settings);
+      showBanner(true, "Auto review system settings saved.");
+    } catch (err: any) {
+      showBanner(false, err?.message || "Failed to save settings.");
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  const selectedCount = Object.values(selectedIds).filter(Boolean).length;
+  const totalPages = Math.max(1, Math.ceil(reviewsTotal / 20));
+  const bulkSelectedCount = Object.values(bulkAppIds).filter(Boolean).length;
+
+  return (
+    <div
+      ref={rootRef}
+      id="auto-review-generator-workspace"
+      className="bg-slate-50/70 dark:bg-slate-950/40 rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 sm:p-6 space-y-5"
+    >
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200/70 dark:border-slate-800">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+            <h4 className="text-sm font-black text-slate-900 dark:text-white tracking-tight">
+              AI Editorial Review Generator &amp; Management
+            </h4>
+            {providerStatus && (
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                  providerStatus.configured
+                    ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/60"
+                    : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/60"
+                }`}
+              >
+                {providerStatus.configured ? providerStatus.activeProviderLabel : "AI Provider Not Configured"}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            All generated drafts start in <span className="font-semibold">draft</span> status and display an explicit AI-Generated Editorial disclosure once published.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            loadOverview();
+            if (["management", "drafts", "editorial", "customer"].includes(section)) loadReviews();
+            if (section === "names") loadNames();
+          }}
+          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loadingOverview ? "animate-spin" : ""}`} />
+          Refresh
+        </button>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        {[
+          { label: "Published", value: totals.totalPublished, cls: "text-emerald-600 dark:text-emerald-400" },
+          { label: "AI Editorial", value: totals.totalAiEditorial, cls: "text-violet-600 dark:text-violet-400" },
+          { label: "Customer", value: totals.totalCustomer, cls: "text-indigo-600 dark:text-indigo-400" },
+          { label: "Draft / Pending", value: totals.totalDrafts + totals.totalPending, cls: "text-amber-600 dark:text-amber-400" },
+          { label: "Rejected", value: totals.totalRejected, cls: "text-rose-600 dark:text-rose-400" },
+          { label: "Unique Names", value: totals.uniqueReviewerNames, cls: "text-slate-700 dark:text-slate-200" },
+        ].map((kpi) => (
+          <div
+            key={kpi.label}
+            className="bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 rounded-xl px-3 py-2.5"
+          >
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{kpi.label}</div>
+            <div className={`text-lg font-black tabular-nums ${kpi.cls}`}>{kpi.value}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Status Banner */}
+      {banner && (
+        <div
+          className={`flex items-start gap-2 p-3 rounded-xl border text-xs font-semibold ${
+            banner.ok
+              ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
+              : "bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"
+          }`}
+        >
+          {banner.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" /> : <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />}
+          <span className="flex-1">{banner.text}</span>
+          <button type="button" onClick={() => setBanner(null)} className="opacity-70 hover:opacity-100">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Sub-navigation (scrollable on mobile) */}
+      <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+        {SUB_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = section === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setSection(tab.id);
+                setReviewsPage(1);
+              }}
+              className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-bold transition-all cursor-pointer ${
+                active
+                  ? "bg-indigo-600 text-white shadow-sm"
+                  : "bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {tab.label}
+              {tab.id === "drafts" && totals.totalDrafts > 0 && (
+                <span className={`px-1.5 rounded-full text-[9px] font-black ${active ? "bg-white/25 text-white" : "bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300"}`}>
+                  {totals.totalDrafts}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SECTION 1: AUTO REVIEW GENERATOR */}
+      {section === "generator" && (
+        <div className="space-y-4">
+          <form
+            onSubmit={handleGenerateSingle}
+            className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Target Application</label>
+                <select
+                  value={genAppId}
+                  onChange={(e) => setGenAppId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  required
+                >
+                  <option value="">-- Select App --</option>
+                  {apps.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({a.category || "App"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Writing Style</label>
+                <select
+                  value={genStyle}
+                  onChange={(e) => setGenStyle(e.target.value as ReviewWritingStyle)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  {REVIEW_WRITING_STYLES.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Language</label>
+                <select
+                  value={genLanguage}
+                  onChange={(e) => setGenLanguage(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  {REVIEW_LANGUAGES.map((l) => (
+                    <option key={l} value={l}>{l}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Number of Drafts</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {REVIEW_PRESET_COUNTS.map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => {
+                        setGenCount(cnt);
+                        setGenCustomCount("");
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                        !genCustomCount && genCount === cnt
+                          ? "bg-violet-600 text-white border-violet-600"
+                          : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                      }`}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={1}
+                    max={settings.maxDraftsPerRequest || 100}
+                    placeholder="Custom"
+                    value={genCustomCount}
+                    onChange={(e) => setGenCustomCount(e.target.value)}
+                    className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 flex-wrap justify-between md:justify-end">
+                <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <span className="text-[10px] font-bold uppercase text-slate-500">Stars:</span>
+                  <select
+                    value={genMinRating}
+                    onChange={(e) => setGenMinRating(Math.min(Number(e.target.value), genMaxRating))}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                  >
+                    {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}★</option>)}
+                  </select>
+                  <span>to</span>
+                  <select
+                    value={genMaxRating}
+                    onChange={(e) => setGenMaxRating(Math.max(Number(e.target.value), genMinRating))}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                  >
+                    {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}★</option>)}
+                  </select>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={generating || !genAppId}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                  {generating ? `Generating ${effectiveGenCount}...` : `Generate ${effectiveGenCount} Draft${effectiveGenCount === 1 ? "" : "s"}`}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {latestGenerated.length > 0 && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h5 className="text-xs font-black uppercase tracking-wider text-slate-500">
+                  Generated Drafts ({latestGenerated.length})
+                </h5>
+                <button
+                  type="button"
+                  onClick={() => setSection("drafts")}
+                  className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Open Draft Queue →
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {latestGenerated.map((rev) => (
+                  <ReviewCard
+                    key={rev.id}
+                    rev={rev}
+                    appName={appNameMap.get(rev.appId.toLowerCase()) || rev.appId}
+                    canModerate={canModerate}
+                    regenerating={regeneratingId === rev.id}
+                    confirmDelete={confirmDeleteId === rev.id}
+                    onEdit={() => startEdit(rev)}
+                    onRegenerate={() => handleRegenerateReview(rev)}
+                    onStatus={(s) => handleQuickStatus(rev, s)}
+                    onAskDelete={() => setConfirmDeleteId(rev.id)}
+                    onCancelDelete={() => setConfirmDeleteId(null)}
+                    onConfirmDelete={() => handleDeleteReview(rev)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTIONS 2, 3, 4, 5: REVIEW LISTS */}
+      {["management", "drafts", "editorial", "customer"].includes(section) && (
+        <div className="space-y-4">
+          {/* Filters */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+            <div className="relative sm:col-span-2">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    setReviewsPage(1);
+                    loadReviews({ page: 1 });
+                  }
+                }}
+                placeholder="Search reviewer, comment, or app..."
+                className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <select
+              value={filterAppId}
+              onChange={(e) => { setFilterAppId(e.target.value); setReviewsPage(1); }}
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+            >
+              <option value="all">All Apps</option>
+              {apps.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+
+            {(section === "management" || section === "customer") && (
+              <select
+                value={filterStatus}
+                onChange={(e) => { setFilterStatus(e.target.value); setReviewsPage(1); }}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="all">All Statuses</option>
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+                <option value="pending">Pending</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            )}
+
+            {section === "management" && (
+              <select
+                value={filterType}
+                onChange={(e) => { setFilterType(e.target.value); setReviewsPage(1); }}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="all">All Types</option>
+                <option value="ai_editorial">AI Editorial</option>
+                <option value="editorial">Official Editorial</option>
+                <option value="customer">Customer</option>
+              </select>
+            )}
+
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as any)}
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+            >
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="highest">Highest Rating</option>
+              <option value="lowest">Lowest Rating</option>
+              <option value="helpful">Most Helpful</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => { setReviewsPage(1); loadReviews({ page: 1 }); }}
+              className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 cursor-pointer"
+            >
+              Apply
+            </button>
+          </div>
+
+          {/* Bulk action bar */}
+          {canModerate && selectedCount > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl px-4 py-2.5 text-xs">
+              <span className="font-bold text-indigo-800 dark:text-indigo-200">
+                {selectedCount} review{selectedCount === 1 ? "" : "s"} selected
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button type="button" onClick={() => handleBulkAction("publish")} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">Publish</button>
+                <button type="button" onClick={() => handleBulkAction("draft")} className="px-2.5 py-1 rounded-lg bg-amber-500 text-white font-bold cursor-pointer">Move to Draft</button>
+                <button type="button" onClick={() => handleBulkAction("reject")} className="px-2.5 py-1 rounded-lg bg-slate-600 text-white font-bold cursor-pointer">Reject</button>
+                <button type="button" onClick={() => handleBulkAction("delete")} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer">Delete</button>
+              </div>
+            </div>
+          )}
+
+          {loadingReviews ? (
+            <div className="py-12 text-center text-xs text-slate-400">
+              <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2" />
+              Loading reviews...
+            </div>
+          ) : reviews.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
+              No reviews match the current filter.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {reviews.map((rev) => (
+                <ReviewCard
+                  key={rev.id}
+                  rev={rev}
+                  appName={appNameMap.get(rev.appId.toLowerCase()) || rev.appId}
+                  canModerate={canModerate}
+                  selected={Boolean(selectedIds[rev.id])}
+                  onToggleSelect={() => setSelectedIds((p) => ({ ...p, [rev.id]: !p[rev.id] }))}
+                  regenerating={regeneratingId === rev.id}
+                  confirmDelete={confirmDeleteId === rev.id}
+                  onEdit={() => startEdit(rev)}
+                  onRegenerate={() => handleRegenerateReview(rev)}
+                  onStatus={(s) => handleQuickStatus(rev, s)}
+                  onAskDelete={() => setConfirmDeleteId(rev.id)}
+                  onCancelDelete={() => setConfirmDeleteId(null)}
+                  onConfirmDelete={() => handleDeleteReview(rev)}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Pagination */}
+          {reviewsTotal > 20 && (
+            <div className="flex items-center justify-between text-xs text-slate-500 pt-2">
+              <span>Showing page {reviewsPage} of {totalPages} ({reviewsTotal} total)</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={reviewsPage <= 1}
+                  onClick={() => setReviewsPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={reviewsPage >= totalPages}
+                  onClick={() => setReviewsPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTION 6: REVIEWER NAME MANAGEMENT */}
+      {section === "names" && (
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+            <form onSubmit={handleAddManualName} className="flex gap-2">
+              <input
+                type="text"
+                value={manualName}
+                onChange={(e) => setManualName(e.target.value)}
+                placeholder="Add unique reviewer name..."
+                className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              />
+              <button type="submit" className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold cursor-pointer">
+                <Plus className="h-3.5 w-3.5" /> Add
+              </button>
+            </form>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={batchNameCount}
+                onChange={(e) => setBatchNameCount(Math.max(1, Math.min(100, Number(e.target.value) || 10)))}
+                className="w-20 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+              />
+              <button
+                type="button"
+                onClick={handleGenerateNames}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-violet-600 text-white text-xs font-bold cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" /> Auto-Generate Unique Names
+              </button>
+            </div>
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={namesSearch}
+              onChange={(e) => setNamesSearch(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && loadNames()}
+              placeholder="Search registry..."
+              className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+            />
+            <button type="button" onClick={loadNames} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold cursor-pointer">
+              Search
+            </button>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 text-[11px] font-bold text-slate-500">
+              {namesTotal} unique registered display names
+            </div>
+            {loadingNames ? (
+              <div className="p-8 text-center text-xs text-slate-400">Loading names...</div>
+            ) : namesList.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-400">No reviewer names registered yet.</div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
+                {namesList.map((n) => (
+                  <div key={n.id} className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
+                    {editingNameId === n.id ? (
+                      <div className="flex items-center gap-2 flex-1">
+                        <input
+                          value={editingNameVal}
+                          onChange={(e) => setEditingNameVal(e.target.value)}
+                          className="flex-1 rounded-lg border border-indigo-400 px-2 py-1 text-xs bg-white dark:bg-slate-950"
+                        />
+                        <button type="button" onClick={() => handleSaveNameEdit(n.id)} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">Save</button>
+                        <button type="button" onClick={() => setEditingNameId(null)} className="px-2 py-1 text-slate-500 cursor-pointer">Cancel</button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-bold text-slate-900 dark:text-white truncate">{n.displayName}</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 uppercase">{n.source}</span>
+                        </div>
+                        {canModerate && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => { setEditingNameId(n.id); setEditingNameVal(n.displayName); }}
+                              className="p-1.5 text-slate-400 hover:text-indigo-600 cursor-pointer"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteName(n.id)}
+                              className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 7: BULK GENERATION */}
+      {section === "bulk" && (
+        <form onSubmit={handleStartBulk} className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                Select Applications ({bulkSelectedCount} / {apps.length} selected)
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    apps.forEach((a) => { next[a.id] = true; });
+                    setBulkAppIds(next);
+                  }}
+                  className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBulkAppIds({})}
+                  className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-1">
+              {apps.map((a) => {
+                const checked = Boolean(bulkAppIds[a.id]);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => setBulkAppIds((p) => ({ ...p, [a.id]: !p[a.id] }))}
+                    className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-left text-xs transition-all cursor-pointer ${
+                      checked
+                        ? "bg-indigo-50 dark:bg-indigo-950/40 border-indigo-400 text-indigo-800 dark:text-indigo-200 font-bold"
+                        : "bg-slate-50/70 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
+                    }`}
+                  >
+                    {checked ? <CheckSquare className="h-3.5 w-3.5 shrink-0 text-indigo-600" /> : <Square className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
+                    <span className="truncate">{a.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Drafts per App</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={bulkPerApp}
+                  onChange={(e) => setBulkPerApp(Math.max(1, Math.min(25, Number(e.target.value) || 3)))}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Writing Style</label>
+                <select
+                  value={bulkStyle}
+                  onChange={(e) => setBulkStyle(e.target.value as ReviewWritingStyle)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {REVIEW_WRITING_STYLES.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Language</label>
+                <select
+                  value={bulkLanguage}
+                  onChange={(e) => setBulkLanguage(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  {REVIEW_LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-slate-500">
+                Total target drafts: <strong className="text-slate-900 dark:text-white">{bulkSelectedCount * bulkPerApp}</strong>
+              </span>
+              <button
+                type="submit"
+                disabled={startingBulk || bulkSelectedCount === 0}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {startingBulk ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                {startingBulk ? "Processing Bulk Job..." : "Start Bulk Generation"}
+              </button>
+            </div>
+          </div>
+
+          {activeBulkJob && (
+            <div className="bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 rounded-2xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-900 dark:text-white">Job {activeBulkJob.id}</span>
+                <span className="uppercase font-black text-[10px] px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+                  {activeBulkJob.status}
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-indigo-600 transition-all"
+                  style={{
+                    width: `${activeBulkJob.appsTotal > 0 ? Math.min(100, Math.round((activeBulkJob.appsProcessed / activeBulkJob.appsTotal) * 100)) : 0}%`,
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap gap-4 text-[11px] text-slate-600 dark:text-slate-300">
+                <span>Apps: <strong>{activeBulkJob.appsProcessed}/{activeBulkJob.appsTotal}</strong></span>
+                <span>Generated: <strong className="text-emerald-600">{activeBulkJob.generatedCount}</strong></span>
+                <span>Failed: <strong className="text-rose-600">{activeBulkJob.failedCount}</strong></span>
+              </div>
+              {activeBulkJob.errorSummary && (
+                <p className="text-[11px] text-rose-600 dark:text-rose-400">{activeBulkJob.errorSummary}</p>
+              )}
+            </div>
+          )}
+        </form>
+      )}
+
+      {/* SECTION 8: REVIEW ANALYTICS */}
+      {section === "analytics" && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-x-auto">
+          <table className="w-full text-left text-xs min-w-[680px]">
+            <thead className="bg-slate-50 dark:bg-slate-950 text-[10px] uppercase tracking-wider text-slate-500">
+              <tr>
+                <th className="px-4 py-3">Application</th>
+                <th className="px-3 py-3 text-right">Published</th>
+                <th className="px-3 py-3 text-right">AI Editorial</th>
+                <th className="px-3 py-3 text-right">Official Ed.</th>
+                <th className="px-3 py-3 text-right">Customer</th>
+                <th className="px-3 py-3 text-right">Draft/Pend.</th>
+                <th className="px-3 py-3 text-right">Rejected</th>
+                <th className="px-4 py-3 text-right">Avg Rating</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {perAppStats.map((s) => (
+                <tr key={s.appId} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                  <td className="px-4 py-2.5 font-bold text-slate-900 dark:text-white">
+                    {s.appName || appNameMap.get(s.appId.toLowerCase()) || s.appId}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-bold text-emerald-600 tabular-nums">{s.totalPublished}</td>
+                  <td className="px-3 py-2.5 text-right text-violet-600 tabular-nums">{s.totalAiEditorial}</td>
+                  <td className="px-3 py-2.5 text-right text-amber-600 tabular-nums">{s.totalOfficialEditorial}</td>
+                  <td className="px-3 py-2.5 text-right text-indigo-600 tabular-nums">{s.totalCustomer}</td>
+                  <td className="px-3 py-2.5 text-right text-slate-500 tabular-nums">{s.totalDrafts + s.totalPending}</td>
+                  <td className="px-3 py-2.5 text-right text-rose-500 tabular-nums">{s.totalRejected}</td>
+                  <td className="px-4 py-2.5 text-right font-bold tabular-nums">{s.totalPublished > 0 ? s.averageRating.toFixed(1) : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* SECTION 9: GENERATION HISTORY */}
+      {section === "history" && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-x-auto">
+          {jobs.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-400">No generation jobs recorded yet.</div>
+          ) : (
+            <table className="w-full text-left text-xs min-w-[680px]">
+              <thead className="bg-slate-50 dark:bg-slate-950 text-[10px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Job</th>
+                  <th className="px-3 py-3">Type</th>
+                  <th className="px-3 py-3">Style / Lang</th>
+                  <th className="px-3 py-3">Progress</th>
+                  <th className="px-3 py-3">Provider</th>
+                  <th className="px-3 py-3">Status</th>
+                  <th className="px-4 py-3">Created</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {jobs.map((j) => (
+                  <tr key={j.id}>
+                    <td className="px-4 py-2.5 font-mono text-[11px]">{j.id}</td>
+                    <td className="px-3 py-2.5 uppercase text-[10px] font-bold">{j.jobType}</td>
+                    <td className="px-3 py-2.5">{j.writingStyle} · {j.language}</td>
+                    <td className="px-3 py-2.5 tabular-nums">
+                      {j.generatedCount} ok / {j.failedCount} fail ({j.appsProcessed}/{j.appsTotal} apps)
+                    </td>
+                    <td className="px-3 py-2.5 text-[11px] text-slate-500">{j.provider || "—"}</td>
+                    <td className="px-3 py-2.5">
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        j.status === "completed" ? "bg-emerald-100 text-emerald-700"
+                        : j.status === "failed" ? "bg-rose-100 text-rose-700"
+                        : "bg-amber-100 text-amber-700"
+                      }`}>
+                        {j.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-[11px] text-slate-500">{new Date(j.createdAt).toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {/* SECTION 10: SYSTEM SETTINGS (no API key fields) */}
+      {section === "settings" && (
+        <div className="space-y-4">
+          {providerStatus && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-2">
+              <div className="text-xs font-black uppercase tracking-wider text-slate-500">Server Integration Readiness</div>
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.geminiConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
+                  Gemini API: {providerStatus.geminiConfigured ? "Ready" : "Not Set"}
+                </span>
+                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.workersAiConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
+                  Workers AI: {providerStatus.workersAiConfigured ? "Bound" : "Optional"}
+                </span>
+                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.queueConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
+                  Review Queue: {providerStatus.queueConfigured ? "Bound" : "Inline Fallback"}
+                </span>
+                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.turnstileConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
+                  Turnstile: {providerStatus.turnstileConfigured ? "Configured" : "Optional"}
+                </span>
+              </div>
+              {providerStatus.missingNotes.length > 0 && (
+                <ul className="text-[11px] text-slate-500 space-y-0.5 pt-1">
+                  {providerStatus.missingNotes.map((n, i) => <li key={i}>• {n}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleSaveSettings}
+            className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-4"
+          >
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Default Writing Style</label>
+              <select
+                value={settings.defaultWritingStyle}
+                onChange={(e) => setSettings((s) => ({ ...s, defaultWritingStyle: e.target.value as ReviewWritingStyle }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              >
+                {REVIEW_WRITING_STYLES.map((st) => <option key={st} value={st}>{st}</option>)}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Default Language</label>
+              <select
+                value={settings.defaultLanguage}
+                onChange={(e) => setSettings((s) => ({ ...s, defaultLanguage: e.target.value }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              >
+                {REVIEW_LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Max Drafts per Request</label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={settings.maxDraftsPerRequest}
+                onChange={(e) => setSettings((s) => ({ ...s, maxDraftsPerRequest: Number(e.target.value) || 100 }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Rate Limit (Requests / Min)</label>
+              <input
+                type="number"
+                min={1}
+                max={120}
+                value={settings.rateLimitPerMinute}
+                onChange={(e) => setSettings((s) => ({ ...s, rateLimitPerMinute: Number(e.target.value) || 20 }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Preferred AI Provider</label>
+              <select
+                value={settings.preferredAiProvider}
+                onChange={(e) => setSettings((s) => ({ ...s, preferredAiProvider: e.target.value as any }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              >
+                <option value="auto">Auto (Best Available)</option>
+                <option value="gemini">Gemini Interactions API</option>
+                <option value="workers_ai">Cloudflare Workers AI</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">AI Disclosure Label</label>
+              <input
+                type="text"
+                value={settings.disclosureLabel}
+                onChange={(e) => setSettings((s) => ({ ...s, disclosureLabel: e.target.value }))}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+            </div>
+            <label className="sm:col-span-2 flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <input
+                type="checkbox"
+                checked={settings.turnstileEnabledForPublic}
+                onChange={(e) => setSettings((s) => ({ ...s, turnstileEnabledForPublic: e.target.checked }))}
+                className="rounded border-slate-300 text-indigo-600 h-4 w-4"
+              />
+              Require Cloudflare Turnstile token on public customer review submissions (when secret key is configured)
+            </label>
+            <div className="sm:col-span-2 flex justify-end">
+              <button
+                type="submit"
+                disabled={savingSettings || !canManageSettings}
+                className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingSettings ? "Saving..." : "Save Settings"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT MODAL */}
+      {editingReview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h5 className="text-sm font-black text-slate-900 dark:text-white">Edit Review</h5>
+              <button type="button" onClick={() => setEditingReview(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Reviewer Name</label>
+                <input
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                  required
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase text-slate-500">Status</label>
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as any)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                >
+                  <option value="draft">Draft</option>
+                  <option value="pending">Pending</option>
+                  <option value="published">Published</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Rating</label>
+              <div className="flex gap-1">
+                {[1, 2, 3, 4, 5].map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setEditRating(s)}
+                    className={`text-lg cursor-pointer ${s <= editRating ? "text-amber-500" : "text-slate-300"}`}
+                  >
+                    ★
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase text-slate-500">Review Comment</label>
+              <textarea
+                rows={4}
+                value={editComment}
+                onChange={(e) => setEditComment(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                required
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditingReview(null)} className="px-4 py-2 rounded-xl text-xs font-bold text-slate-500 cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={savingEdit} className="px-5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold disabled:opacity-50 cursor-pointer">
+                {savingEdit ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ReviewCardProps {
+  rev: Review;
+  appName: string;
+  canModerate: boolean;
+  selected?: boolean;
+  onToggleSelect?: () => void;
+  regenerating: boolean;
+  confirmDelete: boolean;
+  onEdit: () => void;
+  onRegenerate: () => void;
+  onStatus: (status: "published" | "draft" | "rejected") => void;
+  onAskDelete: () => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: () => void;
+}
+
+function ReviewCard({
+  rev,
+  appName,
+  canModerate,
+  selected,
+  onToggleSelect,
+  regenerating,
+  confirmDelete,
+  onEdit,
+  onRegenerate,
+  onStatus,
+  onAskDelete,
+  onCancelDelete,
+  onConfirmDelete,
+}: ReviewCardProps) {
+  const isAi = Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial");
+  const isEd = !isAi && Boolean(rev.isEditorial || rev.reviewType === "editorial");
+  const status = rev.status || "published";
+
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 flex flex-col justify-between gap-3">
+      <div className="space-y-2">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2 min-w-0">
+            {onToggleSelect && canModerate && (
+              <button type="button" onClick={onToggleSelect} className="mt-0.5 text-slate-400 hover:text-indigo-600 cursor-pointer">
+                {selected ? <CheckSquare className="h-4 w-4 text-indigo-600" /> : <Square className="h-4 w-4" />}
+              </button>
+            )}
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{rev.reviewerName || rev.userName}</div>
+              <div className="text-[10px] text-slate-400 truncate">{appName}</div>
+            </div>
+          </div>
+          <span className={`shrink-0 text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+            status === "published" ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+            : status === "rejected" ? "bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+            : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+          }`}>
+            {status}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-amber-500">{"★".repeat(Math.round(rev.rating || 4))}{"☆".repeat(5 - Math.round(rev.rating || 4))}</span>
+          {isAi ? (
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200/60 dark:border-violet-800/60">
+              AI Editorial
+            </span>
+          ) : isEd ? (
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
+              Official Editorial
+            </span>
+          ) : (
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+              Customer
+            </span>
+          )}
+          {rev.writingStyle && <span className="text-[9px] text-slate-400">{rev.writingStyle}</span>}
+          {rev.language && rev.language !== "English" && <span className="text-[9px] text-slate-400">· {rev.language}</span>}
+        </div>
+
+        <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">{rev.comment}</p>
+      </div>
+
+      {canModerate && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-[10px] font-bold">
+          {status !== "published" && (
+            <button type="button" onClick={() => onStatus("published")} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 text-white cursor-pointer">
+              <CheckCircle2 className="h-3 w-3" /> Publish
+            </button>
+          )}
+          {status !== "rejected" && (
+            <button type="button" onClick={() => onStatus("rejected")} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
+              <XCircle className="h-3 w-3" /> Reject
+            </button>
+          )}
+          <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
+            <Edit3 className="h-3 w-3" /> Edit
+          </button>
+          {isAi && (
+            <button type="button" disabled={regenerating} onClick={onRegenerate} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 disabled:opacity-50 cursor-pointer">
+              {regenerating ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />} Retry
+            </button>
+          )}
+          {confirmDelete ? (
+            <div className="ml-auto flex items-center gap-1">
+              <button type="button" onClick={onConfirmDelete} className="px-2 py-1 rounded-lg bg-rose-600 text-white cursor-pointer">Confirm</button>
+              <button type="button" onClick={onCancelDelete} className="px-2 py-1 text-slate-500 cursor-pointer">No</button>
+            </div>
+          ) : (
+            <button type="button" onClick={onAskDelete} className="ml-auto p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer" title="Delete">
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

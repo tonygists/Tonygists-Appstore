@@ -9,7 +9,9 @@ import {
   rebuildR2UsersIndexWorker,
   performWorkerPermanentAppDelete,
   createWorkerMfaAdapter,
+  createWorkerAutoReviewAdapter,
 } from "./workerExtraRoutes";
+import { processBulkReviewJob } from "./src/lib/autoReviewService";
 import { handleMfaApiRoute, verifyMfaSessionProof } from "./src/lib/mfaService";
 import {
   ensureD1DatabaseInitialized,
@@ -59,6 +61,10 @@ export interface Env {
   EMAIL_FROM?: string;
   MFA_ENCRYPTION_KEY?: string;
   TOTP_ENCRYPTION_SECRET?: string;
+  AI?: any;
+  GEMINI_API_KEY?: string;
+  REVIEW_QUEUE?: any;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 let schemaVerified = false;
@@ -4703,6 +4709,26 @@ export default {
         success: false,
         error: err?.message || String(err)
       }, { status: 500, headers });
+    }
+  },
+
+  async queue(batch: any, env: Env): Promise<void> {
+    if (!batch?.messages || !Array.isArray(batch.messages)) return;
+    await ensureWorkerDatabaseReady(env);
+    const adapter = createWorkerAutoReviewAdapter(env);
+    for (const msg of batch.messages) {
+      const jobId = String(msg?.body?.jobId || "").trim();
+      if (!jobId) {
+        msg?.ack?.();
+        continue;
+      }
+      try {
+        await processBulkReviewJob(adapter, jobId);
+        msg?.ack?.();
+      } catch (err) {
+        console.error("[REVIEW_QUEUE] Failed processing job:", jobId, err);
+        if (typeof msg?.retry === "function") msg.retry();
+      }
     }
   },
 };
