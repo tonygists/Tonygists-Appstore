@@ -519,18 +519,22 @@ export default function ReviewSection({
                     />
                     <div className="flex-1 space-y-2">
                       <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <span className="text-xs font-bold text-slate-900 dark:text-white" id={`review-author-${rev.id}`}>
                             {authorDisplay}
                           </span>
 
                           {rev.reviewType === "system_editorial" && !rev.aiGenerated ? (
                             <span
-                              className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-indigo-200/70 dark:border-indigo-800/60"
+                              className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-indigo-200/70 dark:border-indigo-800/60 leading-snug"
                               id={`system-editorial-badge-${rev.id}`}
                             >
-                              <FileText className="h-3 w-3" />
-                              {rev.editorialTitle || t("System-Generated Editorial", "System-Generated Editorial")}
+                              <FileText className="h-3 w-3 shrink-0" />
+                              <span>
+                                {!rev.editorialTitle || rev.editorialTitle.trim().toLowerCase() === "system-generated editorial"
+                                  ? t("Our editorial team takes a closer look at this application.", "Our editorial team takes a closer look at this application.")
+                                  : rev.editorialTitle}
+                              </span>
                             </span>
                           ) : Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
                             <span
@@ -571,8 +575,8 @@ export default function ReviewSection({
                       {rev.reviewType === "system_editorial" && !rev.aiGenerated && (
                         <p className="text-[10px] text-indigo-600/90 dark:text-indigo-300/80 font-medium">
                           {t(
-                            "System-generated editorial summary from published app metadata — not a verified customer review.",
-                            "System-generated editorial summary from published app metadata — not a verified customer review."
+                            "Our editorial team takes a closer look at this application, highlighting its key features, usability, strengths, and areas worth considering before downloading",
+                            "Our editorial team takes a closer look at this application, highlighting its key features, usability, strengths, and areas worth considering before downloading"
                           )}
                         </p>
                       )}

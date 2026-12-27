@@ -187,11 +187,13 @@ export function formatReviewRow(row: ReviewDbRow) {
     isSystemEd ? "system_editorial" : isAi ? "ai_editorial" : isEd ? "editorial" : "customer"
   );
   const status: ReviewStatus = sanitizeReviewStatus(row.status, "published");
-  const editorialTitle =
-    row.editorial_title ||
-    (isSystemEd
-      ? "System-Generated Editorial"
-      : isAi
+  const rawEditorialTitle = String(row.editorial_title || "").trim();
+  const editorialTitle = isSystemEd
+    ? !rawEditorialTitle || rawEditorialTitle.toLowerCase() === "system-generated editorial"
+      ? "Our editorial team takes a closer look at this application."
+      : rawEditorialTitle
+    : rawEditorialTitle ||
+      (isAi
         ? "AI-Generated Editorial Review"
         : isEd
           ? "Official Store Editorial"
@@ -552,9 +554,11 @@ async function generateAppDraftsChunked(params: {
       const reviewId = makeId(isExternalAi ? "review_ai" : "review_sys");
       const editorialTitle = isExternalAi
         ? "AI-Generated Editorial Review"
-        : settings.aiDisclosureLabel && !/^ai[- ]generated/i.test(settings.aiDisclosureLabel)
+        : settings.aiDisclosureLabel &&
+            !/^ai[- ]generated/i.test(settings.aiDisclosureLabel) &&
+            settings.aiDisclosureLabel.trim().toLowerCase() !== "system-generated editorial"
           ? settings.aiDisclosureLabel
-          : "System-Generated Editorial";
+          : "Our editorial team takes a closer look at this application.";
 
       const row: ReviewDbRow = {
         id: reviewId,
@@ -864,7 +868,7 @@ export async function handleAutoReviewApiRoute(params: {
         maxDraftsPerAppRequest: Math.min(200, Math.max(1, Number(body?.maxDraftsPerAppRequest ?? prev.maxDraftsPerAppRequest) || 100)),
         maxBulkAppsPerJob: Math.min(200, Math.max(1, Number(body?.maxBulkAppsPerJob ?? prev.maxBulkAppsPerJob) || 60)),
         rateLimitPerMinute: Math.min(120, Math.max(1, Number(body?.rateLimitPerMinute ?? prev.rateLimitPerMinute) || 20)),
-        aiDisclosureLabel: String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80) || "System-Generated Editorial",
+        aiDisclosureLabel: String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80) || "Our editorial team takes a closer look at this application.",
         preferredProvider:
           body?.preferredProvider === "local" ||
           body?.preferredProvider === "gemini" ||
@@ -1468,9 +1472,11 @@ export async function handleAutoReviewApiRoute(params: {
       ai_generated: resolved.isExternalAi ? 1 : 0,
       editorial_title: resolved.isExternalAi
         ? "AI-Generated Editorial Review"
-        : settings.aiDisclosureLabel && !/^ai[- ]generated/i.test(settings.aiDisclosureLabel)
+        : settings.aiDisclosureLabel &&
+            !/^ai[- ]generated/i.test(settings.aiDisclosureLabel) &&
+            settings.aiDisclosureLabel.trim().toLowerCase() !== "system-generated editorial"
           ? settings.aiDisclosureLabel
-          : "System-Generated Editorial",
+          : "Our editorial team takes a closer look at this application.",
       updated_at: nowIso,
     });
     const updated = await adapter.getReviewById(reviewId);

@@ -63,7 +63,7 @@ export const DEFAULT_AUTO_REVIEW_SETTINGS: AutoReviewSettings = {
   maxDraftsPerAppRequest: 100,
   maxBulkAppsPerJob: 60,
   rateLimitPerMinute: 30,
-  aiDisclosureLabel: "System-Generated Editorial",
+  aiDisclosureLabel: "Our editorial team takes a closer look at this application.",
   preferredProvider: "local",
   minRating: 1,
   maxRating: 5,
@@ -244,8 +244,12 @@ export function buildReviewAiDisclosure(review: {
   editorialTitle?: string;
 }): { label: string; kind: "ai_editorial" | "system_editorial" | "editorial" | "customer" } {
   if (review.reviewType === "system_editorial" && !review.aiGenerated) {
+    const rawTitle = String(review.editorialTitle || "").trim();
     return {
-      label: review.editorialTitle || "System-Generated Editorial",
+      label:
+        !rawTitle || rawTitle.toLowerCase() === "system-generated editorial"
+          ? "Our editorial team takes a closer look at this application."
+          : rawTitle,
       kind: "system_editorial",
     };
   }
