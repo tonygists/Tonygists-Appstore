@@ -120,7 +120,7 @@ const SUB_TABS: Array<{ id: SubSection; label: string; icon: React.ComponentType
   { id: "management", label: "All Reviews", icon: Layers },
   { id: "bulk-delete", label: "Bulk Delete", icon: Trash2 },
   { id: "drafts", label: "Drafts", icon: FileText },
-  { id: "editorial", label: "Editorial", icon: ShieldCheck },
+  { id: "editorial", label: "Sample Reviews", icon: ShieldCheck },
   { id: "customer", label: "Customer", icon: MessageSquare },
   { id: "names", label: "Reviewer Names", icon: Users },
   { id: "bulk", label: "Bulk Generate", icon: Send },
@@ -529,11 +529,11 @@ export default function AutoReviewManager({
           : [];
       const failedCount = Number(data.job?.failedCount || 0);
       const usedProvider = String(data.provider || data.job?.provider || "local_engine");
-      const engineLabel = usedProvider === "local_engine" ? "Built-in Editorial Engine" : usedProvider;
+      const engineLabel = usedProvider === "local_engine" ? "Built-in Sample Engine" : usedProvider;
       setLatestGenerated(created);
       showBanner(
         true,
-        `Saved ${created.length} system editorial draft${created.length === 1 ? "" : "s"}${failedCount > 0 ? ` (${failedCount} skipped as duplicates)` : ""} via ${engineLabel}. Review and approve before publishing.`
+        `Saved ${created.length} sample draft${created.length === 1 ? "" : "s"}${failedCount > 0 ? ` (${failedCount} skipped as duplicates)` : ""} via ${engineLabel}. Review and approve before publishing.`
       );
       loadOverview();
     } catch (err: any) {
@@ -1010,8 +1010,8 @@ export default function AutoReviewManager({
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {[
           { label: "Published", value: totals.totalPublished, cls: "text-emerald-600 dark:text-emerald-400" },
-          { label: "System Ed.", value: Number(totals.totalSystemEditorial || 0), cls: "text-indigo-600 dark:text-indigo-400" },
-          { label: "AI Editorial", value: totals.totalAiEditorial, cls: "text-violet-600 dark:text-violet-400" },
+          { label: "Sample", value: Number(totals.totalSystemEditorial || 0), cls: "text-indigo-600 dark:text-indigo-400" },
+          { label: "AI Sample", value: totals.totalAiEditorial, cls: "text-violet-600 dark:text-violet-400" },
           { label: "Customer", value: totals.totalCustomer, cls: "text-sky-600 dark:text-sky-400" },
           { label: "Draft / Pending", value: totals.totalDrafts + totals.totalPending, cls: "text-amber-600 dark:text-amber-400" },
           { label: "Unique Names", value: totals.uniqueReviewerNames, cls: "text-slate-700 dark:text-slate-200" },
@@ -1542,7 +1542,7 @@ export default function AutoReviewManager({
                   <option value="all">All Types</option>
                   <option value="system_editorial">Sample Review</option>
                   <option value="ai_editorial">AI Sample Review</option>
-                  <option value="editorial">Official Editorial</option>
+                  <option value="editorial">Official</option>
                   <option value="customer">Customer</option>
                 </select>
               )}
@@ -1989,9 +1989,9 @@ export default function AutoReviewManager({
               <tr>
                 <th className="px-4 py-3">Application</th>
                 <th className="px-3 py-3 text-right">Published</th>
-                <th className="px-3 py-3 text-right">System Ed.</th>
-                <th className="px-3 py-3 text-right">AI Editorial</th>
-                <th className="px-3 py-3 text-right">Official Ed.</th>
+                <th className="px-3 py-3 text-right">Sample</th>
+                <th className="px-3 py-3 text-right">AI Sample</th>
+                <th className="px-3 py-3 text-right">Official</th>
                 <th className="px-3 py-3 text-right">Customer</th>
                 <th className="px-3 py-3 text-right">Draft/Pend.</th>
                 <th className="px-3 py-3 text-right">Rejected</th>
@@ -2155,7 +2155,7 @@ export default function AutoReviewManager({
               </select>
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase text-slate-500">Editorial Disclosure Label</label>
+              <label className="text-[10px] font-bold uppercase text-slate-500">Custom Sample Label (Optional)</label>
               <input
                 type="text"
                 value={settings.aiDisclosureLabel}
@@ -2554,15 +2554,15 @@ function ReviewCard({
           <span className="text-xs text-amber-500">{"★".repeat(Math.round(rev.rating || 4))}{"☆".repeat(5 - Math.round(rev.rating || 4))}</span>
           {isSystemEd ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
-              Sample Review
+              Sample
             </span>
           ) : isAi ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200/60 dark:border-violet-800/60">
-              Sample Review (AI)
+              AI Sample
             </span>
           ) : isEd ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
-              Official Editorial
+              Official
             </span>
           ) : (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">

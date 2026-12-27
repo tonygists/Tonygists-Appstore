@@ -470,13 +470,13 @@ export default function ReviewSection({
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="space-y-0.5">
             <h4 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider">
-              {t("Reviews & Editorial Notes", "Reviews & Editorial Notes")}
+              {t("User & Sample Reviews", "User & Sample Reviews")}
             </h4>
             {stats.count > 0 && (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {stats.count} published
                 {stats.customerCount > 0 ? ` · ${stats.customerCount} customer` : ""}
-                {stats.officialEditorialCount > 0 ? ` · ${stats.officialEditorialCount} editorial` : ""}
+                {stats.officialEditorialCount > 0 ? ` · ${stats.officialEditorialCount} official` : ""}
                 {stats.systemEditorialCount + stats.aiEditorialCount > 0
                   ? ` · ${stats.systemEditorialCount + stats.aiEditorialCount} sample`
                   : ""}

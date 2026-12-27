@@ -1201,7 +1201,7 @@ export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorage
         workersAiConfigured,
         queueConfigured,
         turnstileConfigured,
-        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
+        activeProviderLabel: "Built-in Sample Engine (No API Key)",
         missingNotes,
       };
     },

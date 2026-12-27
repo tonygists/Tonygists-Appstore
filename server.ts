@@ -728,7 +728,7 @@ try {
           String(r.comment),
           Number(r.helpfulCount || 0),
           isEd ? 1 : 0,
-          String(r.editorialTitle || (isAi ? "AI-Generated Editorial Review" : isEd ? "Official Store Editorial" : "")),
+          String(r.editorialTitle || (isAi ? "Sample Review" : isEd ? "Official Store Editorial" : "")),
           revType,
           isAi ? 1 : 0,
           status,
@@ -4098,7 +4098,7 @@ function createExpressAutoReviewAdapter(onBackupSync?: () => void): AutoReviewSt
         workersAiConfigured: false,
         queueConfigured: false,
         turnstileConfigured,
-        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
+        activeProviderLabel: "Built-in Sample Engine (No API Key)",
         missingNotes,
       };
     },
