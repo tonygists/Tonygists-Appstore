@@ -3234,131 +3234,238 @@ async function runTests() {
     assert.equal(parsedDrafts.length, 1, "parseAiDraftArray must unwrap fenced JSON safely");
     assert.equal(parsedDrafts[0].rating, 4);
 
-    // 26d. Auth & RBAC enforcement on /api/admin/reviews/overview
+    // 26d. Auth & RBAC enforcement on /api/admin/reviews/overview and /api/admin/reviews/apps
     const unauthOverview = await worker.fetch(
       new Request("https://appstore.tonygists.name.ng/api/admin/reviews/overview"),
       mfaEnv
     );
     assert.equal(unauthOverview.status, 401, "Unauthenticated access to /api/admin/reviews/overview must be 401");
 
-    // 26e. Full draft -> approve -> publish -> count -> app isolation lifecycle using real D1 SQLite adapter
+    const unauthApps = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/reviews/apps?search=browser"),
+      mfaEnv
+    );
+    assert.equal(unauthApps.status, 401, "Unauthenticated access to /api/admin/reviews/apps must be 401");
+
+    // 26e. Zero-key built-in local engine + app search + deep review search + lifecycle using real D1 SQLite adapter
     realSqlite
-      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, 0, 5.0)")
-      .run("app_review_iso_a", "Iso Alpha", "Utilities", "Alpha test utility", "1.0.0");
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, apk_file_size, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_browser", "TonyGists Browser Test", "Utilities and Tools", "Fast mobile web browser with clean tab handling.", "2.1.0", "14 MB");
     realSqlite
-      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, 0, 5.0)")
-      .run("app_review_iso_b", "Iso Beta", "Games", "Beta test game", "1.0.0");
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, apk_file_size, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_qr", "Tonygists QR Scanner Test", "Utilities and Tools", "Instant QR code scanner and barcode reader.", "1.4.0", "8 MB");
+    realSqlite
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, apk_file_size, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_call", "Tonygists Call Blocker Test", "Communication and Social", "Blocks spam calls and organizes caller rules.", "3.0.1", "11 MB");
+    realSqlite
+      .prepare("INSERT OR REPLACE INTO apps (id, name, category, description, version, apk_file_size, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, ?, 0, 5.0)")
+      .run("app_review_iso_curr", "Tonygists Currency Converter Test", "Finance", "Converts multi-currency exchange values quickly.", "1.9.0", "9 MB");
 
     const baseAdapter = createWorkerAutoReviewAdapter(mfaEnv);
-    let mockDraftSeq = 0;
-    const mockAiAdapter = {
+    const adminCaller = { uid: "rev_admin_test", email: "admin@tonygists.name.ng", role: "super_admin" };
+
+    // Adapter with NO Gemini key & NO Workers AI binding
+    const zeroKeyAdapter = {
       ...baseAdapter,
       getProviderStatus: () => ({
         configured: true,
-        geminiConfigured: true,
-        workersAiConfigured: false,
-        queueConfigured: false,
-        turnstileConfigured: false,
-        activeProviderLabel: "Test AI Provider",
-        missingNotes: [],
-      }),
-      generateWithAi: async ({ expectedCount }: any) => ({
-        provider: "gemini",
-        model: "gemini-helium",
-        items: Array.from({ length: expectedCount }, (_, idx) => {
-          mockDraftSeq++;
-          return {
-            rating: idx % 2 === 0 ? 4 : 5,
-            comment: `Editorial note #${mockDraftSeq} evaluating listed features and Android compatibility of the specified application listing.`,
-          };
-        }),
-      }),
-    };
-    const adminCaller = { uid: "rev_admin_test", email: "admin@tonygists.name.ng", role: "super_admin" };
-
-    // Generate 2 drafts for Iso Alpha
-    const genRes = await handleAutoReviewApiRoute({
-      path: "/api/admin/reviews/generate",
-      method: "POST",
-      query: {},
-      body: { appId: "app_review_iso_a", count: 2, writingStyle: "Technical", language: "English" },
-      caller: adminCaller,
-      adapter: mockAiAdapter,
-    });
-    assert.equal(genRes?.status, 200, "Generate endpoint should return 200");
-    const createdReviews = genRes?.body?.reviews || [];
-    assert.equal(createdReviews.length, 2, "Should persist 2 draft reviews");
-    assert(createdReviews.every((r: any) => r.status === "draft" && r.aiGenerated === true && r.reviewType === "ai_editorial"));
-
-    // Drafts must NOT count in public published totals
-    const statsBeforePublish = await baseAdapter.getAppReviewStats("app_review_iso_a");
-    assert.equal(statsBeforePublish.totalPublished, 0, "Drafts must not inflate published count");
-    assert.equal(statsBeforePublish.totalDrafts, 2, "Draft count must be 2");
-
-    // Publish 1 review for Iso Alpha
-    const publishRes = await handleAutoReviewApiRoute({
-      path: `/api/admin/reviews/${createdReviews[0].id}`,
-      method: "PATCH",
-      query: {},
-      body: { status: "published" },
-      caller: adminCaller,
-      adapter: mockAiAdapter,
-    });
-    assert.equal(publishRes?.status, 200);
-
-    const statsAfterPublish = await baseAdapter.getAppReviewStats("app_review_iso_a");
-    assert.equal(statsAfterPublish.totalPublished, 1, "Published count must be 1");
-    assert.equal(statsAfterPublish.totalAiEditorial, 1, "AI editorial count must be 1");
-    assert.equal(statsAfterPublish.totalDrafts, 1, "Remaining draft count must be 1");
-
-    // App isolation: Iso Beta must remain 0
-    const statsBeta = await baseAdapter.getAppReviewStats("app_review_iso_b");
-    assert.equal(statsBeta.totalPublished, 0, "App isolation: Iso Beta must have 0 published reviews");
-    assert.equal(statsBeta.totalDrafts, 0, "App isolation: Iso Beta must have 0 drafts");
-
-    // Bulk generation job across both apps
-    const bulkRes = await handleAutoReviewApiRoute({
-      path: "/api/admin/reviews/bulk-generate",
-      method: "POST",
-      query: {},
-      body: { appIds: ["app_review_iso_a", "app_review_iso_b"], perApp: 1, writingStyle: "Balanced", language: "English" },
-      caller: adminCaller,
-      adapter: mockAiAdapter,
-    });
-    assert.equal(bulkRes?.status, 200);
-    assert.equal(bulkRes?.body?.job?.appsProcessed, 2, "Bulk job must process both apps");
-    assert.equal(bulkRes?.body?.job?.generatedCount, 2, "Bulk job must generate 1 draft per app");
-
-    // Honest 503 when unconfigured
-    const unconfAdapter = {
-      ...baseAdapter,
-      getProviderStatus: () => ({
-        configured: false,
+        localEngineAvailable: true,
         geminiConfigured: false,
         workersAiConfigured: false,
         queueConfigured: false,
         turnstileConfigured: false,
-        activeProviderLabel: "Not Configured",
-        missingNotes: ["Missing API key"],
+        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
+        missingNotes: [],
       }),
     };
-    const unconfRes = await handleAutoReviewApiRoute({
+
+    // Search Application endpoint by name and by category
+    const appSearchByName = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/apps",
+      method: "GET",
+      query: { search: "currency" },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(appSearchByName?.status, 200);
+    assert(appSearchByName?.body?.apps?.some((a: any) => a.id === "app_review_iso_curr"), "App search by name must return matching DB app");
+
+    const appSearchByCat = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/apps",
+      method: "GET",
+      query: { search: "Communication and Social" },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(appSearchByCat?.status, 200);
+    assert(appSearchByCat?.body?.apps?.some((a: any) => a.id === "app_review_iso_call"), "App search by category must return matching DB app");
+
+    // Generate 1, 5, 10, and custom (7) drafts WITHOUT Gemini or Workers AI
+    for (const [appId, qty, expectedTerm] of [
+      ["app_review_iso_browser", 1, "brows"],
+      ["app_review_iso_qr", 5, "qr"],
+      ["app_review_iso_call", 10, "call"],
+      ["app_review_iso_curr", 7, "currenc"],
+    ] as const) {
+      const genRes = await handleAutoReviewApiRoute({
+        path: "/api/admin/reviews/generate",
+        method: "POST",
+        query: {},
+        body: { appId, count: qty, writingStyle: "Balanced", language: "English" },
+        caller: adminCaller,
+        adapter: zeroKeyAdapter,
+      });
+      assert.equal(genRes?.status, 200, `Zero-key generation of ${qty} drafts for ${appId} must return 200`);
+      const created = genRes?.body?.drafts || [];
+      assert.equal(created.length, qty, `Expected ${qty} persisted drafts for ${appId}, got ${created.length}`);
+      assert.equal(genRes?.body?.provider, "local_engine", "Default generation must use built-in local engine");
+      assert(
+        created.every((r: any) => r.status === "draft" && r.aiGenerated === false && r.reviewType === "system_editorial"),
+        "Built-in generator drafts must be honestly labeled system_editorial with aiGenerated=false"
+      );
+      const commentSet = new Set(created.map((r: any) => r.comment.toLowerCase()));
+      assert.equal(commentSet.size, qty, `All ${qty} drafts for ${appId} must be unique`);
+      const nameSet = new Set(created.map((r: any) => r.reviewerName.toLowerCase()));
+      assert.equal(nameSet.size, qty, `All ${qty} display names for ${appId} must be unique`);
+      assert(
+        created.every((r: any) => r.comment.toLowerCase().includes(expectedTerm)),
+        `Drafts for ${appId} must contain app-specific domain wording (${expectedTerm})`
+      );
+    }
+
+    // Grab one generated draft for browser app and verify regenerate-name, publish, counts, and deep search
+    const browserDraftsRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews",
+      method: "GET",
+      query: { appId: "app_review_iso_browser", status: "draft" },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    const browserDraft = browserDraftsRes?.body?.reviews?.[0];
+    assert(browserDraft?.id, "Browser draft must exist in DB");
+    const oldName = browserDraft.reviewerName;
+
+    // Regenerate display name
+    const regenNameRes = await handleAutoReviewApiRoute({
+      path: `/api/admin/reviews/${browserDraft.id}/regenerate-name`,
+      method: "POST",
+      query: {},
+      body: {},
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(regenNameRes?.status, 200);
+    assert(regenNameRes?.body?.displayName && regenNameRes.body.displayName !== oldName, "Regenerated display name must be fresh & unique");
+    const updatedName = regenNameRes.body.displayName;
+
+    // Drafts must NOT count in public published totals
+    const statsBeforePublish = await baseAdapter.getAppReviewStats("app_review_iso_browser");
+    assert.equal(statsBeforePublish.totalPublished, 0, "Drafts must not inflate published count");
+    assert.equal(statsBeforePublish.totalDrafts, 1, "Draft count must be 1");
+
+    // Publish browser draft
+    const publishRes = await handleAutoReviewApiRoute({
+      path: `/api/admin/reviews/${browserDraft.id}`,
+      method: "PATCH",
+      query: {},
+      body: { status: "published" },
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(publishRes?.status, 200);
+
+    const statsAfterPublish = await baseAdapter.getAppReviewStats("app_review_iso_browser");
+    assert.equal(statsAfterPublish.totalPublished, 1, "Published count must be 1");
+    assert.equal(statsAfterPublish.totalSystemEditorial, 1, "System editorial count must be 1");
+    assert.equal(statsAfterPublish.totalAiEditorial, 0, "AI editorial count must remain 0 for local engine drafts");
+
+    // Deep SQL review search: by app name, reviewer name, review ID, and date
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const searchByAppName = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews",
+      method: "GET",
+      query: { search: "Currency Converter Test", reviewType: "system_editorial", date: todayIso },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(searchByAppName?.body?.total, 7, "Review search by app name + date + type must find all 7 currency drafts");
+
+    const searchByReviewer = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews",
+      method: "GET",
+      query: { search: updatedName },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert(searchByReviewer?.body?.total >= 1, "Review search by regenerated display name must match");
+
+    const searchById = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews",
+      method: "GET",
+      query: { search: browserDraft.id },
+      body: null,
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(searchById?.body?.total, 1, "Review search by review ID must return exact draft");
+
+    // Fallback when optional external AI provider is selected but throws an error
+    const failingExternalAdapter = {
+      ...baseAdapter,
+      getSettings: async () => ({
+        ...(await baseAdapter.getSettings()),
+        preferredProvider: "gemini" as const,
+      }),
+      getProviderStatus: () => ({
+        configured: true,
+        localEngineAvailable: true,
+        geminiConfigured: true,
+        workersAiConfigured: false,
+        queueConfigured: false,
+        turnstileConfigured: false,
+        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
+        missingNotes: [],
+      }),
+      generateWithAi: async () => {
+        throw new Error("Simulated Gemini outage");
+      },
+    };
+    const fallbackRes = await handleAutoReviewApiRoute({
       path: "/api/admin/reviews/generate",
       method: "POST",
       query: {},
-      body: { appId: "app_review_iso_a", count: 1 },
+      body: { appId: "app_review_iso_browser", count: 1, writingStyle: "Short", language: "English" },
       caller: adminCaller,
-      adapter: unconfAdapter,
+      adapter: failingExternalAdapter,
     });
-    assert.equal(unconfRes?.status, 503, "Unconfigured AI provider must return HTTP 503, never fake drafts");
+    assert.equal(fallbackRes?.status, 200, "External AI error must gracefully fall back to built-in local engine");
+    assert.equal(fallbackRes?.body?.provider, "local_engine", "Fallback must run local_engine");
+
+    // Bulk generation using built-in engine with countPerApp
+    const bulkRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-generate",
+      method: "POST",
+      query: {},
+      body: { appIds: ["app_review_iso_browser", "app_review_iso_qr"], countPerApp: 2, writingStyle: "Short", language: "English" },
+      caller: adminCaller,
+      adapter: zeroKeyAdapter,
+    });
+    assert.equal(bulkRes?.status, 200);
+    assert.equal(bulkRes?.body?.job?.appsProcessed, 2, "Bulk job must process both apps");
+    assert.equal(bulkRes?.body?.job?.generatedCount, 4, "Bulk job must generate 2 drafts per app");
 
     // Clean up test rows
-    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_review_iso_a', 'app_review_iso_b')").run();
-    realSqlite.prepare("DELETE FROM reviewer_names WHERE app_id IN ('app_review_iso_a', 'app_review_iso_b')").run();
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_review_iso_browser', 'app_review_iso_qr', 'app_review_iso_call', 'app_review_iso_curr')").run();
+    realSqlite.prepare("DELETE FROM reviewer_names WHERE app_id IN ('app_review_iso_browser', 'app_review_iso_qr', 'app_review_iso_call', 'app_review_iso_curr')").run();
     realSqlite.prepare("DELETE FROM review_generation_jobs").run();
-    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_review_iso_a', 'app_review_iso_b')").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_review_iso_browser', 'app_review_iso_qr', 'app_review_iso_call', 'app_review_iso_curr')").run();
   }
-  console.log("  ✓ Auto Review Generator schema, unique names, duplicate hashes, RBAC, SQL aggregation, app isolation, bulk jobs & 503 guard verified.");
+  console.log("  ✓ Auto Review Generator zero-key local engine, app search, deep review search, unique names, regenerate-name, fallback, SQL aggregation & bulk jobs verified.");
 
   realSqlite.close();
 

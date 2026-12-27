@@ -818,6 +818,7 @@ function emptyWorkerReviewStats(appId: string): AppReviewStats {
     appId,
     totalPublished: 0,
     totalAiEditorial: 0,
+    totalSystemEditorial: 0,
     totalOfficialEditorial: 0,
     totalCustomer: 0,
     totalPending: 0,
@@ -835,6 +836,7 @@ function mapWorkerStatsRow(appId: string, row: any): AppReviewStats {
     appId,
     totalPublished,
     totalAiEditorial: Number(row?.total_ai_editorial || 0),
+    totalSystemEditorial: Number(row?.total_system_editorial || 0),
     totalOfficialEditorial: Number(row?.total_official_editorial || 0),
     totalCustomer: Number(row?.total_customer || 0),
     totalPending: Number(row?.total_pending || 0),
@@ -854,7 +856,8 @@ function mapWorkerStatsRow(appId: string, row: any): AppReviewStats {
 const WORKER_REVIEW_STATS_SQL = `
   COUNT(CASE WHEN status = 'published' THEN 1 END) AS total_published,
   COUNT(CASE WHEN status = 'published' AND (ai_generated = 1 OR review_type = 'ai_editorial') THEN 1 END) AS total_ai_editorial,
-  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND (review_type = 'editorial' OR is_editorial = 1) THEN 1 END) AS total_official_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'system_editorial' THEN 1 END) AS total_system_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'editorial' THEN 1 END) AS total_official_editorial,
   COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'customer' AND is_editorial = 0 THEN 1 END) AS total_customer,
   COUNT(CASE WHEN status = 'pending' THEN 1 END) AS total_pending,
   COUNT(CASE WHEN status = 'draft' THEN 1 END) AS total_drafts,
@@ -919,7 +922,7 @@ export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorage
       }
       if (query.reviewType && query.reviewType !== "all") {
         if (query.reviewType === "editorial_all") {
-          where.push("(review_type IN ('editorial', 'ai_editorial') OR is_editorial = 1 OR ai_generated = 1)");
+          where.push("(review_type IN ('editorial', 'ai_editorial', 'system_editorial') OR is_editorial = 1 OR ai_generated = 1)");
         } else {
           where.push("review_type = ?");
           args.push(query.reviewType);
@@ -934,10 +937,24 @@ export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorage
         where.push("ROUND(rating) = ?");
         args.push(Math.round(query.rating));
       }
+      if (query.date && /^\d{4}-\d{2}-\d{2}$/.test(query.date.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) = ?");
+        args.push(query.date.trim());
+      }
+      if (query.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(query.dateFrom.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) >= ?");
+        args.push(query.dateFrom.trim());
+      }
+      if (query.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(query.dateTo.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) <= ?");
+        args.push(query.dateTo.trim());
+      }
       if (query.search && query.search.trim()) {
         const q = `%${query.search.trim().toLowerCase()}%`;
-        where.push("(LOWER(COALESCE(reviewer_name, user_name, '')) LIKE ? OR LOWER(COALESCE(comment, '')) LIKE ? OR LOWER(COALESCE(app_id, '')) LIKE ?)");
-        args.push(q, q, q);
+        where.push(
+          "(LOWER(id) LIKE ? OR LOWER(COALESCE(reviewer_name, user_name, '')) LIKE ? OR LOWER(COALESCE(comment, '')) LIKE ? OR LOWER(COALESCE(app_id, '')) LIKE ? OR LOWER(app_id) IN (SELECT LOWER(id) FROM apps WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(category, '')) LIKE ?))"
+        );
+        args.push(q, q, q, q, q, q);
       }
       const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       let orderSql = "ORDER BY created_at DESC";
@@ -1141,24 +1158,19 @@ export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorage
       const turnstileConfigured = Boolean(String(env.TURNSTILE_SECRET_KEY || "").trim());
       const missingNotes: string[] = [];
       if (!geminiConfigured && !workersAiConfigured) {
-        missingNotes.push("Neither GEMINI_API_KEY secret nor Cloudflare Workers AI binding (AI) is configured.");
+        missingNotes.push("External AI providers are optional — the built-in local editorial engine is active and requires no API key.");
       }
       if (!queueConfigured) {
         missingNotes.push("REVIEW_QUEUE binding is optional — bulk jobs will run inline with live progress tracking.");
       }
       return {
-        configured: geminiConfigured || workersAiConfigured,
+        configured: true,
+        localEngineAvailable: true,
         geminiConfigured,
         workersAiConfigured,
         queueConfigured,
         turnstileConfigured,
-        activeProviderLabel: workersAiConfigured && geminiConfigured
-          ? "Cloudflare Workers AI + Gemini API"
-          : geminiConfigured
-            ? "Gemini Interactions API (gemini-helium)"
-            : workersAiConfigured
-              ? "Cloudflare Workers AI"
-              : "Not Configured",
+        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
         missingNotes,
       };
     },

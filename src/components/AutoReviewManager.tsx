@@ -26,6 +26,8 @@ import {
   Square,
   Send,
   X,
+  UserPlus,
+  Calendar,
 } from "lucide-react";
 import { AppDetails, Review } from "../types";
 import { getClientAuthHeaders } from "../firebase";
@@ -55,6 +57,7 @@ type SubSection =
 
 interface ProviderStatus {
   configured: boolean;
+  localEngineAvailable?: boolean;
   geminiConfigured: boolean;
   workersAiConfigured: boolean;
   queueConfigured: boolean;
@@ -63,9 +66,19 @@ interface ProviderStatus {
   missingNotes: string[];
 }
 
+interface SearchableAppItem {
+  id: string;
+  name: string;
+  category: string;
+  developer?: string;
+  version?: string;
+  apkFileSize?: string;
+}
+
 interface OverviewTotals {
   totalPublished: number;
   totalAiEditorial: number;
+  totalSystemEditorial?: number;
   totalOfficialEditorial: number;
   totalCustomer: number;
   totalPending: number;
@@ -136,6 +149,7 @@ export default function AutoReviewManager({
   const [totals, setTotals] = useState<OverviewTotals>({
     totalPublished: 0,
     totalAiEditorial: 0,
+    totalSystemEditorial: 0,
     totalOfficialEditorial: 0,
     totalCustomer: 0,
     totalPending: 0,
@@ -150,8 +164,15 @@ export default function AutoReviewManager({
   const [settings, setSettings] = useState<AutoReviewSettings>({ ...DEFAULT_AUTO_REVIEW_SETTINGS });
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Single Generator form
+  // Single Generator form + Search Application
   const [genAppId, setGenAppId] = useState<string>("");
+  const [selectedAppMeta, setSelectedAppMeta] = useState<SearchableAppItem | null>(null);
+  const [appSearchText, setAppSearchText] = useState("");
+  const [appSearchResults, setAppSearchResults] = useState<SearchableAppItem[]>([]);
+  const [appSearchOpen, setAppSearchOpen] = useState(false);
+  const [appSearching, setAppSearching] = useState(false);
+  const [appSearchTotalInStore, setAppSearchTotalInStore] = useState<number>(0);
+  const [appSearchSearched, setAppSearchSearched] = useState(false);
   const [genCount, setGenCount] = useState<number>(5);
   const [genCustomCount, setGenCustomCount] = useState<string>("");
   const [genStyle, setGenStyle] = useState<ReviewWritingStyle>("Professional");
@@ -159,6 +180,7 @@ export default function AutoReviewManager({
   const [genMinRating, setGenMinRating] = useState<number>(3);
   const [genMaxRating, setGenMaxRating] = useState<number>(5);
   const [generating, setGenerating] = useState(false);
+  const [genProgressNote, setGenProgressNote] = useState("");
   const [latestGenerated, setLatestGenerated] = useState<Review[]>([]);
 
   // Review List / Management / Drafts / Editorial / Customer
@@ -171,6 +193,7 @@ export default function AutoReviewManager({
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterType, setFilterType] = useState("all");
   const [filterRating, setFilterRating] = useState("all");
+  const [filterDate, setFilterDate] = useState("");
   const [sortBy, setSortBy] = useState<"newest" | "oldest" | "highest" | "lowest" | "helpful">("newest");
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [editingReview, setEditingReview] = useState<Review | null>(null);
@@ -180,6 +203,7 @@ export default function AutoReviewManager({
   const [editStatus, setEditStatus] = useState<"draft" | "pending" | "published" | "rejected">("draft");
   const [savingEdit, setSavingEdit] = useState(false);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
+  const [regeneratingNameId, setRegeneratingNameId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Reviewer Names
@@ -203,12 +227,82 @@ export default function AutoReviewManager({
   const appNameMap = useMemo(() => {
     const m = new Map<string, string>();
     for (const a of apps) m.set(a.id.toLowerCase(), a.name);
+    for (const a of appSearchResults) m.set(a.id.toLowerCase(), a.name);
+    if (selectedAppMeta) m.set(selectedAppMeta.id.toLowerCase(), selectedAppMeta.name);
     return m;
-  }, [apps]);
+  }, [apps, appSearchResults, selectedAppMeta]);
+
+  const localFilterApps = useCallback(
+    (q: string): SearchableAppItem[] => {
+      const needle = q.trim().toLowerCase();
+      return apps
+        .filter((a) => {
+          if (!needle) return true;
+          const hay = `${a.name} ${a.id} ${a.category || ""} ${a.developer || ""} ${a.shortDescription || ""} ${(a.tags || []).join(" ")}`.toLowerCase();
+          return hay.includes(needle);
+        })
+        .slice(0, 60)
+        .map((a) => ({
+          id: a.id,
+          name: a.name,
+          category: a.category || "Utilities and Tools",
+          developer: a.developer || "",
+          version: a.version || "",
+          apkFileSize: a.apkSize || "",
+        }));
+    },
+    [apps]
+  );
+
+  const searchAppsBackend = useCallback(
+    async (q: string) => {
+      setAppSearching(true);
+      setAppSearchSearched(true);
+      try {
+        const params = new URLSearchParams({ limit: "60" });
+        if (q.trim()) params.set("search", q.trim());
+        const data = await apiFetch<any>(`/api/admin/reviews/apps?${params.toString()}`);
+        if (Array.isArray(data.apps)) {
+          setAppSearchResults(data.apps);
+          setAppSearchTotalInStore(Number(data.totalInStore || data.total || data.apps.length));
+          return;
+        }
+      } catch {
+        // Fallback smoothly to catalog props if offline
+        const local = localFilterApps(q);
+        setAppSearchResults(local);
+        setAppSearchTotalInStore(apps.length);
+      } finally {
+        setAppSearching(false);
+      }
+    },
+    [apps.length, localFilterApps]
+  );
 
   useEffect(() => {
-    if (!genAppId && apps.length > 0) setGenAppId(apps[0].id);
+    if (!appSearchOpen) return;
+    const handle = setTimeout(() => {
+      searchAppsBackend(appSearchText);
+    }, 220);
+    return () => clearTimeout(handle);
+  }, [appSearchText, appSearchOpen, searchAppsBackend]);
+
+  useEffect(() => {
+    if (!genAppId && apps.length > 0) {
+      const first = apps[0];
+      setGenAppId(first.id);
+      setSelectedAppMeta({
+        id: first.id,
+        name: first.name,
+        category: first.category || "Utilities and Tools",
+        developer: first.developer || "",
+        version: first.version || "",
+        apkFileSize: first.apkSize || "",
+      });
+    }
   }, [apps, genAppId]);
+
+  // Initial app selection handled above with metadata
 
   useEffect(() => {
     if (focusTrigger && focusTrigger > 0) {
@@ -242,7 +336,7 @@ export default function AutoReviewManager({
   }, [showBanner]);
 
   const loadReviews = useCallback(
-    async (opts?: { page?: number; forceSection?: SubSection }) => {
+    async (opts?: { page?: number; forceSection?: SubSection; reset?: boolean }) => {
       const activeSec = opts?.forceSection || section;
       if (!["management", "drafts", "editorial", "customer"].includes(activeSec)) return;
       setLoadingReviews(true);
@@ -250,10 +344,18 @@ export default function AutoReviewManager({
         const params = new URLSearchParams();
         params.set("page", String(opts?.page ?? reviewsPage));
         params.set("limit", "20");
-        params.set("sort", sortBy);
-        if (searchQuery.trim()) params.set("search", searchQuery.trim());
-        if (filterAppId !== "all") params.set("appId", filterAppId);
-        if (filterRating !== "all") params.set("rating", filterRating);
+        params.set("sort", opts?.reset ? "newest" : sortBy);
+        const effSearch = opts?.reset ? "" : searchQuery.trim();
+        const effApp = opts?.reset ? "all" : filterAppId;
+        const effRating = opts?.reset ? "all" : filterRating;
+        const effStatus = opts?.reset ? "all" : filterStatus;
+        const effType = opts?.reset ? "all" : filterType;
+        const effDate = opts?.reset ? "" : filterDate.trim();
+
+        if (effSearch) params.set("search", effSearch);
+        if (effApp !== "all") params.set("appId", effApp);
+        if (effRating !== "all") params.set("rating", effRating);
+        if (effDate) params.set("date", effDate);
 
         if (activeSec === "drafts") {
           params.set("status", "draft");
@@ -262,10 +364,10 @@ export default function AutoReviewManager({
           params.set("reviewType", "editorial_all");
         } else if (activeSec === "customer") {
           params.set("reviewType", "customer");
-          if (filterStatus !== "all") params.set("status", filterStatus);
+          if (effStatus !== "all") params.set("status", effStatus);
         } else {
-          if (filterStatus !== "all") params.set("status", filterStatus);
-          if (filterType !== "all") params.set("reviewType", filterType);
+          if (effStatus !== "all") params.set("status", effStatus);
+          if (effType !== "all") params.set("reviewType", effType);
         }
 
         const data = await apiFetch<any>(`/api/admin/reviews?${params.toString()}`);
@@ -278,7 +380,7 @@ export default function AutoReviewManager({
         setLoadingReviews(false);
       }
     },
-    [section, reviewsPage, sortBy, searchQuery, filterAppId, filterStatus, filterType, filterRating, showBanner]
+    [section, reviewsPage, sortBy, searchQuery, filterAppId, filterStatus, filterType, filterRating, filterDate, showBanner]
   );
 
   const loadNames = useCallback(async () => {
@@ -306,7 +408,7 @@ export default function AutoReviewManager({
     } else if (section === "names") {
       loadNames();
     }
-  }, [section, reviewsPage, sortBy, filterAppId, filterStatus, filterType, filterRating]);
+  }, [section, reviewsPage, sortBy, filterAppId, filterStatus, filterType, filterRating, filterDate]);
 
   // Poll active bulk job progress while queued or processing
   useEffect(() => {
@@ -330,18 +432,20 @@ export default function AutoReviewManager({
   }, [activeBulkJob, loadOverview, showBanner]);
 
   const effectiveGenCount = useMemo(() => {
+    const maxCap = settings.maxDraftsPerAppRequest || 100;
     const custom = parseInt(genCustomCount, 10);
-    if (!isNaN(custom) && custom > 0) return Math.min(custom, settings.maxDraftsPerRequest || 100);
-    return Math.min(genCount, settings.maxDraftsPerRequest || 100);
-  }, [genCount, genCustomCount, settings.maxDraftsPerRequest]);
+    if (!isNaN(custom) && custom > 0) return Math.min(custom, maxCap);
+    return Math.min(genCount, maxCap);
+  }, [genCount, genCustomCount, settings.maxDraftsPerAppRequest]);
 
   async function handleGenerateSingle(e: React.FormEvent) {
     e.preventDefault();
     if (!genAppId) {
-      showBanner(false, "Please select an application first.");
+      showBanner(false, "Please search and select an application first.");
       return;
     }
     setGenerating(true);
+    setGenProgressNote(`Generating ${effectiveGenCount} editorial draft${effectiveGenCount === 1 ? "" : "s"} for ${selectedAppMeta?.name || genAppId}...`);
     try {
       const data = await apiFetch<any>("/api/admin/reviews/generate", {
         method: "POST",
@@ -359,16 +463,20 @@ export default function AutoReviewManager({
         : Array.isArray(data.reviews)
           ? data.reviews
           : [];
+      const failedCount = Number(data.job?.failedCount || 0);
+      const usedProvider = String(data.provider || data.job?.provider || "local_engine");
+      const engineLabel = usedProvider === "local_engine" ? "Built-in Editorial Engine" : usedProvider;
       setLatestGenerated(created);
       showBanner(
         true,
-        `Saved ${created.length} AI editorial draft${created.length === 1 ? "" : "s"} (${data.provider || data.job?.provider || "AI"} / ${data.model || data.job?.model || "model"}). Review and approve before publishing.`
+        `Saved ${created.length} system editorial draft${created.length === 1 ? "" : "s"}${failedCount > 0 ? ` (${failedCount} skipped as duplicates)` : ""} via ${engineLabel}. Review and approve before publishing.`
       );
       loadOverview();
     } catch (err: any) {
       showBanner(false, err?.message || "Failed to generate review drafts.");
     } finally {
       setGenerating(false);
+      setGenProgressNote("");
     }
   }
 
@@ -413,11 +521,30 @@ export default function AutoReviewManager({
         setLatestGenerated((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
         setReviews((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
       }
-      showBanner(true, "Review draft regenerated.");
+      showBanner(true, "Editorial draft text regenerated.");
     } catch (err: any) {
       showBanner(false, err?.message || "Regeneration failed.");
     } finally {
       setRegeneratingId(null);
+    }
+  }
+
+  async function handleRegenerateReviewerName(rev: Review) {
+    setRegeneratingNameId(rev.id);
+    try {
+      const data = await apiFetch<any>(`/api/admin/reviews/${encodeURIComponent(rev.id)}/regenerate-name`, {
+        method: "POST",
+      });
+      if (data.review) {
+        setLatestGenerated((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
+        setReviews((prev) => prev.map((r) => (r.id === rev.id ? data.review : r)));
+      }
+      showBanner(true, `Assigned new unique name: ${data.displayName || "Updated"}.`);
+      loadOverview();
+    } catch (err: any) {
+      showBanner(false, err?.message || "Name regeneration failed.");
+    } finally {
+      setRegeneratingNameId(null);
     }
   }
 
@@ -543,8 +670,9 @@ export default function AutoReviewManager({
       const data = await apiFetch<any>("/api/admin/reviews/bulk-generate", {
         method: "POST",
         body: JSON.stringify({
+          mode: "selected",
           appIds: targetAppIds,
-          perApp: bulkPerApp,
+          countPerApp: bulkPerApp,
           writingStyle: bulkStyle,
           language: bulkLanguage,
         }),
@@ -599,22 +727,14 @@ export default function AutoReviewManager({
           <div className="flex items-center gap-2 flex-wrap">
             <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
             <h4 className="text-sm font-black text-slate-900 dark:text-white tracking-tight">
-              AI Editorial Review Generator &amp; Management
+              Auto Review Generator &amp; Review Management
             </h4>
-            {providerStatus && (
-              <span
-                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  providerStatus.configured
-                    ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/60"
-                    : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/60"
-                }`}
-              >
-                {providerStatus.configured ? providerStatus.activeProviderLabel : "AI Provider Not Configured"}
-              </span>
-            )}
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/60">
+              {providerStatus?.activeProviderLabel || "Built-in Engine Ready (No API Key)"}
+            </span>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            All generated drafts start in <span className="font-semibold">draft</span> status and display an explicit AI-Generated Editorial disclosure once published.
+            Works immediately with the built-in local editorial engine — no Gemini key or paid AI required. Drafts stay in <span className="font-semibold">draft</span> status and carry honest editorial labels once published.
           </p>
         </div>
 
@@ -625,7 +745,7 @@ export default function AutoReviewManager({
             if (["management", "drafts", "editorial", "customer"].includes(section)) loadReviews();
             if (section === "names") loadNames();
           }}
-          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer min-h-[40px]"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loadingOverview ? "animate-spin" : ""}`} />
           Refresh
@@ -636,10 +756,10 @@ export default function AutoReviewManager({
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {[
           { label: "Published", value: totals.totalPublished, cls: "text-emerald-600 dark:text-emerald-400" },
+          { label: "System Ed.", value: Number(totals.totalSystemEditorial || 0), cls: "text-indigo-600 dark:text-indigo-400" },
           { label: "AI Editorial", value: totals.totalAiEditorial, cls: "text-violet-600 dark:text-violet-400" },
-          { label: "Customer", value: totals.totalCustomer, cls: "text-indigo-600 dark:text-indigo-400" },
+          { label: "Customer", value: totals.totalCustomer, cls: "text-sky-600 dark:text-sky-400" },
           { label: "Draft / Pending", value: totals.totalDrafts + totals.totalPending, cls: "text-amber-600 dark:text-amber-400" },
-          { label: "Rejected", value: totals.totalRejected, cls: "text-rose-600 dark:text-rose-400" },
           { label: "Unique Names", value: totals.uniqueReviewerNames, cls: "text-slate-700 dark:text-slate-200" },
         ].map((kpi) => (
           <div
@@ -707,30 +827,176 @@ export default function AutoReviewManager({
             onSubmit={handleGenerateSingle}
             className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
-                <label className="text-[10px] font-bold uppercase text-slate-500">Target Application</label>
-                <select
-                  value={genAppId}
-                  onChange={(e) => setGenAppId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
-                  required
-                >
-                  <option value="">-- Select App --</option>
-                  {apps.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.category || "App"})
-                    </option>
-                  ))}
-                </select>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Mobile-First Search Application Picker */}
+              <div className="space-y-2 lg:col-span-6">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[10px] font-bold uppercase text-slate-500">
+                    Search Application
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextOpen = !appSearchOpen;
+                      setAppSearchOpen(nextOpen);
+                      if (nextOpen) searchAppsBackend(appSearchText);
+                    }}
+                    className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    {appSearchOpen ? "Hide List" : `Browse All (${apps.length})`}
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={appSearchText}
+                      onFocus={() => setAppSearchOpen(true)}
+                      onChange={(e) => {
+                        setAppSearchText(e.target.value);
+                        setAppSearchOpen(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          setAppSearchOpen(true);
+                          searchAppsBackend(appSearchText);
+                        }
+                      }}
+                      placeholder="Search by app name, category, or keyword..."
+                      className="w-full min-h-[42px] pl-9 pr-9 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                    {appSearchText && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppSearchText("");
+                          searchAppsBackend("");
+                        }}
+                        aria-label="Clear app search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppSearchOpen(true);
+                        searchAppsBackend(appSearchText);
+                      }}
+                      className="flex-1 sm:flex-none min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      {appSearching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                      Search
+                    </button>
+                    {(appSearchText || appSearchOpen) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppSearchText("");
+                          setAppSearchOpen(false);
+                        }}
+                        className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Selected Application Card */}
+                {selectedAppMeta && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/60">
+                    <div className="min-w-0">
+                      <div className="text-xs font-black text-indigo-900 dark:text-indigo-100 truncate">
+                        Selected: {selectedAppMeta.name}
+                      </div>
+                      <div className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80 truncate">
+                        {selectedAppMeta.category}
+                        {selectedAppMeta.version ? ` · v${selectedAppMeta.version}` : ""}
+                        {selectedAppMeta.apkFileSize ? ` · ${selectedAppMeta.apkFileSize}` : ""}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppSearchOpen(true);
+                        searchAppsBackend(appSearchText);
+                      }}
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                    >
+                      Change
+                    </button>
+                  </div>
+                )}
+
+                {/* Search Results / Live Suggestions */}
+                {appSearchOpen && (
+                  <div className="border border-slate-200 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-950 shadow-lg max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                    {appSearching ? (
+                      <div className="p-4 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Searching database...
+                      </div>
+                    ) : appSearchResults.length === 0 && appSearchSearched ? (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        No applications matched &ldquo;{appSearchText}&rdquo;. Try a different name or category.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50 dark:bg-slate-900">
+                          {appSearchResults.length} match{appSearchResults.length === 1 ? "" : "es"}
+                          {appSearchTotalInStore > 0 ? ` of ${appSearchTotalInStore} apps` : ""}
+                        </div>
+                        {appSearchResults.map((item) => {
+                          const isSelected = genAppId === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                setGenAppId(item.id);
+                                setSelectedAppMeta(item);
+                                setAppSearchOpen(false);
+                              }}
+                              className={`w-full text-left px-3.5 py-3 flex items-center justify-between gap-2 transition-colors cursor-pointer min-h-[44px] ${
+                                isSelected
+                                  ? "bg-indigo-50 dark:bg-indigo-950/40"
+                                  : "hover:bg-slate-50 dark:hover:bg-slate-900"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                  {item.name}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {item.category}
+                                  {item.version ? ` · v${item.version}` : ""}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <CheckCircle2 className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 lg:col-span-3">
                 <label className="text-[10px] font-bold uppercase text-slate-500">Writing Style</label>
                 <select
                   value={genStyle}
                   onChange={(e) => setGenStyle(e.target.value as ReviewWritingStyle)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
                 >
                   {REVIEW_WRITING_STYLES.map((s) => (
                     <option key={s} value={s}>{s}</option>
@@ -738,12 +1004,12 @@ export default function AutoReviewManager({
                 </select>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 lg:col-span-3">
                 <label className="text-[10px] font-bold uppercase text-slate-500">Language</label>
                 <select
                   value={genLanguage}
                   onChange={(e) => setGenLanguage(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white"
                 >
                   {REVIEW_LANGUAGES.map((l) => (
                     <option key={l} value={l}>{l}</option>
@@ -764,7 +1030,7 @@ export default function AutoReviewManager({
                         setGenCount(cnt);
                         setGenCustomCount("");
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                      className={`min-h-[40px] min-w-[44px] px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
                         !genCustomCount && genCount === cnt
                           ? "bg-violet-600 text-white border-violet-600"
                           : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
@@ -776,11 +1042,11 @@ export default function AutoReviewManager({
                   <input
                     type="number"
                     min={1}
-                    max={settings.maxDraftsPerRequest || 100}
+                    max={settings.maxDraftsPerAppRequest || 100}
                     placeholder="Custom"
                     value={genCustomCount}
                     onChange={(e) => setGenCustomCount(e.target.value)}
-                    className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
+                    className="w-24 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
                   />
                 </div>
               </div>
@@ -791,7 +1057,7 @@ export default function AutoReviewManager({
                   <select
                     value={genMinRating}
                     onChange={(e) => setGenMinRating(Math.min(Number(e.target.value), genMaxRating))}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                    className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                   >
                     {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}★</option>)}
                   </select>
@@ -799,7 +1065,7 @@ export default function AutoReviewManager({
                   <select
                     value={genMaxRating}
                     onChange={(e) => setGenMaxRating(Math.max(Number(e.target.value), genMinRating))}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                    className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                   >
                     {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}★</option>)}
                   </select>
@@ -808,13 +1074,24 @@ export default function AutoReviewManager({
                 <button
                   type="submit"
                   disabled={generating || !genAppId}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-sm transition-all disabled:opacity-50 cursor-pointer"
                 >
                   {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                   {generating ? `Generating ${effectiveGenCount}...` : `Generate ${effectiveGenCount} Draft${effectiveGenCount === 1 ? "" : "s"}`}
                 </button>
               </div>
             </div>
+
+            {generating && (
+              <div className="space-y-1.5 pt-1">
+                <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-full w-2/3 bg-violet-600 animate-pulse rounded-full" />
+                </div>
+                <p className="text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                  {genProgressNote || "Saving unique editorial drafts to database..."}
+                </p>
+              </div>
+            )}
           </form>
 
           {latestGenerated.length > 0 && (
@@ -839,9 +1116,11 @@ export default function AutoReviewManager({
                     appName={appNameMap.get(rev.appId.toLowerCase()) || rev.appId}
                     canModerate={canModerate}
                     regenerating={regeneratingId === rev.id}
+                    regeneratingName={regeneratingNameId === rev.id}
                     confirmDelete={confirmDeleteId === rev.id}
                     onEdit={() => startEdit(rev)}
                     onRegenerate={() => handleRegenerateReview(rev)}
+                    onRegenerateName={() => handleRegenerateReviewerName(rev)}
                     onStatus={(s) => handleQuickStatus(rev, s)}
                     onAskDelete={() => setConfirmDeleteId(rev.id)}
                     onCancelDelete={() => setConfirmDeleteId(null)}
@@ -857,80 +1136,126 @@ export default function AutoReviewManager({
       {/* SECTIONS 2, 3, 4, 5: REVIEW LISTS */}
       {["management", "drafts", "editorial", "customer"].includes(section) && (
         <div className="space-y-4">
-          {/* Filters */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
-            <div className="relative sm:col-span-2">
-              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    setReviewsPage(1);
-                    loadReviews({ page: 1 });
-                  }
-                }}
-                placeholder="Search reviewer, comment, or app..."
-                className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
-              />
+          {/* Filters & Backend Search */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+              <div className="relative sm:col-span-2">
+                <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      setReviewsPage(1);
+                      loadReviews({ page: 1 });
+                    }
+                  }}
+                  placeholder="Search app, reviewer, comment, or ID..."
+                  className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <select
+                value={filterAppId}
+                onChange={(e) => { setFilterAppId(e.target.value); setReviewsPage(1); }}
+                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="all">All Apps</option>
+                {apps.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+
+              <select
+                value={filterRating}
+                onChange={(e) => { setFilterRating(e.target.value); setReviewsPage(1); }}
+                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="all">All Ratings</option>
+                {[5, 4, 3, 2, 1].map((n) => (
+                  <option key={n} value={String(n)}>{n} Star{n === 1 ? "" : "s"}</option>
+                ))}
+              </select>
+
+              {(section === "management" || section === "customer") && (
+                <select
+                  value={filterStatus}
+                  onChange={(e) => { setFilterStatus(e.target.value); setReviewsPage(1); }}
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="published">Published</option>
+                  <option value="draft">Draft</option>
+                  <option value="pending">Pending</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              )}
+
+              {section === "management" && (
+                <select
+                  value={filterType}
+                  onChange={(e) => { setFilterType(e.target.value); setReviewsPage(1); }}
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+                >
+                  <option value="all">All Types</option>
+                  <option value="system_editorial">System Editorial</option>
+                  <option value="ai_editorial">AI Editorial</option>
+                  <option value="editorial">Official Editorial</option>
+                  <option value="customer">Customer</option>
+                </select>
+              )}
             </div>
 
-            <select
-              value={filterAppId}
-              onChange={(e) => { setFilterAppId(e.target.value); setReviewsPage(1); }}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
-            >
-              <option value="all">All Apps</option>
-              {apps.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-            </select>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <div className="relative sm:w-44">
+                <Calendar className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="date"
+                  value={filterDate}
+                  onChange={(e) => { setFilterDate(e.target.value); setReviewsPage(1); }}
+                  aria-label="Filter by review date"
+                  className="w-full min-h-[40px] pl-8 pr-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                />
+              </div>
 
-            {(section === "management" || section === "customer") && (
               <select
-                value={filterStatus}
-                onChange={(e) => { setFilterStatus(e.target.value); setReviewsPage(1); }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                className="min-h-[40px] sm:w-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
               >
-                <option value="all">All Statuses</option>
-                <option value="published">Published</option>
-                <option value="draft">Draft</option>
-                <option value="pending">Pending</option>
-                <option value="rejected">Rejected</option>
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="highest">Highest Rating</option>
+                <option value="lowest">Lowest Rating</option>
+                <option value="helpful">Most Helpful</option>
               </select>
-            )}
 
-            {section === "management" && (
-              <select
-                value={filterType}
-                onChange={(e) => { setFilterType(e.target.value); setReviewsPage(1); }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
-              >
-                <option value="all">All Types</option>
-                <option value="ai_editorial">AI Editorial</option>
-                <option value="editorial">Official Editorial</option>
-                <option value="customer">Customer</option>
-              </select>
-            )}
-
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as any)}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
-            >
-              <option value="newest">Newest</option>
-              <option value="oldest">Oldest</option>
-              <option value="highest">Highest Rating</option>
-              <option value="lowest">Lowest Rating</option>
-              <option value="helpful">Most Helpful</option>
-            </select>
-
-            <button
-              type="button"
-              onClick={() => { setReviewsPage(1); loadReviews({ page: 1 }); }}
-              className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 cursor-pointer"
-            >
-              Apply
-            </button>
+              <div className="flex gap-2 sm:ml-auto">
+                <button
+                  type="button"
+                  onClick={() => { setReviewsPage(1); loadReviews({ page: 1 }); }}
+                  className="flex-1 sm:flex-none min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 cursor-pointer"
+                >
+                  <Search className="h-3.5 w-3.5" /> Search
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setFilterAppId("all");
+                    setFilterStatus("all");
+                    setFilterType("all");
+                    setFilterRating("all");
+                    setFilterDate("");
+                    setSortBy("newest");
+                    setReviewsPage(1);
+                    loadReviews({ page: 1, reset: true });
+                  }}
+                  className="flex-1 sm:flex-none min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Bulk action bar */}
@@ -968,9 +1293,11 @@ export default function AutoReviewManager({
                   selected={Boolean(selectedIds[rev.id])}
                   onToggleSelect={() => setSelectedIds((p) => ({ ...p, [rev.id]: !p[rev.id] }))}
                   regenerating={regeneratingId === rev.id}
+                  regeneratingName={regeneratingNameId === rev.id}
                   confirmDelete={confirmDeleteId === rev.id}
                   onEdit={() => startEdit(rev)}
                   onRegenerate={() => handleRegenerateReview(rev)}
+                  onRegenerateName={() => handleRegenerateReviewerName(rev)}
                   onStatus={(s) => handleQuickStatus(rev, s)}
                   onAskDelete={() => setConfirmDeleteId(rev.id)}
                   onCancelDelete={() => setConfirmDeleteId(null)}
@@ -1249,6 +1576,7 @@ export default function AutoReviewManager({
               <tr>
                 <th className="px-4 py-3">Application</th>
                 <th className="px-3 py-3 text-right">Published</th>
+                <th className="px-3 py-3 text-right">System Ed.</th>
                 <th className="px-3 py-3 text-right">AI Editorial</th>
                 <th className="px-3 py-3 text-right">Official Ed.</th>
                 <th className="px-3 py-3 text-right">Customer</th>
@@ -1264,9 +1592,10 @@ export default function AutoReviewManager({
                     {s.appName || appNameMap.get(s.appId.toLowerCase()) || s.appId}
                   </td>
                   <td className="px-3 py-2.5 text-right font-bold text-emerald-600 tabular-nums">{s.totalPublished}</td>
+                  <td className="px-3 py-2.5 text-right text-indigo-600 tabular-nums">{Number(s.totalSystemEditorial || 0)}</td>
                   <td className="px-3 py-2.5 text-right text-violet-600 tabular-nums">{s.totalAiEditorial}</td>
                   <td className="px-3 py-2.5 text-right text-amber-600 tabular-nums">{s.totalOfficialEditorial}</td>
-                  <td className="px-3 py-2.5 text-right text-indigo-600 tabular-nums">{s.totalCustomer}</td>
+                  <td className="px-3 py-2.5 text-right text-sky-600 tabular-nums">{s.totalCustomer}</td>
                   <td className="px-3 py-2.5 text-right text-slate-500 tabular-nums">{s.totalDrafts + s.totalPending}</td>
                   <td className="px-3 py-2.5 text-right text-rose-500 tabular-nums">{s.totalRejected}</td>
                   <td className="px-4 py-2.5 text-right font-bold tabular-nums">{s.totalPublished > 0 ? s.averageRating.toFixed(1) : "—"}</td>
@@ -1330,11 +1659,14 @@ export default function AutoReviewManager({
             <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-2">
               <div className="text-xs font-black uppercase tracking-wider text-slate-500">Server Integration Readiness</div>
               <div className="flex flex-wrap gap-2 text-[11px]">
-                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.geminiConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
-                  Gemini API: {providerStatus.geminiConfigured ? "Ready" : "Not Set"}
+                <span className="px-2.5 py-1 rounded-lg font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                  Built-in Engine: Ready (Default)
                 </span>
                 <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.workersAiConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
-                  Workers AI: {providerStatus.workersAiConfigured ? "Bound" : "Optional"}
+                  Workers AI: {providerStatus.workersAiConfigured ? "Bound (Optional)" : "Optional"}
+                </span>
+                <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.geminiConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
+                  Gemini API: {providerStatus.geminiConfigured ? "Ready (Optional)" : "Optional"}
                 </span>
                 <span className={`px-2.5 py-1 rounded-lg font-bold ${providerStatus.queueConfigured ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300" : "bg-slate-100 text-slate-500 dark:bg-slate-800"}`}>
                   Review Queue: {providerStatus.queueConfigured ? "Bound" : "Inline Fallback"}
@@ -1380,10 +1712,10 @@ export default function AutoReviewManager({
               <input
                 type="number"
                 min={1}
-                max={100}
-                value={settings.maxDraftsPerRequest}
-                onChange={(e) => setSettings((s) => ({ ...s, maxDraftsPerRequest: Number(e.target.value) || 100 }))}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                max={200}
+                value={settings.maxDraftsPerAppRequest}
+                onChange={(e) => setSettings((s) => ({ ...s, maxDraftsPerAppRequest: Number(e.target.value) || 100 }))}
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
               />
             </div>
             <div className="space-y-1">
@@ -1393,29 +1725,29 @@ export default function AutoReviewManager({
                 min={1}
                 max={120}
                 value={settings.rateLimitPerMinute}
-                onChange={(e) => setSettings((s) => ({ ...s, rateLimitPerMinute: Number(e.target.value) || 20 }))}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                onChange={(e) => setSettings((s) => ({ ...s, rateLimitPerMinute: Number(e.target.value) || 30 }))}
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase text-slate-500">Preferred AI Provider</label>
+              <label className="text-[10px] font-bold uppercase text-slate-500">Draft Generation Engine</label>
               <select
-                value={settings.preferredAiProvider}
-                onChange={(e) => setSettings((s) => ({ ...s, preferredAiProvider: e.target.value as any }))}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                value={settings.preferredProvider || "local"}
+                onChange={(e) => setSettings((s) => ({ ...s, preferredProvider: e.target.value as AutoReviewSettings["preferredProvider"] }))}
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
               >
-                <option value="auto">Auto (Best Available)</option>
-                <option value="gemini">Gemini Interactions API</option>
-                <option value="workers_ai">Cloudflare Workers AI</option>
+                <option value="local">Built-in Local Engine (Default — No API Key)</option>
+                <option value="workers_ai">Cloudflare Workers AI (Optional, Local Fallback)</option>
+                <option value="gemini">Gemini API (Optional, Local Fallback)</option>
               </select>
             </div>
             <div className="space-y-1">
-              <label className="text-[10px] font-bold uppercase text-slate-500">AI Disclosure Label</label>
+              <label className="text-[10px] font-bold uppercase text-slate-500">Editorial Disclosure Label</label>
               <input
                 type="text"
-                value={settings.disclosureLabel}
-                onChange={(e) => setSettings((s) => ({ ...s, disclosureLabel: e.target.value }))}
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                value={settings.aiDisclosureLabel}
+                onChange={(e) => setSettings((s) => ({ ...s, aiDisclosureLabel: e.target.value }))}
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
               />
             </div>
             <label className="sm:col-span-2 flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -1525,9 +1857,11 @@ interface ReviewCardProps {
   selected?: boolean;
   onToggleSelect?: () => void;
   regenerating: boolean;
+  regeneratingName: boolean;
   confirmDelete: boolean;
   onEdit: () => void;
   onRegenerate: () => void;
+  onRegenerateName: () => void;
   onStatus: (status: "published" | "draft" | "rejected") => void;
   onAskDelete: () => void;
   onCancelDelete: () => void;
@@ -1541,16 +1875,20 @@ function ReviewCard({
   selected,
   onToggleSelect,
   regenerating,
+  regeneratingName,
   confirmDelete,
   onEdit,
   onRegenerate,
+  onRegenerateName,
   onStatus,
   onAskDelete,
   onCancelDelete,
   onConfirmDelete,
 }: ReviewCardProps) {
-  const isAi = Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial");
-  const isEd = !isAi && Boolean(rev.isEditorial || rev.reviewType === "editorial");
+  const isSystemEd = rev.reviewType === "system_editorial" && !rev.aiGenerated;
+  const isAi = !isSystemEd && Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial");
+  const isEd = !isSystemEd && !isAi && Boolean(rev.isEditorial || rev.reviewType === "editorial");
+  const isGenerated = isSystemEd || isAi;
   const status = rev.status || "published";
 
   return (
@@ -1579,7 +1917,11 @@ function ReviewCard({
 
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-xs text-amber-500">{"★".repeat(Math.round(rev.rating || 4))}{"☆".repeat(5 - Math.round(rev.rating || 4))}</span>
-          {isAi ? (
+          {isSystemEd ? (
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
+              System Editorial
+            </span>
+          ) : isAi ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200/60 dark:border-violet-800/60">
               AI Editorial
             </span>
@@ -1602,30 +1944,35 @@ function ReviewCard({
       {canModerate && (
         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-[10px] font-bold">
           {status !== "published" && (
-            <button type="button" onClick={() => onStatus("published")} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 text-white cursor-pointer">
+            <button type="button" onClick={() => onStatus("published")} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white cursor-pointer">
               <CheckCircle2 className="h-3 w-3" /> Publish
             </button>
           )}
           {status !== "rejected" && (
-            <button type="button" onClick={() => onStatus("rejected")} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
+            <button type="button" onClick={() => onStatus("rejected")} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
               <XCircle className="h-3 w-3" /> Reject
             </button>
           )}
-          <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
+          <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer">
             <Edit3 className="h-3 w-3" /> Edit
           </button>
-          {isAi && (
-            <button type="button" disabled={regenerating} onClick={onRegenerate} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 disabled:opacity-50 cursor-pointer">
-              {regenerating ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />} Retry
-            </button>
+          {isGenerated && (
+            <>
+              <button type="button" disabled={regenerating} onClick={onRegenerate} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 disabled:opacity-50 cursor-pointer">
+                {regenerating ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />} Retry
+              </button>
+              <button type="button" disabled={regeneratingName} onClick={onRegenerateName} className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 disabled:opacity-50 cursor-pointer" title="Assign a new unique display name">
+                {regeneratingName ? <Loader2 className="h-3 w-3 animate-spin" /> : <UserPlus className="h-3 w-3" />} New Name
+              </button>
+            </>
           )}
           {confirmDelete ? (
             <div className="ml-auto flex items-center gap-1">
-              <button type="button" onClick={onConfirmDelete} className="px-2 py-1 rounded-lg bg-rose-600 text-white cursor-pointer">Confirm</button>
-              <button type="button" onClick={onCancelDelete} className="px-2 py-1 text-slate-500 cursor-pointer">No</button>
+              <button type="button" onClick={onConfirmDelete} className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white cursor-pointer">Confirm</button>
+              <button type="button" onClick={onCancelDelete} className="px-2 py-1.5 text-slate-500 cursor-pointer">No</button>
             </div>
           ) : (
-            <button type="button" onClick={onAskDelete} className="ml-auto p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer" title="Delete">
+            <button type="button" onClick={onAskDelete} className="ml-auto p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer" title="Delete">
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           )}

@@ -27,6 +27,7 @@ import {
   type ReviewWritingStyle,
   type ReviewerNameRecord,
 } from "./autoReviewConfig";
+import { generateLocalEditorialDrafts } from "./localReviewEngine";
 
 export interface ReviewDbRow {
   id: string;
@@ -60,6 +61,9 @@ export interface ReviewListQuery {
   aiGenerated?: string;
   rating?: number;
   search?: string;
+  date?: string;
+  dateFrom?: string;
+  dateTo?: string;
   sort?: "newest" | "oldest" | "highest" | "lowest" | "helpful";
   page?: number;
   limit?: number;
@@ -78,6 +82,7 @@ export interface AiProviderResult {
 
 export interface AiProviderStatus {
   configured: boolean;
+  localEngineAvailable?: boolean;
   geminiConfigured: boolean;
   workersAiConfigured: boolean;
   queueConfigured: boolean;
@@ -130,7 +135,7 @@ export interface AutoReviewStorageAdapter {
     prompt: string;
     systemInstruction: string;
     expectedCount: number;
-    preferredProvider: "auto" | "gemini" | "workers_ai";
+    preferredProvider: "local" | "auto" | "gemini" | "workers_ai";
   }): Promise<AiProviderResult>;
   enqueueBulkJob?(jobId: string): Promise<boolean>;
 }
@@ -174,21 +179,28 @@ export function canAccessReviewAdmin(caller: AutoReviewCaller | null | undefined
 
 export function formatReviewRow(row: ReviewDbRow) {
   const displayName = (row.reviewer_name || row.user_name || "Verified User").trim();
-  const isAi = Boolean(row.ai_generated) || row.review_type === "ai_editorial";
-  const isEd = Boolean(row.is_editorial) || row.review_type === "editorial" || isAi;
+  const isSystemEd = row.review_type === "system_editorial" && !Boolean(row.ai_generated);
+  const isAi = !isSystemEd && (Boolean(row.ai_generated) || row.review_type === "ai_editorial");
+  const isEd = Boolean(row.is_editorial) || row.review_type === "editorial" || isAi || isSystemEd;
   const reviewType: ReviewType = sanitizeReviewType(
     row.review_type,
-    isAi ? "ai_editorial" : isEd ? "editorial" : "customer"
+    isSystemEd ? "system_editorial" : isAi ? "ai_editorial" : isEd ? "editorial" : "customer"
   );
   const status: ReviewStatus = sanitizeReviewStatus(row.status, "published");
   const editorialTitle =
     row.editorial_title ||
-    (isAi ? "AI-Generated Editorial Review" : isEd ? "Official Store Editorial" : "");
+    (isSystemEd
+      ? "System-Generated Editorial"
+      : isAi
+        ? "AI-Generated Editorial Review"
+        : isEd
+          ? "Official Store Editorial"
+          : "");
 
   return {
     id: row.id,
     appId: row.app_id,
-    userId: row.user_id || (isAi ? "ai-editorial" : "anon"),
+    userId: row.user_id || (isSystemEd ? "system-editorial" : isAi ? "ai-editorial" : "anon"),
     userName: displayName,
     reviewerName: displayName,
     userPhoto: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(displayName)}`,
@@ -368,6 +380,79 @@ export async function callCloudflareWorkersAi(params: {
   return { items, provider: "workers_ai", model };
 }
 
+async function resolveEditorialDrafts(params: {
+  adapter: AutoReviewStorageAdapter;
+  app: AppMetadataForPrompt;
+  batchSize: number;
+  batchRatings: number[];
+  style: ReviewWritingStyle;
+  language: string;
+  avoidComments: string[];
+  existingHashes: Set<string>;
+  preferredProvider: AutoReviewSettings["preferredProvider"];
+  seedOffset: number;
+}): Promise<{
+  result: AiProviderResult;
+  isExternalAi: boolean;
+  fallbackNote: string;
+}> {
+  const { adapter, app, batchSize, batchRatings, style, language, avoidComments, existingHashes, preferredProvider, seedOffset } = params;
+  const wantExternal = preferredProvider === "gemini" || preferredProvider === "workers_ai";
+  const status = adapter.getProviderStatus();
+
+  const canTryWorkersAi = preferredProvider === "workers_ai" && status.workersAiConfigured;
+  const canTryGemini = preferredProvider === "gemini" && status.geminiConfigured;
+
+  let fallbackNote = "";
+  if (wantExternal && (canTryWorkersAi || canTryGemini)) {
+    const prompt = buildEditorialBatchPrompt({
+      app,
+      count: batchSize,
+      style,
+      language,
+      ratings: batchRatings,
+      avoidComments,
+    });
+    const systemInstruction = buildEditorialSystemInstruction();
+    try {
+      const aiRes = await adapter.generateWithAi({
+        prompt,
+        systemInstruction,
+        expectedCount: batchSize,
+        preferredProvider,
+      });
+      if (aiRes?.items?.length > 0) {
+        return { result: aiRes, isExternalAi: true, fallbackNote: "" };
+      }
+      fallbackNote = "External AI returned empty output — fell back to built-in editorial generator.";
+    } catch (err: any) {
+      fallbackNote = `External AI unavailable (${err?.message || "error"}) — used built-in editorial generator.`;
+    }
+  } else if (wantExternal) {
+    fallbackNote = `Selected optional AI provider (${preferredProvider}) is not configured — used built-in editorial generator.`;
+  }
+
+  const localItems = generateLocalEditorialDrafts({
+    app,
+    count: batchSize,
+    style,
+    language,
+    ratings: batchRatings,
+    existingHashes,
+    seedOffset,
+  });
+
+  return {
+    result: {
+      items: localItems,
+      provider: "local_engine",
+      model: "tonygists-editorial-v1",
+    },
+    isExternalAi: false,
+    fallbackNote,
+  };
+}
+
 async function generateAppDraftsChunked(params: {
   adapter: AutoReviewStorageAdapter;
   app: AppMetadataForPrompt;
@@ -389,17 +474,15 @@ async function generateAppDraftsChunked(params: {
 }> {
   const { adapter, app, count, style, language, minRating, maxRating, jobId, settings, actor, existingNames } = params;
   const CHUNK_SIZE = 10;
-  const MAX_RETRIES = 2;
 
   const existingHashes = await adapter.getExistingCommentHashesForApp(app.id);
   const avoidComments: string[] = [];
   const createdReviews: any[] = [];
   let failedCount = 0;
-  let lastProvider = "";
-  let lastModel = "";
+  let lastProvider = "local_engine";
+  let lastModel = "tonygists-editorial-v1";
   const errors: string[] = [];
 
-  // Pull a few recent comments for this app to encourage distinct angles
   const recent = await adapter.listReviews({ appId: app.id, limit: 15, page: 1, sort: "newest" });
   for (const r of recent.rows) {
     if (r.comment) avoidComments.push(r.comment);
@@ -410,6 +493,7 @@ async function generateAppDraftsChunked(params: {
   let nameCursor = 0;
   let ratingCursor = 0;
   let remaining = count;
+  let chunkSeed = Math.floor(Math.random() * 1000);
 
   while (remaining > 0) {
     const batchSize = Math.min(CHUNK_SIZE, remaining);
@@ -417,41 +501,26 @@ async function generateAppDraftsChunked(params: {
     while (batchRatings.length < batchSize) batchRatings.push(clampRating(4, 4));
     ratingCursor += batchSize;
 
-    const prompt = buildEditorialBatchPrompt({
+    const resolved = await resolveEditorialDrafts({
+      adapter,
       app,
-      count: batchSize,
+      batchSize,
+      batchRatings,
       style,
       language,
-      ratings: batchRatings,
       avoidComments,
+      existingHashes,
+      preferredProvider: settings.preferredProvider || "local",
+      seedOffset: chunkSeed + createdReviews.length,
     });
-    const systemInstruction = buildEditorialSystemInstruction();
+    chunkSeed += 37;
 
-    let aiResult: AiProviderResult | null = null;
-    let lastErr: Error | null = null;
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        aiResult = await adapter.generateWithAi({
-          prompt,
-          systemInstruction,
-          expectedCount: batchSize,
-          preferredProvider: settings.preferredProvider,
-        });
-        break;
-      } catch (err: any) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        if (attempt < MAX_RETRIES) {
-          await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
-        }
-      }
+    if (resolved.fallbackNote && !errors.includes(resolved.fallbackNote)) {
+      errors.push(resolved.fallbackNote);
     }
 
-    if (!aiResult) {
-      failedCount += batchSize;
-      errors.push(lastErr?.message || "AI generation failed.");
-      break;
-    }
-
+    const aiResult = resolved.result;
+    const isExternalAi = resolved.isExternalAi;
     lastProvider = aiResult.provider;
     lastModel = aiResult.model;
 
@@ -480,11 +549,17 @@ async function generateAppDraftsChunked(params: {
       avoidComments.unshift(comment);
 
       const nowIso = new Date().toISOString();
-      const reviewId = makeId("review_ai");
+      const reviewId = makeId(isExternalAi ? "review_ai" : "review_sys");
+      const editorialTitle = isExternalAi
+        ? "AI-Generated Editorial Review"
+        : settings.aiDisclosureLabel && !/^ai[- ]generated/i.test(settings.aiDisclosureLabel)
+          ? settings.aiDisclosureLabel
+          : "System-Generated Editorial";
+
       const row: ReviewDbRow = {
         id: reviewId,
         app_id: app.id,
-        user_id: actor.uid || "ai-editorial",
+        user_id: actor.uid || (isExternalAi ? "ai-editorial" : "system-editorial"),
         user_name: displayName,
         reviewer_name: displayName,
         user_email: "",
@@ -492,10 +567,10 @@ async function generateAppDraftsChunked(params: {
         comment,
         helpful_count: 0,
         is_editorial: 1,
-        editorial_title: settings.aiDisclosureLabel || "AI-Generated Editorial Review",
-        review_type: "ai_editorial",
-        ai_generated: 1,
-        status: "draft", // Always save generated reviews as drafts first!
+        editorial_title: editorialTitle,
+        review_type: isExternalAi ? "ai_editorial" : "system_editorial",
+        ai_generated: isExternalAi ? 1 : 0,
+        status: "draft",
         writing_style: style,
         language,
         comment_hash: fingerprint,
@@ -699,6 +774,7 @@ export async function handleAutoReviewApiRoute(params: {
             category: a.category || "",
             totalPublished: 0,
             totalAiEditorial: 0,
+            totalSystemEditorial: 0,
             totalOfficialEditorial: 0,
             totalCustomer: 0,
             totalPending: 0,
@@ -720,6 +796,7 @@ export async function handleAutoReviewApiRoute(params: {
       (acc, s) => {
         acc.totalPublished += s.totalPublished;
         acc.totalAiEditorial += s.totalAiEditorial;
+        acc.totalSystemEditorial += Number(s.totalSystemEditorial || 0);
         acc.totalOfficialEditorial += s.totalOfficialEditorial;
         acc.totalCustomer += s.totalCustomer;
         acc.totalPending += s.totalPending;
@@ -731,6 +808,7 @@ export async function handleAutoReviewApiRoute(params: {
       {
         totalPublished: 0,
         totalAiEditorial: 0,
+        totalSystemEditorial: 0,
         totalOfficialEditorial: 0,
         totalCustomer: 0,
         totalPending: 0,
@@ -786,11 +864,14 @@ export async function handleAutoReviewApiRoute(params: {
         maxDraftsPerAppRequest: Math.min(200, Math.max(1, Number(body?.maxDraftsPerAppRequest ?? prev.maxDraftsPerAppRequest) || 100)),
         maxBulkAppsPerJob: Math.min(200, Math.max(1, Number(body?.maxBulkAppsPerJob ?? prev.maxBulkAppsPerJob) || 60)),
         rateLimitPerMinute: Math.min(120, Math.max(1, Number(body?.rateLimitPerMinute ?? prev.rateLimitPerMinute) || 20)),
-        aiDisclosureLabel: String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80) || "AI-Generated Editorial Review",
+        aiDisclosureLabel: String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80) || "System-Generated Editorial",
         preferredProvider:
-          body?.preferredProvider === "gemini" || body?.preferredProvider === "workers_ai"
+          body?.preferredProvider === "local" ||
+          body?.preferredProvider === "gemini" ||
+          body?.preferredProvider === "workers_ai" ||
+          body?.preferredProvider === "auto"
             ? body.preferredProvider
-            : "auto",
+            : "local",
         minRating,
         maxRating,
         requireManualApproval: body?.requireManualApproval !== undefined ? Boolean(body.requireManualApproval) : true,
@@ -949,19 +1030,6 @@ export async function handleAutoReviewApiRoute(params: {
       };
     }
 
-    const providerStatus = adapter.getProviderStatus();
-    if (!providerStatus.configured) {
-      return {
-        status: 503,
-        body: {
-          success: false,
-          message: "No AI provider is configured on the server. Configure GEMINI_API_KEY (or Cloudflare Workers AI binding AI) before generating drafts.",
-          providerStatus,
-        },
-        headers: NO_STORE_HEADERS,
-      };
-    }
-
     const appId = String(body?.appId || "").trim();
     if (!appId) {
       return { status: 400, body: { success: false, message: "Please select a target application." }, headers: NO_STORE_HEADERS };
@@ -1095,19 +1163,6 @@ export async function handleAutoReviewApiRoute(params: {
       };
     }
 
-    const providerStatus = adapter.getProviderStatus();
-    if (!providerStatus.configured) {
-      return {
-        status: 503,
-        body: {
-          success: false,
-          message: "No AI provider is configured on the server. Configure GEMINI_API_KEY (or Cloudflare Workers AI binding AI).",
-          providerStatus,
-        },
-        headers: NO_STORE_HEADERS,
-      };
-    }
-
     const allApps = await adapter.listApps();
     const mode = String(body?.mode || "selected").toLowerCase();
     let targetAppIds: string[] = [];
@@ -1123,7 +1178,7 @@ export async function handleAutoReviewApiRoute(params: {
     }
     targetAppIds = targetAppIds.slice(0, settings.maxBulkAppsPerJob);
 
-    const perApp = Math.min(25, Math.max(1, Math.floor(Number(body?.countPerApp || 1))));
+    const perApp = Math.min(25, Math.max(1, Math.floor(Number(body?.countPerApp ?? body?.perApp ?? 1))));
     const style = sanitizeWritingStyle(body?.writingStyle || settings.defaultWritingStyle);
     const language = sanitizeLanguage(body?.language || settings.defaultLanguage);
     const nowIso = new Date().toISOString();
@@ -1241,6 +1296,57 @@ export async function handleAutoReviewApiRoute(params: {
     };
   }
 
+  // 8b. Search All Applications in Database: GET /api/admin/reviews/apps?search=...&category=...&limit=...
+  if (path === "/api/admin/reviews/apps" && method === "GET") {
+    if (!canAccessReviewAdmin(caller, "view")) {
+      return { status: 403, body: { success: false, message: "Forbidden." }, headers: NO_STORE_HEADERS };
+    }
+    const q = String(query.search || "").trim().toLowerCase();
+    const catFilter = String(query.category || "").trim().toLowerCase();
+    const limit = Math.min(200, Math.max(1, Number(query.limit || 50)));
+    const allApps = await adapter.listApps();
+    const filtered = allApps.filter((a) => {
+      if (catFilter && catFilter !== "all" && String(a.category || "").toLowerCase() !== catFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const haystack = [
+        a.name,
+        a.id,
+        a.category || "",
+        a.developer || "",
+        a.shortDescription || "",
+        a.description || "",
+        (a.tags || []).join(" "),
+        (a.keyFeatures || []).join(" "),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+    const categories = Array.from(
+      new Set(allApps.map((a) => String(a.category || "").trim()).filter(Boolean))
+    ).sort();
+    return {
+      status: 200,
+      body: {
+        success: true,
+        apps: filtered.slice(0, limit).map((a) => ({
+          id: a.id,
+          name: a.name,
+          category: a.category || "Utilities and Tools",
+          developer: a.developer || "",
+          version: a.version || "",
+          apkFileSize: a.apkFileSize || "",
+        })),
+        total: filtered.length,
+        totalInStore: allApps.length,
+        categories,
+      },
+      headers: NO_STORE_HEADERS,
+    };
+  }
+
   // 9. List Reviews with Search / Filters / Sort / Pagination: GET /api/admin/reviews
   if (path === "/api/admin/reviews" && method === "GET") {
     if (!canAccessReviewAdmin(caller, "view")) {
@@ -1255,6 +1361,9 @@ export async function handleAutoReviewApiRoute(params: {
       aiGenerated: query.aiGenerated,
       rating: query.rating ? Number(query.rating) : undefined,
       search: query.search,
+      date: query.date,
+      dateFrom: query.dateFrom,
+      dateTo: query.dateTo,
       sort: (query.sort as ReviewListQuery["sort"]) || "newest",
       page,
       limit,
@@ -1272,7 +1381,47 @@ export async function handleAutoReviewApiRoute(params: {
     };
   }
 
-  // 10. Regenerate Single Draft: POST /api/admin/reviews/:id/regenerate
+  // 10a. Regenerate Single Display Name: POST /api/admin/reviews/:id/regenerate-name
+  const regenNameMatch = path.match(/^\/api\/admin\/reviews\/([^\/]+)\/regenerate-name$/);
+  if (regenNameMatch && method === "POST") {
+    if (!canAccessReviewAdmin(caller, "moderate")) {
+      return { status: 403, body: { success: false, message: "Forbidden: reviews.moderate required." }, headers: NO_STORE_HEADERS };
+    }
+    const reviewId = decodeURIComponent(regenNameMatch[1]);
+    const existing = await adapter.getReviewById(reviewId);
+    if (!existing) return { status: 404, body: { success: false, message: "Review not found." }, headers: NO_STORE_HEADERS };
+
+    const existingNames = await adapter.getAllNormalizedReviewerNames();
+    const [nextName] = generateUniqueDisplayNames(1, existingNames, Math.floor(Math.random() * 100000));
+    const normName = normalizeReviewerName(nextName);
+    const nowIso = new Date().toISOString();
+
+    await adapter.updateReview(reviewId, {
+      reviewer_name: nextName,
+      user_name: nextName,
+      updated_at: nowIso,
+    });
+    await adapter
+      .insertReviewerName({
+        id: makeId("rname"),
+        displayName: nextName,
+        normalizedName: normName,
+        appId: existing.app_id,
+        reviewId,
+        source: "auto",
+        createdAt: nowIso,
+      })
+      .catch(() => {});
+
+    const updated = await adapter.getReviewById(reviewId);
+    return {
+      status: 200,
+      body: { success: true, displayName: nextName, review: updated ? formatReviewRow(updated) : null },
+      headers: NO_STORE_HEADERS,
+    };
+  }
+
+  // 10. Regenerate Single Draft (local-first, optional AI fallback): POST /api/admin/reviews/:id/regenerate
   const regenMatch = path.match(/^\/api\/admin\/reviews\/([^\/]+)\/regenerate$/);
   if (regenMatch && method === "POST") {
     if (!canAccessReviewAdmin(caller, "generate")) {
@@ -1289,24 +1438,23 @@ export async function handleAutoReviewApiRoute(params: {
     const style = sanitizeWritingStyle(body?.writingStyle || existing.writing_style || settings.defaultWritingStyle);
     const language = sanitizeLanguage(body?.language || existing.language || settings.defaultLanguage);
     const rating = clampRating(body?.rating ?? existing.rating, 4);
+    const existingHashes = await adapter.getExistingCommentHashesForApp(app.id);
 
-    const prompt = buildEditorialBatchPrompt({
+    const resolved = await resolveEditorialDrafts({
+      adapter,
       app,
-      count: 1,
+      batchSize: 1,
+      batchRatings: [rating],
       style,
       language,
-      ratings: [rating],
       avoidComments: [existing.comment],
+      existingHashes,
+      preferredProvider: settings.preferredProvider || "local",
+      seedOffset: Math.floor(Math.random() * 5000) + 17,
     });
-    const aiRes = await adapter.generateWithAi({
-      prompt,
-      systemInstruction: buildEditorialSystemInstruction(),
-      expectedCount: 1,
-      preferredProvider: settings.preferredProvider,
-    });
-    const newItem = aiRes.items[0];
+    const newItem = resolved.result.items[0];
     if (!newItem) {
-      return { status: 502, body: { success: false, message: "AI provider did not return a replacement comment." }, headers: NO_STORE_HEADERS };
+      return { status: 502, body: { success: false, message: "Generator did not return a replacement comment." }, headers: NO_STORE_HEADERS };
     }
     const nowIso = new Date().toISOString();
     const hash = computeCommentFingerprint(newItem.comment);
@@ -1316,11 +1464,27 @@ export async function handleAutoReviewApiRoute(params: {
       writing_style: style,
       language,
       comment_hash: hash,
+      review_type: resolved.isExternalAi ? "ai_editorial" : "system_editorial",
+      ai_generated: resolved.isExternalAi ? 1 : 0,
+      editorial_title: resolved.isExternalAi
+        ? "AI-Generated Editorial Review"
+        : settings.aiDisclosureLabel && !/^ai[- ]generated/i.test(settings.aiDisclosureLabel)
+          ? settings.aiDisclosureLabel
+          : "System-Generated Editorial",
       updated_at: nowIso,
     });
     const updated = await adapter.getReviewById(reviewId);
     await adapter.syncAppAggregates(existing.app_id).catch(() => {});
-    return { status: 200, body: { success: true, review: updated ? formatReviewRow(updated) : null }, headers: NO_STORE_HEADERS };
+    return {
+      status: 200,
+      body: {
+        success: true,
+        provider: resolved.result.provider,
+        model: resolved.result.model,
+        review: updated ? formatReviewRow(updated) : null,
+      },
+      headers: NO_STORE_HEADERS,
+    };
   }
 
   // 11. Edit / Approve / Publish / Reject / Delete Single Review: PATCH|PUT|DELETE /api/admin/reviews/:id

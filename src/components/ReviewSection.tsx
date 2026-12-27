@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Star, ThumbsUp, Trash2, ShieldCheck, MessageSquare, CheckCircle, Edit3, X, ChevronDown, Sparkles } from "lucide-react";
+import { Star, ThumbsUp, Trash2, ShieldCheck, MessageSquare, CheckCircle, Edit3, X, ChevronDown, Sparkles, FileText } from "lucide-react";
 import { Review, AppDetails } from "../types";
 import { getReviews, addReview, deleteReview, updateReview, voteHelpfulReview } from "../firebase";
 import { motion, AnimatePresence } from "motion/react";
@@ -83,6 +83,7 @@ export default function ReviewSection({
     if (total === 0) {
       return {
         count: 0,
+        systemEditorialCount: 0,
         aiEditorialCount: 0,
         officialEditorialCount: 0,
         customerCount: 0,
@@ -93,6 +94,7 @@ export default function ReviewSection({
     }
     const dist = [0, 0, 0, 0, 0]; // 1-star (index 0) to 5-star (index 4)
     let sum = 0;
+    let systemEditorialCount = 0;
     let aiEditorialCount = 0;
     let officialEditorialCount = 0;
     let customerCount = 0;
@@ -100,9 +102,11 @@ export default function ReviewSection({
       const rScore = Math.min(5, Math.max(1, Math.round(Number(r.rating) || 5)));
       dist[rScore - 1]++;
       sum += Number(r.rating) || 5;
-      const isAi = Boolean(r.aiGenerated || r.reviewType === "ai_editorial");
-      const isEd = !isAi && Boolean(r.isEditorial || r.reviewType === "editorial");
-      if (isAi) aiEditorialCount++;
+      const isSystemEd = r.reviewType === "system_editorial" && !r.aiGenerated;
+      const isAi = !isSystemEd && Boolean(r.aiGenerated || r.reviewType === "ai_editorial");
+      const isEd = !isSystemEd && !isAi && Boolean(r.isEditorial || r.reviewType === "editorial");
+      if (isSystemEd) systemEditorialCount++;
+      else if (isAi) aiEditorialCount++;
       else if (isEd) officialEditorialCount++;
       else customerCount++;
     });
@@ -110,6 +114,7 @@ export default function ReviewSection({
     const pcts = dist.map((count) => Math.round((count / total) * 100));
     return {
       count: total,
+      systemEditorialCount,
       aiEditorialCount,
       officialEditorialCount,
       customerCount,
@@ -449,6 +454,7 @@ export default function ReviewSection({
                 {stats.count} published
                 {stats.customerCount > 0 ? ` · ${stats.customerCount} customer` : ""}
                 {stats.officialEditorialCount > 0 ? ` · ${stats.officialEditorialCount} editorial` : ""}
+                {stats.systemEditorialCount > 0 ? ` · ${stats.systemEditorialCount} system editorial` : ""}
                 {stats.aiEditorialCount > 0 ? ` · ${stats.aiEditorialCount} AI editorial` : ""}
               </p>
             )}
@@ -518,7 +524,15 @@ export default function ReviewSection({
                             {authorDisplay}
                           </span>
 
-                          {Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
+                          {rev.reviewType === "system_editorial" && !rev.aiGenerated ? (
+                            <span
+                              className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-indigo-200/70 dark:border-indigo-800/60"
+                              id={`system-editorial-badge-${rev.id}`}
+                            >
+                              <FileText className="h-3 w-3" />
+                              {rev.editorialTitle || t("System-Generated Editorial", "System-Generated Editorial")}
+                            </span>
+                          ) : Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
                             <span
                               className="inline-flex items-center gap-1 bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-violet-200/70 dark:border-violet-800/60"
                               id={`ai-editorial-badge-${rev.id}`}
@@ -553,6 +567,15 @@ export default function ReviewSection({
                           })}
                         </span>
                       </div>
+
+                      {rev.reviewType === "system_editorial" && !rev.aiGenerated && (
+                        <p className="text-[10px] text-indigo-600/90 dark:text-indigo-300/80 font-medium">
+                          {t(
+                            "System-generated editorial summary from published app metadata — not a verified customer review.",
+                            "System-generated editorial summary from published app metadata — not a verified customer review."
+                          )}
+                        </p>
+                      )}
 
                       {Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") && (
                         <p className="text-[10px] text-violet-600/90 dark:text-violet-300/80 font-medium">

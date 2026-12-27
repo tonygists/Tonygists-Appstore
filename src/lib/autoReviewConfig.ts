@@ -5,7 +5,7 @@
  * React, Express, and Cloudflare Workers.
  */
 
-export type ReviewType = "customer" | "editorial" | "ai_editorial";
+export type ReviewType = "customer" | "editorial" | "ai_editorial" | "system_editorial";
 export type ReviewStatus = "draft" | "pending" | "published" | "rejected";
 export type ReviewWritingStyle =
   | "Professional"
@@ -48,7 +48,7 @@ export interface AutoReviewSettings {
   maxBulkAppsPerJob: number;
   rateLimitPerMinute: number;
   aiDisclosureLabel: string;
-  preferredProvider: "auto" | "gemini" | "workers_ai";
+  preferredProvider: "local" | "auto" | "gemini" | "workers_ai";
   minRating: number;
   maxRating: number;
   requireManualApproval: boolean;
@@ -62,9 +62,9 @@ export const DEFAULT_AUTO_REVIEW_SETTINGS: AutoReviewSettings = {
   defaultLanguage: "English",
   maxDraftsPerAppRequest: 100,
   maxBulkAppsPerJob: 60,
-  rateLimitPerMinute: 20,
-  aiDisclosureLabel: "AI-Generated Editorial Review",
-  preferredProvider: "auto",
+  rateLimitPerMinute: 30,
+  aiDisclosureLabel: "System-Generated Editorial",
+  preferredProvider: "local",
   minRating: 1,
   maxRating: 5,
   requireManualApproval: true,
@@ -77,6 +77,7 @@ export interface AppReviewStats {
   category?: string;
   totalPublished: number;
   totalAiEditorial: number;
+  totalSystemEditorial?: number;
   totalOfficialEditorial: number;
   totalCustomer: number;
   totalPending: number;
@@ -198,7 +199,7 @@ export function sanitizeReviewStatus(raw: unknown, fallback: ReviewStatus = "dra
 
 export function sanitizeReviewType(raw: unknown, fallback: ReviewType = "customer"): ReviewType {
   const v = String(raw || "").trim().toLowerCase();
-  if (v === "customer" || v === "editorial" || v === "ai_editorial") {
+  if (v === "customer" || v === "editorial" || v === "ai_editorial" || v === "system_editorial") {
     return v;
   }
   return fallback;
@@ -241,7 +242,13 @@ export function buildReviewAiDisclosure(review: {
   reviewType?: string;
   isEditorial?: boolean;
   editorialTitle?: string;
-}): { label: string; kind: "ai_editorial" | "editorial" | "customer" } {
+}): { label: string; kind: "ai_editorial" | "system_editorial" | "editorial" | "customer" } {
+  if (review.reviewType === "system_editorial" && !review.aiGenerated) {
+    return {
+      label: review.editorialTitle || "System-Generated Editorial",
+      kind: "system_editorial",
+    };
+  }
   if (review.aiGenerated || review.reviewType === "ai_editorial") {
     return {
       label: review.editorialTitle || "AI-Generated Editorial Review",

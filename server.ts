@@ -3588,6 +3588,7 @@ function computeEmptyStats(appId: string): AppReviewStats {
     totalAiEditorial: 0,
     totalOfficialEditorial: 0,
     totalCustomer: 0,
+    totalSystemEditorial: 0,
     totalPending: 0,
     totalDrafts: 0,
     totalRejected: 0,
@@ -3603,6 +3604,7 @@ function mapStatsAggregateRow(appId: string, row: any): AppReviewStats {
     appId,
     totalPublished,
     totalAiEditorial: Number(row?.total_ai_editorial || 0),
+    totalSystemEditorial: Number(row?.total_system_editorial || 0),
     totalOfficialEditorial: Number(row?.total_official_editorial || 0),
     totalCustomer: Number(row?.total_customer || 0),
     totalPending: Number(row?.total_pending || 0),
@@ -3622,7 +3624,8 @@ function mapStatsAggregateRow(appId: string, row: any): AppReviewStats {
 const REVIEW_STATS_SELECT_SQL = `
   COUNT(CASE WHEN status = 'published' THEN 1 END) AS total_published,
   COUNT(CASE WHEN status = 'published' AND (ai_generated = 1 OR review_type = 'ai_editorial') THEN 1 END) AS total_ai_editorial,
-  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND (review_type = 'editorial' OR is_editorial = 1) THEN 1 END) AS total_official_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'system_editorial' THEN 1 END) AS total_system_editorial,
+  COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'editorial' THEN 1 END) AS total_official_editorial,
   COUNT(CASE WHEN status = 'published' AND ai_generated = 0 AND review_type = 'customer' AND is_editorial = 0 THEN 1 END) AS total_customer,
   COUNT(CASE WHEN status = 'pending' THEN 1 END) AS total_pending,
   COUNT(CASE WHEN status = 'draft' THEN 1 END) AS total_drafts,
@@ -3719,7 +3722,7 @@ function createExpressAutoReviewAdapter(onBackupSync?: () => void): AutoReviewSt
       }
       if (query.reviewType && query.reviewType !== "all") {
         if (query.reviewType === "editorial_all") {
-          where.push("(review_type IN ('editorial', 'ai_editorial') OR is_editorial = 1 OR ai_generated = 1)");
+          where.push("(review_type IN ('editorial', 'ai_editorial', 'system_editorial') OR is_editorial = 1 OR ai_generated = 1)");
         } else {
           where.push("review_type = ?");
           params.push(query.reviewType);
@@ -3734,10 +3737,24 @@ function createExpressAutoReviewAdapter(onBackupSync?: () => void): AutoReviewSt
         where.push("ROUND(rating) = ?");
         params.push(Math.round(query.rating));
       }
+      if (query.date && /^\d{4}-\d{2}-\d{2}$/.test(query.date.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) = ?");
+        params.push(query.date.trim());
+      }
+      if (query.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(query.dateFrom.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) >= ?");
+        params.push(query.dateFrom.trim());
+      }
+      if (query.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(query.dateTo.trim())) {
+        where.push("SUBSTR(created_at, 1, 10) <= ?");
+        params.push(query.dateTo.trim());
+      }
       if (query.search && query.search.trim()) {
         const q = `%${query.search.trim().toLowerCase()}%`;
-        where.push("(LOWER(COALESCE(reviewer_name, user_name, '')) LIKE ? OR LOWER(COALESCE(comment, '')) LIKE ? OR LOWER(COALESCE(app_id, '')) LIKE ?)");
-        params.push(q, q, q);
+        where.push(
+          "(LOWER(id) LIKE ? OR LOWER(COALESCE(reviewer_name, user_name, '')) LIKE ? OR LOWER(COALESCE(comment, '')) LIKE ? OR LOWER(COALESCE(app_id, '')) LIKE ? OR LOWER(app_id) IN (SELECT LOWER(id) FROM apps WHERE LOWER(name) LIKE ? OR LOWER(COALESCE(category, '')) LIKE ?))"
+        );
+        params.push(q, q, q, q, q, q);
       }
       const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       let orderSql = "ORDER BY created_at DESC";
@@ -3993,15 +4010,16 @@ function createExpressAutoReviewAdapter(onBackupSync?: () => void): AutoReviewSt
       const turnstileConfigured = Boolean(String(process.env.TURNSTILE_SECRET_KEY || "").trim());
       const missingNotes: string[] = [];
       if (!geminiConfigured) {
-        missingNotes.push("GEMINI_API_KEY is not configured in the server environment.");
+        missingNotes.push("External AI providers are optional — the built-in local editorial engine is active and requires no API key.");
       }
       return {
-        configured: geminiConfigured,
+        configured: true,
+        localEngineAvailable: true,
         geminiConfigured,
         workersAiConfigured: false,
         queueConfigured: false,
         turnstileConfigured,
-        activeProviderLabel: geminiConfigured ? "Gemini Interactions API (gemini-helium)" : "Not Configured",
+        activeProviderLabel: "Built-in Editorial Engine (No API Key)",
         missingNotes,
       };
     },
