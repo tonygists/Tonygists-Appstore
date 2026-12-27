@@ -90,6 +90,7 @@ import {
   getReviews,
   addReview,
   deleteReview,
+  bulkDeleteReviews,
   deleteApp,
   getAllUsers,
   updateUserProfile,
@@ -777,6 +778,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       return {};
     }
   });
+  const [selectedModReviewIds, setSelectedModReviewIds] = useState<Record<string, boolean>>({});
+  const [showModBulkDeleteModal, setShowModBulkDeleteModal] = useState(false);
+  const [isBulkDeletingModReviews, setIsBulkDeletingModReviews] = useState(false);
+  const [deletingModReviewId, setDeletingModReviewId] = useState<string | null>(null);
+  const modBulkDeleteBusyRef = useRef(false);
 
   // Loading and Sync States
   const [loading, setLoading] = useState(() => {
@@ -3980,12 +3986,81 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   }
 
   async function handleHideReview(reviewId: string, app_id: string) {
-    if (!confirm("Remove this review from public listing?")) return;
+    if (deletingModReviewId || modBulkDeleteBusyRef.current) return;
+    if (!confirm("Permanently delete this review from the database and public store?")) return;
+    setDeletingModReviewId(reviewId);
+    setErrorMsg(null);
+    setSuccessMsg(null);
     try {
-      await deleteReview(reviewId, app_id);
-      loadData();
-    } catch (e) {
-      console.error(e);
+      await deleteReview(app_id, reviewId);
+      setReviewsMap((prev) => {
+        const nextMap = {
+          ...prev,
+          [app_id]: (prev[app_id] || []).filter((r) => r.id !== reviewId),
+        };
+        try {
+          localStorage.setItem("admin_reviews_cache", JSON.stringify(nextMap));
+        } catch {}
+        return nextMap;
+      });
+      setSelectedModReviewIds((prev) => {
+        const next = { ...prev };
+        delete next[reviewId];
+        return next;
+      });
+      setSuccessMsg("Review permanently deleted from database.");
+      await Promise.all([loadData(true), Promise.resolve(onAppModified?.())]);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "Failed to delete review from database.");
+    } finally {
+      setDeletingModReviewId(null);
+    }
+  }
+
+  async function handleConfirmModBulkDelete() {
+    const ids = Object.keys(selectedModReviewIds).filter((id) => selectedModReviewIds[id]);
+    if (ids.length === 0 || modBulkDeleteBusyRef.current) {
+      setShowModBulkDeleteModal(false);
+      return;
+    }
+    modBulkDeleteBusyRef.current = true;
+    setIsBulkDeletingModReviews(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const result = await bulkDeleteReviews(ids);
+      const removedSet = new Set<string>([...result.deletedIds, ...result.missingIds]);
+      setReviewsMap((prev) => {
+        const nextMap: Record<string, Review[]> = {};
+        for (const [k, list] of Object.entries(prev)) {
+          nextMap[k] = (list || []).filter((r) => !removedSet.has(r.id));
+        }
+        try {
+          localStorage.setItem("admin_reviews_cache", JSON.stringify(nextMap));
+        } catch {}
+        return nextMap;
+      });
+      const nextSelected: Record<string, boolean> = {};
+      for (const f of result.failedItems) {
+        if (f?.id) nextSelected[f.id] = true;
+      }
+      setSelectedModReviewIds(nextSelected);
+      setShowModBulkDeleteModal(false);
+
+      if (result.failedItems.length > 0) {
+        setErrorMsg(
+          `Deleted ${result.deletedIds.length} review(s), but ${result.failedItems.length} failed (${result.failedItems[0].reason}). Failed items remain selected.`
+        );
+      } else {
+        setSuccessMsg(result.message || `Permanently deleted ${result.deletedIds.length} review(s).`);
+      }
+      await Promise.all([loadData(true), Promise.resolve(onAppModified?.())]);
+    } catch (e: any) {
+      setShowModBulkDeleteModal(false);
+      setErrorMsg(e?.message || "Bulk delete failed. No reviews were removed.");
+    } finally {
+      modBulkDeleteBusyRef.current = false;
+      setIsBulkDeletingModReviews(false);
     }
   }
 
@@ -7963,52 +8038,220 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                   canManageSettings={can("settings.manage") || can("reviews.moderate") || isSuperAdmin || isAdmin}
                   focusTrigger={autoReviewFocusTick}
                   onReviewsChanged={() => {
-                    loadData();
+                    loadData(true);
+                    Promise.resolve(onAppModified?.()).catch(() => {});
                   }}
                 />
               )}
 
               <div className="space-y-4" id="moderator-reviews-list">
-                {Object.keys(reviewsMap).every(appId => reviewsMap[appId].length === 0) ? (
-                  <p className="text-center py-12 text-xs text-slate-400">No review ratings registered for moderation.</p>
-                ) : (
-                  Object.keys(reviewsMap).map((appId) => {
-                    const revs = reviewsMap[appId];
-                    if (revs.length === 0) return null;
-                    const app = apps.find(a => a.id === appId);
-                    return (
-                      <div key={appId} className="space-y-3" id={`moderator-review-app-${appId}`}>
-                        <h4 className="text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 rounded-lg w-fit">
-                          {app ? app.name : appId} ({revs.length} reviews)
-                        </h4>
-                        
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4" id={`reviews-grid-${appId}`}>
-                          {revs.map((rev) => (
-                            <div key={rev.id} className="p-4 bg-slate-50/40 dark:bg-slate-800/20 rounded-xl border border-slate-100 dark:border-slate-800 flex justify-between gap-2" id={`moderator-review-${rev.id}`}>
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-xs font-bold text-slate-900 dark:text-white">{rev.userName}</span>
-                                  <span className="text-[10px] text-slate-400">{new Date(rev.createdAt).toLocaleDateString()}</span>
-                                </div>
-                                <span className="text-xs text-amber-500">{"★".repeat(rev.rating)}{"☆".repeat(5-rev.rating)}</span>
-                                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed italic">"{rev.comment}"</p>
-                              </div>
-                              {can("reviews.moderate") && (
-                                <button
-                                  onClick={() => handleHideReview(rev.id, appId)}
-                                  className="p-1 text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-lg self-start"
-                                  title="Delete review"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </button>
+                {(() => {
+                  const canModReviews = can("reviews.moderate") || isSuperAdmin || isAdmin;
+                  const allVisibleReviews = Object.keys(reviewsMap).flatMap((aid) => reviewsMap[aid] || []);
+                  const selectedModList = allVisibleReviews.filter((r) => Boolean(selectedModReviewIds[r.id]));
+                  const selectedModCount = selectedModList.length;
+                  const allModSelected = allVisibleReviews.length > 0 && selectedModCount === allVisibleReviews.length;
+
+                  if (allVisibleReviews.length === 0) {
+                    return <p className="text-center py-12 text-xs text-slate-400">No review ratings registered for moderation.</p>;
+                  }
+
+                  return (
+                    <>
+                      {canModReviews && (
+                        <div className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-4 py-2.5 text-xs ${
+                          selectedModCount > 0
+                            ? "bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800"
+                            : "bg-slate-50 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-700"
+                        }`}>
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <button
+                              type="button"
+                              disabled={isBulkDeletingModReviews}
+                              onClick={() => {
+                                if (allModSelected) {
+                                  setSelectedModReviewIds({});
+                                } else {
+                                  const next: Record<string, boolean> = {};
+                                  allVisibleReviews.forEach((r) => { next[r.id] = true; });
+                                  setSelectedModReviewIds(next);
+                                }
+                              }}
+                              id="moderator-reviews-select-all-btn"
+                              className="inline-flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-50 cursor-pointer"
+                            >
+                              {allModSelected ? (
+                                <CheckSquare className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                              ) : (
+                                <Square className="h-4 w-4 text-slate-400" />
                               )}
-                            </div>
-                          ))}
+                              <span>{allModSelected ? "Deselect All" : `Select All (${allVisibleReviews.length})`}</span>
+                            </button>
+                            {selectedModCount > 0 && (
+                              <>
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[11px] font-black">
+                                  {selectedModCount} selected
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isBulkDeletingModReviews}
+                                  onClick={() => setSelectedModReviewIds({})}
+                                  className="text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline cursor-pointer disabled:opacity-50"
+                                >
+                                  Clear
+                                </button>
+                              </>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={selectedModCount === 0 || isBulkDeletingModReviews}
+                            onClick={() => setShowModBulkDeleteModal(true)}
+                            id="moderator-reviews-bulk-delete-btn"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            {isBulkDeletingModReviews ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                            Bulk Delete{selectedModCount > 0 ? ` (${selectedModCount})` : ""}
+                          </button>
                         </div>
-                      </div>
-                    );
-                  })
-                )}
+                      )}
+
+                      {Object.keys(reviewsMap).map((appId) => {
+                        const revs = reviewsMap[appId];
+                        if (!revs || revs.length === 0) return null;
+                        const app = apps.find(a => a.id === appId);
+                        return (
+                          <div key={appId} className="space-y-3" id={`moderator-review-app-${appId}`}>
+                            <h4 className="text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 rounded-lg w-fit">
+                              {app ? app.name : appId} ({revs.length} reviews)
+                            </h4>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4" id={`reviews-grid-${appId}`}>
+                              {revs.map((rev) => {
+                                const isChecked = Boolean(selectedModReviewIds[rev.id]);
+                                return (
+                                  <div
+                                    key={rev.id}
+                                    className={`p-4 rounded-xl border flex justify-between gap-2.5 transition-colors ${
+                                      isChecked
+                                        ? "bg-indigo-50/40 dark:bg-indigo-950/20 border-indigo-300 dark:border-indigo-700"
+                                        : "bg-slate-50/40 dark:bg-slate-800/20 border-slate-100 dark:border-slate-800"
+                                    }`}
+                                    id={`moderator-review-${rev.id}`}
+                                  >
+                                    <div className="flex items-start gap-2.5 min-w-0">
+                                      {canModReviews && (
+                                        <button
+                                          type="button"
+                                          disabled={isBulkDeletingModReviews}
+                                          onClick={() =>
+                                            setSelectedModReviewIds((prev) => ({ ...prev, [rev.id]: !prev[rev.id] }))
+                                          }
+                                          className="mt-0.5 shrink-0 text-slate-400 hover:text-indigo-600 cursor-pointer disabled:opacity-50"
+                                          aria-label={`Select review by ${rev.userName}`}
+                                        >
+                                          {isChecked ? (
+                                            <CheckSquare className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                                          ) : (
+                                            <Square className="h-4 w-4" />
+                                          )}
+                                        </button>
+                                      )}
+                                      <div className="space-y-1 min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="text-xs font-bold text-slate-900 dark:text-white">{rev.userName}</span>
+                                          <span className="text-[10px] text-slate-400">{new Date(rev.createdAt).toLocaleDateString()}</span>
+                                        </div>
+                                        <span className="text-xs text-amber-500">{"★".repeat(rev.rating)}{"☆".repeat(5 - rev.rating)}</span>
+                                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed italic">"{rev.comment}"</p>
+                                      </div>
+                                    </div>
+                                    {canModReviews && (
+                                      <button
+                                        type="button"
+                                        disabled={deletingModReviewId === rev.id || isBulkDeletingModReviews}
+                                        onClick={() => handleHideReview(rev.id, appId)}
+                                        className="p-1 text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-lg self-start disabled:opacity-40 cursor-pointer shrink-0"
+                                        title="Delete review"
+                                      >
+                                        {deletingModReviewId === rev.id ? (
+                                          <Loader2 className="h-4 w-4 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="h-4 w-4" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {showModBulkDeleteModal && (
+                        <div
+                          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+                          role="dialog"
+                          aria-modal="true"
+                          aria-labelledby="mod-bulk-delete-reviews-title"
+                        >
+                          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-center gap-2.5">
+                                <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400">
+                                  <Trash2 className="h-5 w-5" />
+                                </div>
+                                <div>
+                                  <h5 id="mod-bulk-delete-reviews-title" className="text-sm font-black text-slate-900 dark:text-white">
+                                    Confirm Bulk Delete
+                                  </h5>
+                                  <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                                    {selectedModCount} review{selectedModCount === 1 ? "" : "s"} selected for permanent deletion
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isBulkDeletingModReviews}
+                                onClick={() => setShowModBulkDeleteModal(false)}
+                                className="text-slate-400 hover:text-slate-600 disabled:opacity-40 cursor-pointer"
+                                aria-label="Close confirmation dialog"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
+                            </div>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                              You are about to permanently delete{" "}
+                              <strong className="text-slate-900 dark:text-white">{selectedModCount}</strong>{" "}
+                              review{selectedModCount === 1 ? "" : "s"} from the database and the Tonygists App Store. This action cannot be undone.
+                            </p>
+                            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                disabled={isBulkDeletingModReviews}
+                                onClick={() => setShowModBulkDeleteModal(false)}
+                                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBulkDeletingModReviews}
+                                onClick={handleConfirmModBulkDelete}
+                                id="confirm-mod-bulk-delete-reviews-btn"
+                                className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                              >
+                                {isBulkDeletingModReviews && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                {isBulkDeletingModReviews ? "Deleting..." : `Delete ${selectedModCount} Review${selectedModCount === 1 ? "" : "s"}`}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}

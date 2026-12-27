@@ -30,7 +30,7 @@ import {
   Calendar,
 } from "lucide-react";
 import { AppDetails, Review } from "../types";
-import { getClientAuthHeaders } from "../firebase";
+import { getClientAuthHeaders, notifyReviewsChanged } from "../firebase";
 import {
   REVIEW_LANGUAGES,
   REVIEW_PRESET_COUNTS,
@@ -205,6 +205,11 @@ export default function AutoReviewManager({
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const [regeneratingNameId, setRegeneratingNameId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const bulkBusyRef = useRef(false);
+  const deletingIdRef = useRef<string | null>(null);
 
   // Reviewer Names
   const [namesList, setNamesList] = useState<ReviewerNameRecord[]>([]);
@@ -488,6 +493,7 @@ export default function AutoReviewManager({
       });
       setLatestGenerated((prev) => prev.map((r) => (r.id === rev.id ? { ...r, status } : r)));
       showBanner(true, `Review moved to ${status}.`);
+      notifyReviewsChanged([rev.appId]);
       loadOverview();
       loadReviews();
       onReviewsChanged?.(rev.appId);
@@ -497,16 +503,32 @@ export default function AutoReviewManager({
   }
 
   async function handleDeleteReview(rev: Review) {
+    if (deletingIdRef.current) return;
+    deletingIdRef.current = rev.id;
+    setDeletingId(rev.id);
     try {
       await apiFetch(`/api/admin/reviews/${encodeURIComponent(rev.id)}`, { method: "DELETE" });
       setConfirmDeleteId(null);
+      const nextPage = reviews.length <= 1 && reviewsPage > 1 ? reviewsPage - 1 : reviewsPage;
+      setReviews((prev) => prev.filter((r) => r.id !== rev.id));
+      setReviewsTotal((t) => Math.max(0, t - 1));
+      setSelectedIds((prev) => {
+        const next = { ...prev };
+        delete next[rev.id];
+        return next;
+      });
       setLatestGenerated((prev) => prev.filter((r) => r.id !== rev.id));
-      showBanner(true, "Review deleted.");
+      if (nextPage !== reviewsPage) setReviewsPage(nextPage);
+      showBanner(true, "Review permanently deleted from database.");
+      notifyReviewsChanged([rev.appId]);
       loadOverview();
-      loadReviews();
+      loadReviews({ page: nextPage });
       onReviewsChanged?.(rev.appId);
     } catch (err: any) {
-      showBanner(false, err?.message || "Delete failed.");
+      showBanner(false, err?.message || "Database delete failed. Review was not removed.");
+    } finally {
+      deletingIdRef.current = null;
+      setDeletingId(null);
     }
   }
 
@@ -586,19 +608,104 @@ export default function AutoReviewManager({
   }
 
   async function handleBulkAction(action: "publish" | "draft" | "reject" | "delete") {
+    if (action === "delete") {
+      const ids = Object.keys(selectedIds).filter((id) => selectedIds[id]);
+      if (ids.length === 0 || bulkBusyRef.current) return;
+      setShowBulkDeleteConfirm(true);
+      return;
+    }
     const ids = Object.keys(selectedIds).filter((id) => selectedIds[id]);
-    if (ids.length === 0) return;
+    if (ids.length === 0 || bulkBusyRef.current) return;
+    bulkBusyRef.current = true;
+    setBulkBusy(true);
     try {
-      await apiFetch("/api/admin/reviews/bulk-action", {
+      const data = await apiFetch<any>("/api/admin/reviews/bulk-action", {
         method: "POST",
         body: JSON.stringify({ ids, action }),
       });
-      showBanner(true, `Applied "${action}" to ${ids.length} review(s).`);
+      const updatedCount = Number(data?.updatedCount ?? ids.length);
+      const affectedAppIds: string[] = Array.isArray(data?.affectedAppIds) ? data.affectedAppIds : [];
+      const failedCount = Array.isArray(data?.failedItems) ? data.failedItems.length : 0;
+      showBanner(
+        failedCount === 0,
+        data?.message || `Applied "${action}" to ${updatedCount} review(s).`
+      );
+      notifyReviewsChanged(affectedAppIds);
       loadOverview();
       loadReviews();
       onReviewsChanged?.();
     } catch (err: any) {
       showBanner(false, err?.message || "Bulk action failed.");
+    } finally {
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleConfirmBulkDelete() {
+    const ids = Object.keys(selectedIds).filter((id) => selectedIds[id]);
+    if (ids.length === 0 || bulkBusyRef.current) {
+      setShowBulkDeleteConfirm(false);
+      return;
+    }
+    bulkBusyRef.current = true;
+    setBulkBusy(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/bulk-delete", {
+        method: "POST",
+        body: JSON.stringify({ ids, action: "delete" }),
+      });
+      const deletedIds: string[] = Array.isArray(data?.deletedIds) ? data.deletedIds : [];
+      const failedItems: Array<{ id: string; reason: string }> = Array.isArray(data?.failedItems) ? data.failedItems : [];
+      const missingIds: string[] = Array.isArray(data?.missingIds) ? data.missingIds : [];
+      const affectedAppIds: string[] = Array.isArray(data?.affectedAppIds) ? data.affectedAppIds : [];
+
+      const removedSet = new Set<string>([...deletedIds, ...missingIds]);
+      const deletedOnPage = reviews.filter((r) => removedSet.has(r.id)).length;
+      const nextPage = deletedOnPage >= reviews.length && reviewsPage > 1
+        ? Math.max(1, reviewsPage - 1)
+        : reviewsPage;
+
+      setReviews((prev) => prev.filter((r) => !removedSet.has(r.id)));
+      setLatestGenerated((prev) => prev.filter((r) => !removedSet.has(r.id)));
+      setReviewsTotal((t) => Math.max(0, t - deletedOnPage));
+
+      // Keep only failed IDs selected so the admin can inspect or retry them
+      const nextSelected: Record<string, boolean> = {};
+      for (const f of failedItems) {
+        if (f?.id) nextSelected[f.id] = true;
+      }
+      setSelectedIds(nextSelected);
+      setShowBulkDeleteConfirm(false);
+
+      if (nextPage !== reviewsPage) setReviewsPage(nextPage);
+
+      if (failedItems.length > 0) {
+        showBanner(
+          false,
+          `Deleted ${deletedIds.length} review(s), but ${failedItems.length} failed (${failedItems[0].reason}). Failed items remain selected.`
+        );
+      } else {
+        showBanner(
+          true,
+          data?.message || `Permanently deleted ${deletedIds.length} review(s) from database.`
+        );
+      }
+
+      if (deletedIds.length > 0) {
+        notifyReviewsChanged(affectedAppIds);
+      }
+      await Promise.all([loadOverview(), loadReviews({ page: nextPage })]);
+      onReviewsChanged?.();
+    } catch (err: any) {
+      setShowBulkDeleteConfirm(false);
+      showBanner(
+        false,
+        err?.message || "Bulk delete failed. No reviews were removed from the screen."
+      );
+    } finally {
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
     }
   }
 
@@ -711,9 +818,26 @@ export default function AutoReviewManager({
     }
   }
 
-  const selectedCount = Object.values(selectedIds).filter(Boolean).length;
+  const selectedIdsList = useMemo(
+    () => Object.keys(selectedIds).filter((id) => selectedIds[id]),
+    [selectedIds]
+  );
+  const selectedCount = selectedIdsList.length;
+  const allVisibleSelected =
+    reviews.length > 0 && reviews.every((r) => Boolean(selectedIds[r.id]));
   const totalPages = Math.max(1, Math.ceil(reviewsTotal / 20));
   const bulkSelectedCount = Object.values(bulkAppIds).filter(Boolean).length;
+
+  function handleToggleSelectAllVisible() {
+    if (reviews.length === 0 || bulkBusy) return;
+    if (allVisibleSelected) {
+      setSelectedIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const r of reviews) next[r.id] = true;
+      setSelectedIds(next);
+    }
+  }
 
   return (
     <div
@@ -1117,6 +1241,7 @@ export default function AutoReviewManager({
                     canModerate={canModerate}
                     regenerating={regeneratingId === rev.id}
                     regeneratingName={regeneratingNameId === rev.id}
+                    deleting={deletingId === rev.id}
                     confirmDelete={confirmDeleteId === rev.id}
                     onEdit={() => startEdit(rev)}
                     onRegenerate={() => handleRegenerateReview(rev)}
@@ -1258,17 +1383,86 @@ export default function AutoReviewManager({
             </div>
           </div>
 
-          {/* Bulk action bar */}
-          {canModerate && selectedCount > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl px-4 py-2.5 text-xs">
-              <span className="font-bold text-indigo-800 dark:text-indigo-200">
-                {selectedCount} review{selectedCount === 1 ? "" : "s"} selected
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                <button type="button" onClick={() => handleBulkAction("publish")} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">Publish</button>
-                <button type="button" onClick={() => handleBulkAction("draft")} className="px-2.5 py-1 rounded-lg bg-amber-500 text-white font-bold cursor-pointer">Move to Draft</button>
-                <button type="button" onClick={() => handleBulkAction("reject")} className="px-2.5 py-1 rounded-lg bg-slate-600 text-white font-bold cursor-pointer">Reject</button>
-                <button type="button" onClick={() => handleBulkAction("delete")} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer">Delete</button>
+          {/* Selection & Bulk Delete Toolbar */}
+          {canModerate && reviews.length > 0 && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs transition-colors ${
+                selectedCount > 0
+                  ? "bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800"
+                  : "bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800"
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={handleToggleSelectAllVisible}
+                  className="inline-flex items-center gap-1.5 font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 disabled:opacity-50 cursor-pointer min-h-[32px]"
+                  id="auto-reviews-select-all-btn"
+                >
+                  {allVisibleSelected ? (
+                    <CheckSquare className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  ) : (
+                    <Square className="h-4 w-4 text-slate-400" />
+                  )}
+                  <span>{allVisibleSelected ? "Deselect All" : `Select All (${reviews.length})`}</span>
+                </button>
+                {selectedCount > 0 && (
+                  <>
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[11px] font-black">
+                      {selectedCount} selected
+                    </span>
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => setSelectedIds({})}
+                      className="text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline cursor-pointer disabled:opacity-50"
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedCount > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => handleBulkAction("publish")}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      Publish
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => handleBulkAction("draft")}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      Move to Draft
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => handleBulkAction("reject")}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      Reject
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={selectedCount === 0 || bulkBusy}
+                  onClick={() => handleBulkAction("delete")}
+                  id="auto-reviews-bulk-delete-btn"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {bulkBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  Bulk Delete{selectedCount > 0 ? ` (${selectedCount})` : ""}
+                </button>
               </div>
             </div>
           )}
@@ -1294,6 +1488,7 @@ export default function AutoReviewManager({
                   onToggleSelect={() => setSelectedIds((p) => ({ ...p, [rev.id]: !p[rev.id] }))}
                   regenerating={regeneratingId === rev.id}
                   regeneratingName={regeneratingNameId === rev.id}
+                  deleting={deletingId === rev.id}
                   confirmDelete={confirmDeleteId === rev.id}
                   onEdit={() => startEdit(rev)}
                   onRegenerate={() => handleRegenerateReview(rev)}
@@ -1846,6 +2041,69 @@ export default function AutoReviewManager({
           </form>
         </div>
       )}
+      {/* BULK DELETE CONFIRMATION MODAL */}
+      {showBulkDeleteConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-delete-reviews-title"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400">
+                  <Trash2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <h5 id="bulk-delete-reviews-title" className="text-sm font-black text-slate-900 dark:text-white">
+                    Confirm Bulk Delete
+                  </h5>
+                  <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                    {selectedCount} review{selectedCount === 1 ? "" : "s"} selected for permanent deletion
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setShowBulkDeleteConfirm(false)}
+                className="text-slate-400 hover:text-slate-600 disabled:opacity-40 cursor-pointer"
+                aria-label="Close confirmation dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              You are about to permanently delete{" "}
+              <strong className="text-slate-900 dark:text-white">{selectedCount}</strong>{" "}
+              review{selectedCount === 1 ? "" : "s"} from the database and the Tonygists App Store. This action cannot be undone.
+            </p>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setShowBulkDeleteConfirm(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={handleConfirmBulkDelete}
+                id="confirm-bulk-delete-reviews-btn"
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {bulkBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {bulkBusy ? "Deleting..." : `Delete ${selectedCount} Review${selectedCount === 1 ? "" : "s"}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1858,6 +2116,7 @@ interface ReviewCardProps {
   onToggleSelect?: () => void;
   regenerating: boolean;
   regeneratingName: boolean;
+  deleting?: boolean;
   confirmDelete: boolean;
   onEdit: () => void;
   onRegenerate: () => void;
@@ -1876,6 +2135,7 @@ function ReviewCard({
   onToggleSelect,
   regenerating,
   regeneratingName,
+  deleting,
   confirmDelete,
   onEdit,
   onRegenerate,
@@ -1968,11 +2228,32 @@ function ReviewCard({
           )}
           {confirmDelete ? (
             <div className="ml-auto flex items-center gap-1">
-              <button type="button" onClick={onConfirmDelete} className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white cursor-pointer">Confirm</button>
-              <button type="button" onClick={onCancelDelete} className="px-2 py-1.5 text-slate-500 cursor-pointer">No</button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={onConfirmDelete}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white disabled:opacity-50 cursor-pointer"
+              >
+                {deleting && <Loader2 className="h-3 w-3 animate-spin" />}
+                {deleting ? "Deleting..." : "Confirm"}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={onCancelDelete}
+                className="px-2 py-1.5 text-slate-500 disabled:opacity-50 cursor-pointer"
+              >
+                No
+              </button>
             </div>
           ) : (
-            <button type="button" onClick={onAskDelete} className="ml-auto p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg cursor-pointer" title="Delete">
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={onAskDelete}
+              className="ml-auto p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
+              title="Delete"
+            >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           )}

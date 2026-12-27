@@ -3467,6 +3467,173 @@ async function runTests() {
   }
   console.log("  ✓ Auto Review Generator zero-key local engine, app search, deep review search, unique names, regenerate-name, fallback, SQL aggregation & bulk jobs verified.");
 
+  // 27. Bulk Delete & Automatic Database Synchronization
+  console.log("[Test 27] Bulk Review Delete RBAC, Partial Failures, Exact-ID Deletion & Store Sync");
+  {
+    const { createWorkerAutoReviewAdapter } = await import("./workerExtraRoutes");
+    const { handleAutoReviewApiRoute } = await import("./src/lib/autoReviewService");
+    const nowIso = new Date().toISOString();
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_bulk_del_a', 'app_bulk_del_b')").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_bulk_del_a', 'app_bulk_del_b')").run();
+    realSqlite.prepare(`INSERT INTO apps (id, name, package_name, category, version, description, average_rating, reviews_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("app_bulk_del_a", "Bulk Delete App A", "com.tonygists.bulka", "Utilities", "1.0", "App A", 5.0, 0, "published");
+    realSqlite.prepare(`INSERT INTO apps (id, name, package_name, category, version, description, average_rating, reviews_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("app_bulk_del_b", "Bulk Delete App B", "com.tonygists.bulkb", "Utilities", "1.0", "App B", 5.0, 0, "published");
+
+    const insertRev = (id: string, appId: string, rating: number, comment: string) => {
+      realSqlite.prepare(`INSERT INTO reviews (id, app_id, user_id, user_name, reviewer_name, user_email, rating, comment, status, review_type, ai_generated, is_editorial, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', 'customer', 0, 0, ?, ?)`)
+        .run(id, appId, `u_${id}`, `User ${id}`, `User ${id}`, `${id}@test.com`, rating, comment, nowIso, nowIso);
+    };
+    insertRev("rev_bd_1", "app_bulk_del_a", 5, "Great app A review one");
+    insertRev("rev_bd_2", "app_bulk_del_a", 4, "Good app A review two");
+    insertRev("rev_bd_3", "app_bulk_del_a", 2, "Keep this app A review three");
+    insertRev("rev_bd_4", "app_bulk_del_b", 5, "App B review stays untouched");
+
+    const bdAdapter = createWorkerAutoReviewAdapter(liveEnv as any);
+    await bdAdapter.syncAppAggregates("app_bulk_del_a");
+    await bdAdapter.syncAppAggregates("app_bulk_del_b");
+
+    // 1. Unauthenticated blocked (401)
+    const unauthBulkRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_bd_1"] },
+      caller: null as any,
+      adapter: bdAdapter,
+    });
+    assert.equal(unauthBulkRes?.status, 401, "Unauthenticated bulk-delete must return 401");
+
+    // 2. Ordinary visitor blocked (403)
+    const visitorBulkRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_bd_1"] },
+      caller: { uid: "u_visitor", email: "visitor@test.com", role: "user", permissions: {} },
+      adapter: bdAdapter,
+    });
+    assert.equal(visitorBulkRes?.status, 403, "Ordinary visitor bulk-delete must return 403");
+
+    const adminCaller = {
+      uid: "user_super_owner",
+      email: "owner@tonygists.name.ng",
+      role: "super_admin",
+      permissions: { "reviews.moderate": true },
+    };
+
+    // 3. Empty IDs rejected (400)
+    const emptyRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: [] },
+      caller: adminCaller,
+      adapter: bdAdapter,
+    });
+    assert.equal(emptyRes?.status, 400, "Empty IDs bulk-delete must return 400");
+
+    // 4. Non-existent IDs return 404 (do not falsely report deleted)
+    const missingRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_does_not_exist"] },
+      caller: adminCaller,
+      adapter: bdAdapter,
+    });
+    assert.equal(missingRes?.status, 404, "Missing-only bulk-delete must return 404");
+    assert.equal(missingRes?.body?.success, false);
+    assert.equal(missingRes?.body?.deletedCount, 0);
+
+    // 5. Cross-app DELETE mismatch rejected on Worker route (leaves rev_bd_4 intact)
+    const mismatchRes = await worker.fetch(
+      new Request("https://tonygists.test/api/apps/app_bulk_del_a/reviews/rev_bd_4", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer user_super_owner" },
+      }),
+      liveEnv
+    );
+    assert.equal(mismatchRes.status, 404, "Deleting review with wrong appId must return 404");
+    assert(realSqlite.prepare("SELECT id FROM reviews WHERE id = 'rev_bd_4'").get(), "App B review must remain intact after mismatched appId delete");
+
+    // 6. Partial failure simulation: rev_bd_1 deletes, rev_bd_2 throws DB error
+    const partialAdapter = {
+      ...bdAdapter,
+      deleteReview: async (id: string) => {
+        if (id === "rev_bd_2") throw new Error("Simulated D1 write lock");
+        return bdAdapter.deleteReview(id);
+      },
+    };
+    const partialRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_bd_1", "rev_bd_2"] },
+      caller: adminCaller,
+      adapter: partialAdapter,
+    });
+    assert.equal(partialRes?.status, 200);
+    assert.equal(partialRes?.body?.partial, true, "Partial delete must flag partial: true");
+    assert.deepEqual(partialRes?.body?.deletedIds, ["rev_bd_1"]);
+    assert.equal(partialRes?.body?.failedItems?.length, 1);
+    assert.equal(partialRes?.body?.failedItems?.[0]?.id, "rev_bd_2");
+    assert(!realSqlite.prepare("SELECT id FROM reviews WHERE id = 'rev_bd_1'").get(), "Deleted review must be permanently removed from DB");
+    assert(realSqlite.prepare("SELECT id FROM reviews WHERE id = 'rev_bd_2'").get(), "Failed review must remain in DB");
+
+    // 7. Full failure returns HTTP 500
+    const failAllAdapter = {
+      ...bdAdapter,
+      deleteReview: async () => { throw new Error("Database offline"); },
+    };
+    const failAllRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_bd_2"] },
+      caller: adminCaller,
+      adapter: failAllAdapter,
+    });
+    assert.equal(failAllRes?.status, 500, "Total delete failure must return 500");
+    assert.equal(failAllRes?.body?.success, false);
+
+    // 8. Retry rev_bd_2 via bulk-action delete -> succeeds & syncs public API + app stats
+    const okRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-action",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_bd_2"], action: "delete" },
+      caller: adminCaller,
+      adapter: bdAdapter,
+    });
+    assert.equal(okRes?.status, 200);
+    assert.equal(okRes?.body?.deletedCount, 1);
+
+    // Verify public GET /api/apps/app_bulk_del_a/reviews reflects ONLY rev_bd_3 (rating 2, count 1)
+    const pubListRes = await worker.fetch(
+      new Request("https://tonygists.test/api/apps/app_bulk_del_a/reviews"),
+      liveEnv
+    );
+    assert.equal(pubListRes.status, 200);
+    const pubListJson: any = await pubListRes.json();
+    assert.equal(pubListJson.reviews?.length, 1, "Public store must only show remaining review");
+    assert.equal(pubListJson.reviews?.[0]?.id, "rev_bd_3");
+    assert.equal(pubListJson.stats?.reviewsCount, 1, "Stats count must sync immediately");
+    assert.equal(pubListJson.stats?.averageRating, 2, "Average rating must sync immediately");
+
+    // Verify apps table synced & app B untouched
+    const appARow: any = realSqlite.prepare("SELECT reviews_count, average_rating FROM apps WHERE id = 'app_bulk_del_a'").get();
+    assert.equal(appARow.reviews_count, 1);
+    assert.equal(appARow.average_rating, 2);
+    const appBRow: any = realSqlite.prepare("SELECT reviews_count FROM apps WHERE id = 'app_bulk_del_b'").get();
+    assert.equal(appBRow.reviews_count, 1, "Unrelated app review count must stay untouched");
+
+    // Clean up Test 27 rows
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_bulk_del_a', 'app_bulk_del_b')").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_bulk_del_a', 'app_bulk_del_b')").run();
+  }
+  console.log("  ✓ Bulk review delete RBAC, exact-ID deletion, partial/total failures, cross-app guard & store sync verified.");
+
   realSqlite.close();
 
   console.log("\n==========================================");

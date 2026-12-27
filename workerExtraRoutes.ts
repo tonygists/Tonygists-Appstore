@@ -2302,14 +2302,23 @@ export async function handleExtendedWorkerRoutes(
         return Response.json({ success: false, message: userAuth.message }, { status: userAuth.status, headers });
       }
       const existingReview = await adapter.getReviewById(reviewId);
-      const isAuthor = existingReview && existingReview.user_id && existingReview.user_id === (userAuth as any).uid;
+      if (!existingReview) {
+        return Response.json({ success: false, message: "Review not found." }, { status: 404, headers });
+      }
+      if (rawAppId && String(existingReview.app_id || "").toLowerCase() !== String(rawAppId).toLowerCase()) {
+        return Response.json({ success: false, message: "Review does not belong to the specified app." }, { status: 404, headers });
+      }
+      const callerEmail = String((userAuth as any).email || "").toLowerCase();
+      const isAuthor =
+        (existingReview.user_id && existingReview.user_id === (userAuth as any).uid) ||
+        (callerEmail && existingReview.user_email && existingReview.user_email.toLowerCase() === callerEmail);
       const canModerate = (userAuth as any).role === "super_admin" || (userAuth as any).role === "admin" || hasUserPermission((userAuth as any).profile, "reviews.moderate");
       if (!isAuthor && !canModerate) {
         return Response.json({ success: false, message: "Forbidden: Missing required privilege (reviews.moderate)." }, { status: 403, headers });
       }
       await adapter.deleteReview(reviewId);
-      await adapter.syncAppAggregates(rawAppId);
-      return Response.json({ success: true, message: "Review deleted." }, { headers });
+      const stats = await adapter.syncAppAggregates(existingReview.app_id);
+      return Response.json({ success: true, id: reviewId, stats, message: "Review deleted." }, { headers });
     }
   }
 

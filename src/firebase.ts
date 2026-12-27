@@ -267,10 +267,22 @@ export async function submitFraudReport(data: any): Promise<any> {
   }
   return json;
 }
+export function notifyReviewsChanged(appIds?: string[]) {
+  try {
+    window.dispatchEvent(
+      new CustomEvent("tonygists:reviews-changed", {
+        detail: { appIds: Array.isArray(appIds) ? appIds : undefined },
+      })
+    );
+  } catch {}
+}
+
 export async function getReviews(appId: string) {
   if (!appId) return [];
   try {
-    const res = await fetchWithRetry(`/api/apps/${encodeURIComponent(appId)}/reviews`);
+    const res = await fetchWithRetry(`/api/apps/${encodeURIComponent(appId)}/reviews`, {
+      cache: "no-store",
+    });
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.reviews)) return json.reviews;
@@ -281,7 +293,9 @@ export async function getReviews(appId: string) {
 
   // Fallback to /api/db/reviews?appId=...
   try {
-    const res = await fetchWithRetry(`/api/db/reviews?appId=${encodeURIComponent(appId)}`);
+    const res = await fetchWithRetry(`/api/db/reviews?appId=${encodeURIComponent(appId)}`, {
+      cache: "no-store",
+    });
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.data)) return json.data;
@@ -384,13 +398,64 @@ export async function deleteReview(appIdOrReviewId: string, reviewIdOrAppId: str
   const endpoint = appId ? `/api/apps/${encodeURIComponent(appId)}/reviews/${encodeURIComponent(reviewId)}` : `/api/db/reviews/${encodeURIComponent(reviewId)}`;
   const res = await fetch(endpoint, {
     method: "DELETE",
-    headers
+    headers,
+    cache: "no-store",
   });
   if (!res.ok) {
     const errJson = await res.json().catch(() => ({}));
     throw new Error(errJson.message || `Failed to delete review (${res.status})`);
   }
-  return await res.json();
+  const json = await res.json();
+  notifyReviewsChanged(appId ? [appId] : undefined);
+  return json;
+}
+
+export interface BulkDeleteReviewsResult {
+  success: boolean;
+  partial: boolean;
+  deletedCount: number;
+  deletedIds: string[];
+  missingIds: string[];
+  failedItems: Array<{ id: string; reason: string }>;
+  affectedAppIds: string[];
+  message: string;
+}
+
+export async function bulkDeleteReviews(ids: string[]): Promise<BulkDeleteReviewsResult> {
+  const cleanIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
+  if (cleanIds.length === 0) {
+    throw new Error("Please select at least one review to delete.");
+  }
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+  const res = await fetch("/api/admin/reviews/bulk-delete", {
+    method: "POST",
+    headers,
+    cache: "no-store",
+    body: JSON.stringify({ ids: cleanIds, action: "delete" }),
+  });
+  const data = await res.json().catch(() => ({
+    success: false,
+    message: `Bulk delete failed (HTTP ${res.status}).`,
+  }));
+  if (!res.ok || data?.success === false) {
+    const err: any = new Error(data?.message || `Bulk delete failed (HTTP ${res.status}).`);
+    err.result = data;
+    throw err;
+  }
+  const result: BulkDeleteReviewsResult = {
+    success: Boolean(data.success),
+    partial: Boolean(data.partial),
+    deletedCount: Number(data.deletedCount ?? data.updatedCount ?? 0),
+    deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
+    missingIds: Array.isArray(data.missingIds) ? data.missingIds : [],
+    failedItems: Array.isArray(data.failedItems) ? data.failedItems : [],
+    affectedAppIds: Array.isArray(data.affectedAppIds) ? data.affectedAppIds : [],
+    message: String(data.message || `Deleted ${Number(data.deletedCount ?? 0)} review(s).`),
+  };
+  if (result.deletedIds.length > 0) {
+    notifyReviewsChanged(result.affectedAppIds);
+  }
+  return result;
 }
 export async function uploadFileToLocalServer(
   file: File | Blob,

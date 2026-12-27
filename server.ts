@@ -9046,17 +9046,21 @@ async function startServer() {
       const { id: appId, reviewId } = req.params;
       const adapter = createExpressAutoReviewAdapter(() => { syncReviewsToR2Backup().catch(() => {}); });
       const existing = await adapter.getReviewById(reviewId);
-      if (existing) {
-        const isOwner = (auth.uid && existing.user_id === auth.uid) ||
-          (auth.email && existing.user_email && existing.user_email.toLowerCase() === auth.email.toLowerCase());
-        const isModerator = auth.role === "super_admin" || auth.role === "admin" || hasUserPermission(auth.user, "reviews.moderate");
-        if (!isOwner && !isModerator) {
-          return res.status(403).json({ success: false, message: "Permission denied: reviews.moderate or review ownership required." });
-        }
-        await adapter.deleteReview(reviewId);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "Review not found." });
       }
-      await adapter.syncAppAggregates(appId);
-      return res.json({ success: true, message: "Review deleted successfully" });
+      if (appId && String(existing.app_id || "").toLowerCase() !== String(appId).toLowerCase()) {
+        return res.status(404).json({ success: false, message: "Review does not belong to the specified app." });
+      }
+      const isOwner = (auth.uid && existing.user_id === auth.uid) ||
+        (auth.email && existing.user_email && existing.user_email.toLowerCase() === auth.email.toLowerCase());
+      const isModerator = auth.role === "super_admin" || auth.role === "admin" || hasUserPermission(auth.user, "reviews.moderate");
+      if (!isOwner && !isModerator) {
+        return res.status(403).json({ success: false, message: "Permission denied: reviews.moderate or review ownership required." });
+      }
+      await adapter.deleteReview(reviewId);
+      const stats = await adapter.syncAppAggregates(existing.app_id);
+      return res.json({ success: true, id: reviewId, stats, message: "Review deleted successfully" });
     } catch (e: any) {
       return res.status(500).json({ success: false, message: e?.message || "Failed to delete review" });
     }

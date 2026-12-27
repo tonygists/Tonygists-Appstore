@@ -1254,63 +1254,161 @@ export async function handleAutoReviewApiRoute(params: {
     };
   }
 
-  // 8. Bulk Approve / Publish / Reject / Delete: POST /api/admin/reviews/bulk-action
-  if (path === "/api/admin/reviews/bulk-action" && method === "POST") {
+  // 8. Bulk Approve / Publish / Reject / Delete: POST /api/admin/reviews/bulk-action & POST /api/admin/reviews/bulk-delete
+  if (
+    (path === "/api/admin/reviews/bulk-action" || path === "/api/admin/reviews/bulk-delete") &&
+    method === "POST"
+  ) {
+    if (!caller || (!caller.uid && !caller.email)) {
+      return { status: 401, body: { success: false, message: "Authentication required." }, headers: NO_STORE_HEADERS };
+    }
     if (!canAccessReviewAdmin(caller, "moderate")) {
       return { status: 403, body: { success: false, message: "Forbidden: reviews.moderate required." }, headers: NO_STORE_HEADERS };
     }
-    const action = String(body?.action || "").trim().toLowerCase();
-    const ids: string[] = Array.isArray(body?.ids)
-      ? Array.from(new Set<string>(body.ids.map((v: any) => String(v).trim()).filter(Boolean))).slice(0, 200)
-      : [];
+    const action = path === "/api/admin/reviews/bulk-delete"
+      ? "delete"
+      : String(body?.action || "").trim().toLowerCase();
+    const rawIds = Array.isArray(body?.ids) ? body.ids : [];
+    const ids: string[] = Array.from(
+      new Set<string>(
+        rawIds
+          .filter((v: any) => typeof v === "string" || typeof v === "number")
+          .map((v: any) => String(v).trim())
+          .filter((v: string) => v.length > 0 && v.length <= 160)
+      )
+    ).slice(0, 200);
     if (!ids.length || !["publish", "approve", "reject", "draft", "delete"].includes(action)) {
-      return { status: 400, body: { success: false, message: "Invalid bulk action or empty review selection." }, headers: NO_STORE_HEADERS };
+      return {
+        status: 400,
+        body: { success: false, message: "Invalid bulk action or empty review selection." },
+        headers: NO_STORE_HEADERS,
+      };
     }
 
     const affectedApps = new Set<string>();
     const nowIso = new Date().toISOString();
-    let updatedCount = 0;
+    const updatedIds: string[] = [];
+    const missingIds: string[] = [];
+    const failedItems: Array<{ id: string; reason: string }> = [];
 
     for (const id of ids) {
-      const existing = await adapter.getReviewById(id);
-      if (!existing) continue;
+      let existing: ReviewDbRow | null = null;
+      try {
+        existing = await adapter.getReviewById(id);
+      } catch (err: any) {
+        failedItems.push({ id, reason: err?.message || "Failed to look up review in database." });
+        continue;
+      }
+      if (!existing) {
+        missingIds.push(id);
+        continue;
+      }
       affectedApps.add(existing.app_id);
 
-      if (action === "delete") {
-        await adapter.deleteReview(id);
-      } else {
-        const nextStatus: ReviewStatus =
-          action === "publish" || action === "approve"
-            ? "published"
-            : action === "reject"
-              ? "rejected"
-              : "draft";
-        await adapter.updateReview(id, {
-          status: nextStatus,
-          approved_at: nextStatus === "published" ? nowIso : existing.approved_at,
-          approved_by: nextStatus === "published" ? caller.email || caller.uid : existing.approved_by,
-          updated_at: nowIso,
+      try {
+        if (action === "delete") {
+          await adapter.deleteReview(id);
+        } else {
+          const nextStatus: ReviewStatus =
+            action === "publish" || action === "approve"
+              ? "published"
+              : action === "reject"
+                ? "rejected"
+                : "draft";
+          await adapter.updateReview(id, {
+            status: nextStatus,
+            approved_at: nextStatus === "published" ? nowIso : existing.approved_at,
+            approved_by: nextStatus === "published" ? caller.email || caller.uid : existing.approved_by,
+            updated_at: nowIso,
+          });
+        }
+        updatedIds.push(id);
+      } catch (err: any) {
+        failedItems.push({
+          id,
+          reason: err?.message || (action === "delete" ? "Database delete failed." : "Database update failed."),
         });
       }
-      updatedCount++;
     }
 
     for (const appId of affectedApps) {
       await adapter.syncAppAggregates(appId).catch(() => {});
     }
 
-    if (adapter.logAudit) {
+    const updatedCount = updatedIds.length;
+    const isDelete = action === "delete";
+    const affectedAppIds = Array.from(affectedApps);
+
+    if (adapter.logAudit && updatedCount > 0) {
       await adapter.logAudit({
         actorId: caller.uid,
         actorEmail: caller.email,
         action: `reviews.bulk_${action}`,
-        details: `Applied "${action}" to ${updatedCount} review(s) across ${affectedApps.size} app(s)`,
+        details: `Applied "${action}" to ${updatedCount} review(s) across ${affectedApps.size} app(s)${failedItems.length ? ` (${failedItems.length} failed)` : ""}${missingIds.length ? ` (${missingIds.length} missing)` : ""}`,
       }).catch(() => {});
     }
 
+    if (failedItems.length > 0 && updatedCount === 0) {
+      return {
+        status: 500,
+        body: {
+          success: false,
+          partial: false,
+          updatedCount: 0,
+          deletedCount: 0,
+          updatedIds: [],
+          deletedIds: [],
+          missingIds,
+          failedItems,
+          affectedAppIds,
+          message: `Failed to ${isDelete ? "delete" : "update"} selected review(s): ${failedItems[0].reason}`,
+        },
+        headers: NO_STORE_HEADERS,
+      };
+    }
+
+    if (isDelete && updatedCount === 0 && missingIds.length > 0) {
+      return {
+        status: 404,
+        body: {
+          success: false,
+          partial: false,
+          updatedCount: 0,
+          deletedCount: 0,
+          updatedIds: [],
+          deletedIds: [],
+          missingIds,
+          failedItems,
+          affectedAppIds: [],
+          message: `None of the ${missingIds.length} selected review(s) were found in the database.`,
+        },
+        headers: NO_STORE_HEADERS,
+      };
+    }
+
+    const partial = failedItems.length > 0 || missingIds.length > 0;
+    const message = isDelete
+      ? partial
+        ? `Deleted ${updatedCount} review(s). ${failedItems.length ? `${failedItems.length} failed. ` : ""}${missingIds.length ? `${missingIds.length} already removed.` : ""}`.trim()
+        : `Permanently deleted ${updatedCount} review(s).`
+      : partial
+        ? `Updated ${updatedCount} review(s). ${failedItems.length ? `${failedItems.length} failed. ` : ""}${missingIds.length ? `${missingIds.length} not found.` : ""}`.trim()
+        : `Applied "${action}" to ${updatedCount} review(s).`;
+
     return {
       status: 200,
-      body: { success: true, updatedCount, affectedAppIds: Array.from(affectedApps) },
+      body: {
+        success: true,
+        partial,
+        updatedCount,
+        deletedCount: isDelete ? updatedCount : 0,
+        updatedIds,
+        deletedIds: isDelete ? updatedIds : [],
+        missingIds,
+        failedItems,
+        affectedAppIds,
+        message,
+      },
       headers: NO_STORE_HEADERS,
     };
   }

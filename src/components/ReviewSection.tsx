@@ -57,9 +57,23 @@ export default function ReviewSection({
   const [editRating, setEditRating] = useState(5);
   const [editComment, setEditComment] = useState("");
   const [isUpdating, setIsUpdating] = useState(false);
+  const [deletingReviewId, setDeletingReviewId] = useState<string | null>(null);
 
   useEffect(() => {
     loadReviews();
+  }, [app.id]);
+
+  // Immediately resync public review list when reviews are deleted or updated in admin
+  useEffect(() => {
+    function handleReviewsChanged(e: Event) {
+      const detail = (e as CustomEvent<{ appIds?: string[] }>)?.detail;
+      const appIds = detail?.appIds;
+      if (!appIds || appIds.length === 0 || appIds.some((id) => id.toLowerCase() === app.id.toLowerCase())) {
+        loadReviews();
+      }
+    }
+    window.addEventListener("tonygists:reviews-changed", handleReviewsChanged);
+    return () => window.removeEventListener("tonygists:reviews-changed", handleReviewsChanged);
   }, [app.id]);
 
   async function loadReviews() {
@@ -235,14 +249,21 @@ export default function ReviewSection({
   }
 
   async function handleDeleteReview(reviewId: string) {
+    if (deletingReviewId) return;
     if (!confirm(t("Are you sure you want to delete this review?", "Are you sure you want to delete this review?"))) return;
     setError(null);
+    setDeletingReviewId(reviewId);
     try {
       await deleteReview(app.id, reviewId, { uid: currentUserId, email: currentUserEmail });
+      setReviews((prev) => prev.filter((r) => r.id !== reviewId));
+      setSuccessMsg(t("Review deleted permanently.", "Review deleted permanently."));
       await loadReviews();
       if (onRatingChanged) onRatingChanged();
+      setTimeout(() => setSuccessMsg(null), 4000);
     } catch (err: any) {
       setError(err?.message || t("Failed to delete review", "Failed to delete review"));
+    } finally {
+      setDeletingReviewId(null);
     }
   }
 
@@ -671,13 +692,20 @@ export default function ReviewSection({
                           {canModerate && (
                             <button
                               type="button"
+                              disabled={deletingReviewId === rev.id}
                               onClick={() => handleDeleteReview(rev.id)}
-                              className="flex items-center gap-1 text-rose-500 hover:text-rose-600 transition-colors font-medium ml-auto"
+                              className="flex items-center gap-1 text-rose-500 hover:text-rose-600 transition-colors font-medium ml-auto disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               id={`delete-btn-${rev.id}`}
                               title={isAdminOrSuperAdmin && !isAuthor ? t("Moderate Review", "Moderate Review") : t("Delete Review", "Delete Review")}
                             >
                               <Trash2 className="h-3 w-3" />
-                              <span>{isAdminOrSuperAdmin && !isAuthor ? t("Moderate", "Moderate") : t("Delete", "Delete")}</span>
+                              <span>
+                                {deletingReviewId === rev.id
+                                  ? t("Deleting...", "Deleting...")
+                                  : isAdminOrSuperAdmin && !isAuthor
+                                    ? t("Moderate", "Moderate")
+                                    : t("Delete", "Delete")}
+                              </span>
                             </button>
                           )}
                         </div>
