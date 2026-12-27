@@ -69,6 +69,7 @@ import {
   DEFAULT_AUTO_REVIEW_SETTINGS,
   computeCommentFingerprint,
   isReservedReviewerName,
+  isRoboticMetadataReview,
   normalizeReviewerName,
   sanitizeLanguage,
   sanitizeReviewStatus,
@@ -2193,16 +2194,36 @@ export async function handleExtendedWorkerRoutes(
         adapter.listReviews({ appId: rawAppId, status: statusFilter, sort: "newest", page, limit }),
         adapter.getAppReviewStats(rawAppId),
       ]);
+      const formattedAll = listRes.rows.map(formatReviewRow);
+      const isPublicView = statusFilter === "published";
+      const formatted = isPublicView
+        ? formattedAll.filter((r: any) => !r.isRoboticLegacy)
+        : formattedAll;
+      const hiddenCount = isPublicView ? formattedAll.length - formatted.length : 0;
+      const publicTotal = Math.max(0, listRes.total - hiddenCount);
+
+      let responseStats = {
+        ...stats,
+        averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
+        reviewsCount: stats.totalPublished,
+      };
+      if (isPublicView && hiddenCount > 0) {
+        const sum = formatted.reduce((acc: number, r: any) => acc + (Number(r.rating) || 0), 0);
+        const avg = formatted.length > 0 ? Math.round((sum / formatted.length) * 10) / 10 : 5.0;
+        responseStats = {
+          ...responseStats,
+          totalPublished: formatted.length,
+          averageRating: avg,
+          reviewsCount: formatted.length,
+        };
+      }
+
       return Response.json({
         success: true,
-        reviews: listRes.rows.map(formatReviewRow),
-        total: listRes.total,
+        reviews: formatted,
+        total: publicTotal,
         page,
-        stats: {
-          ...stats,
-          averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
-          reviewsCount: stats.totalPublished,
-        },
+        stats: responseStats,
       }, { headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" } });
     }
 
@@ -5000,10 +5021,19 @@ export async function handleExtendedWorkerRoutes(
     if (colName === "reviews" && method === "GET") {
       const appIdFilter = url.searchParams.get("appId");
       const stmt = appIdFilter
-        ? env.DB.prepare("SELECT * FROM reviews WHERE LOWER(app_id) = LOWER(?) ORDER BY created_at DESC LIMIT 100").bind(appIdFilter)
-        : env.DB.prepare("SELECT * FROM reviews ORDER BY created_at DESC LIMIT 100");
+        ? env.DB.prepare("SELECT * FROM reviews WHERE LOWER(app_id) = LOWER(?) AND status = 'published' ORDER BY created_at DESC LIMIT 100").bind(appIdFilter)
+        : env.DB.prepare("SELECT * FROM reviews WHERE status = 'published' ORDER BY created_at DESC LIMIT 100");
       const { results } = await stmt.all().catch(() => ({ results: [] }));
-      return Response.json({ success: true, data: results || [] }, { headers });
+      const cleanRows = ((results || []) as any[]).filter(
+        (r) =>
+          !isRoboticMetadataReview(r.comment, {
+            reviewType: r.review_type,
+            aiGenerated: r.ai_generated,
+            isEditorial: r.is_editorial,
+            editorialTitle: r.editorial_title,
+          })
+      );
+      return Response.json({ success: true, data: cleanRows }, { headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" } });
     }
 
     if (method === "GET") {

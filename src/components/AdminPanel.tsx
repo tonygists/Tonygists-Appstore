@@ -774,7 +774,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [reviewsMap, setReviewsMap] = useState<Record<string, Review[]>>(() => {
     try {
       const cached = localStorage.getItem("admin_reviews_cache");
-      return cached ? JSON.parse(cached) : {};
+      if (!cached) return {};
+      const parsed = JSON.parse(cached) || {};
+      const cleaned: Record<string, Review[]> = {};
+      for (const [appKey, list] of Object.entries(parsed)) {
+        if (Array.isArray(list)) {
+          cleaned[appKey] = (list as Review[]).filter(
+            (r) => r && !r.isRoboticLegacy && (!r.status || r.status === "published")
+          );
+        }
+      }
+      return cleaned;
     } catch {
       return {};
     }

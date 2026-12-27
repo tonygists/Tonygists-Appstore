@@ -13,6 +13,7 @@ import {
   generateRatingDistribution,
   generateUniqueDisplayNames,
   isReservedReviewerName,
+  isRoboticMetadataReview,
   normalizeReviewerName,
   sanitizeLanguage,
   sanitizeReviewStatus,
@@ -196,14 +197,21 @@ export function formatReviewRow(row: ReviewDbRow) {
     rawEditorialLower.startsWith("our editorial team takes a closer look");
   const editorialTitle = isSystemEd
     ? isRemovedEditorialDefault
-      ? ""
+      ? "Sample Review"
       : rawEditorialTitle
     : rawEditorialTitle ||
       (isAi
-        ? "AI-Generated Editorial Review"
+        ? "Sample Review"
         : isEd
           ? "Official Store Editorial"
           : "");
+
+  const isRoboticLegacy = isRoboticMetadataReview(row.comment, {
+    reviewType,
+    aiGenerated: isAi,
+    isEditorial: isEd,
+    editorialTitle: row.editorial_title,
+  });
 
   return {
     id: row.id,
@@ -220,6 +228,7 @@ export function formatReviewRow(row: ReviewDbRow) {
     editorialTitle,
     reviewType,
     aiGenerated: isAi,
+    isRoboticLegacy,
     status,
     writingStyle: row.writing_style || "",
     language: row.language || "English",
@@ -429,10 +438,13 @@ async function resolveEditorialDrafts(params: {
         expectedCount: batchSize,
         preferredProvider,
       });
-      if (aiRes?.items?.length > 0) {
-        return { result: aiRes, isExternalAi: true, fallbackNote: "" };
+      const cleanAiItems = (aiRes?.items || []).filter(
+        (item) => item?.comment && !isRoboticMetadataReview(item.comment, { reviewType: "ai_editorial", aiGenerated: 1 })
+      );
+      if (cleanAiItems.length > 0) {
+        return { result: { ...aiRes, items: cleanAiItems }, isExternalAi: true, fallbackNote: "" };
       }
-      fallbackNote = "External AI returned empty output — fell back to built-in editorial generator.";
+      fallbackNote = "External AI returned empty or metadata-style output — used built-in sample generator.";
     } catch (err: any) {
       fallbackNote = `External AI unavailable (${err?.message || "error"}) — used built-in editorial generator.`;
     }
@@ -561,13 +573,13 @@ async function generateAppDraftsChunked(params: {
       const rawLabel = String(settings.aiDisclosureLabel || "").trim();
       const rawLabelLower = rawLabel.toLowerCase();
       const editorialTitle = isExternalAi
-        ? "AI-Generated Editorial Review"
+        ? "Sample Review"
         : rawLabel &&
             !/^ai[- ]generated/i.test(rawLabel) &&
             rawLabelLower !== "system-generated editorial" &&
             !rawLabelLower.startsWith("our editorial team takes a closer look")
           ? rawLabel
-          : "";
+          : "Sample Review";
 
       const row: ReviewDbRow = {
         id: reviewId,
@@ -720,6 +732,103 @@ export async function processBulkReviewJob(
   }
 
   return job;
+}
+
+export async function quarantineRoboticReviews(
+  adapter: AutoReviewStorageAdapter,
+  options?: { appId?: string; dryRun?: boolean }
+): Promise<{
+  scannedCount: number;
+  matchedPublishedCount: number;
+  quarantinedCount: number;
+  alreadyHiddenCount: number;
+  preservedCustomerCount: number;
+  affectedAppIds: string[];
+  quarantinedIds: string[];
+}> {
+  const dryRun = Boolean(options?.dryRun);
+  const scopeAppId = options?.appId ? String(options.appId).trim() : undefined;
+  const pageSize = 200;
+  let page = 1;
+  let scannedCount = 0;
+  let matchedPublishedCount = 0;
+  let quarantinedCount = 0;
+  let alreadyHiddenCount = 0;
+  let preservedCustomerCount = 0;
+  const affectedApps = new Set<string>();
+  const quarantinedIds: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  while (true) {
+    const res = await adapter.listReviews({
+      appId: scopeAppId,
+      page,
+      limit: pageSize,
+      sort: "oldest",
+    });
+    const rows = Array.isArray(res.rows) ? res.rows : [];
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      scannedCount++;
+      const isRobotic = isRoboticMetadataReview(row.comment, {
+        reviewType: row.review_type,
+        aiGenerated: row.ai_generated,
+        isEditorial: row.is_editorial,
+        editorialTitle: row.editorial_title,
+      });
+
+      if (!isRobotic) {
+        if (String(row.review_type || "customer") === "customer" && !row.is_editorial && !row.ai_generated) {
+          preservedCustomerCount++;
+        }
+        continue;
+      }
+
+      const status = String(row.status || "published").toLowerCase();
+      if (status !== "published") {
+        alreadyHiddenCount++;
+        continue;
+      }
+
+      matchedPublishedCount++;
+      affectedApps.add(row.app_id);
+      quarantinedIds.push(row.id);
+
+      if (!dryRun) {
+        const rawTitle = String(row.editorial_title || "").trim().toLowerCase();
+        const clearTitle =
+          !rawTitle ||
+          rawTitle === "system-generated editorial" ||
+          rawTitle.startsWith("our editorial team takes a closer look");
+        await adapter.updateReview(row.id, {
+          status: "draft",
+          ...(clearTitle ? { editorial_title: "Sample Review" } : {}),
+          updated_at: nowIso,
+        });
+        quarantinedCount++;
+      }
+    }
+
+    if (scannedCount >= res.total || rows.length < pageSize) break;
+    page++;
+  }
+
+  if (!dryRun && affectedApps.size > 0) {
+    for (const appId of affectedApps) {
+      await adapter.syncAppAggregates(appId).catch(() => {});
+    }
+  }
+
+  return {
+    scannedCount,
+    matchedPublishedCount,
+    quarantinedCount,
+    alreadyHiddenCount,
+    preservedCustomerCount,
+    affectedAppIds: Array.from(affectedApps),
+    quarantinedIds,
+  };
 }
 
 const NO_STORE_HEADERS = {
@@ -1546,6 +1655,43 @@ export async function handleAutoReviewApiRoute(params: {
     };
   }
 
+  // 8a-2. Quarantine Legacy Robotic / Metadata-Based Reviews: POST /api/admin/reviews/cleanup-robotic
+  if (path === "/api/admin/reviews/cleanup-robotic" && method === "POST") {
+    if (!caller || (!caller.uid && !caller.email)) {
+      return { status: 401, body: { success: false, message: "Authentication required." }, headers: NO_STORE_HEADERS };
+    }
+    if (!canAccessReviewAdmin(caller, "moderate")) {
+      return { status: 403, body: { success: false, message: "Forbidden: reviews.moderate required." }, headers: NO_STORE_HEADERS };
+    }
+    const dryRun = Boolean(body?.dryRun);
+    const scopeAppId = String(body?.appId || "").trim();
+    const result = await quarantineRoboticReviews(adapter, {
+      appId: scopeAppId && scopeAppId.toLowerCase() !== "all" ? scopeAppId : undefined,
+      dryRun,
+    });
+    if (!dryRun && adapter.logAudit && result.quarantinedCount > 0) {
+      await adapter.logAudit({
+        actorId: caller.uid,
+        actorEmail: caller.email,
+        action: "reviews.cleanup_robotic",
+        details: `Moved ${result.quarantinedCount} robotic/metadata review(s) out of public display (to draft) across ${result.affectedAppIds.length} app(s). Preserved ${result.preservedCustomerCount} genuine customer review(s).`,
+      }).catch(() => {});
+    }
+    return {
+      status: 200,
+      body: {
+        success: true,
+        ...result,
+        message: dryRun
+          ? `Found ${result.matchedPublishedCount} published robotic/metadata review(s) across ${result.affectedAppIds.length} app(s) (${result.preservedCustomerCount} genuine customer review(s) untouched).`
+          : result.quarantinedCount > 0
+            ? `Moved ${result.quarantinedCount} robotic/metadata review(s) out of public display into Draft for review across ${result.affectedAppIds.length} app(s). Genuine customer reviews (${result.preservedCustomerCount}) remain untouched.`
+            : `All clean — no published robotic/metadata reviews found (${result.preservedCustomerCount} genuine customer review(s) untouched).`,
+      },
+      headers: NO_STORE_HEADERS,
+    };
+  }
+
   // 8b. Search All Applications in Database: GET /api/admin/reviews/apps?search=...&category=...&limit=...
   if (path === "/api/admin/reviews/apps" && method === "GET") {
     if (!canAccessReviewAdmin(caller, "view")) {
@@ -1731,7 +1877,7 @@ export async function handleAutoReviewApiRoute(params: {
       review_type: resolved.isExternalAi ? "ai_editorial" : "system_editorial",
       ai_generated: resolved.isExternalAi ? 1 : 0,
       editorial_title: (() => {
-        if (resolved.isExternalAi) return "AI-Generated Editorial Review";
+        if (resolved.isExternalAi) return "Sample Review";
         const val = String(settings.aiDisclosureLabel || "").trim();
         const low = val.toLowerCase();
         if (
@@ -1740,7 +1886,7 @@ export async function handleAutoReviewApiRoute(params: {
           low === "system-generated editorial" ||
           low.startsWith("our editorial team takes a closer look")
         ) {
-          return "";
+          return "Sample Review";
         }
         return val;
       })(),

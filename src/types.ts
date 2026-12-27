@@ -378,6 +378,7 @@ export interface Review {
   editorialTitle?: string;
   reviewType?: "customer" | "editorial" | "ai_editorial" | "system_editorial";
   aiGenerated?: boolean;
+  isRoboticLegacy?: boolean;
   status?: "draft" | "pending" | "published" | "rejected";
   writingStyle?: string;
   language?: string;

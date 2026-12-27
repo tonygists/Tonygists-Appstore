@@ -109,6 +109,7 @@ import {
   DEFAULT_AUTO_REVIEW_SETTINGS,
   computeCommentFingerprint,
   isReservedReviewerName,
+  isRoboticMetadataReview,
   normalizeReviewerName,
   sanitizeLanguage,
   sanitizeReviewStatus,
@@ -744,6 +745,59 @@ try {
     }
   } catch (backfillErr) {
     console.warn("[Reviews Backfill Warning]:", backfillErr);
+  }
+
+  // Idempotent startup quarantine: move any legacy published robotic/metadata reviews to draft (never fabricate or overwrite genuine customer reviews)
+  try {
+    const pubRows = localSqliteDb
+      .prepare("SELECT id, app_id, comment, review_type, ai_generated, is_editorial, editorial_title FROM reviews WHERE status = 'published'")
+      .all() as any[];
+    const affectedApps = new Set<string>();
+    const quarantinedIds: string[] = [];
+    const nowCleanup = new Date().toISOString();
+    const quarantineStmt = localSqliteDb.prepare(
+      "UPDATE reviews SET status = 'draft', editorial_title = CASE WHEN LOWER(COALESCE(editorial_title,'')) IN ('system-generated editorial','') OR LOWER(COALESCE(editorial_title,'')) LIKE 'our editorial team takes a closer look%' THEN 'Sample Review' ELSE editorial_title END, updated_at = ? WHERE id = ?"
+    );
+    for (const r of pubRows) {
+      if (
+        isRoboticMetadataReview(r.comment, {
+          reviewType: r.review_type,
+          aiGenerated: r.ai_generated,
+          isEditorial: r.is_editorial,
+          editorialTitle: r.editorial_title,
+        })
+      ) {
+        quarantineStmt.run(nowCleanup, String(r.id));
+        affectedApps.add(String(r.app_id || ""));
+        quarantinedIds.push(String(r.id));
+      }
+    }
+    if (quarantinedIds.length > 0) {
+      const legacyReviewsPath = path.join(process.cwd(), "data", "db_reviews.json");
+      if (fs.existsSync(legacyReviewsPath)) {
+        try {
+          const legacyJson = JSON.parse(fs.readFileSync(legacyReviewsPath, "utf8") || "{}");
+          for (const qid of quarantinedIds) {
+            if (legacyJson[qid]) legacyJson[qid].status = "draft";
+          }
+          fs.writeFileSync(legacyReviewsPath, JSON.stringify(legacyJson, null, 2), "utf8");
+        } catch {}
+      }
+      for (const appId of affectedApps) {
+        if (!appId) continue;
+        const agg = localSqliteDb
+          .prepare("SELECT COUNT(*) AS cnt, ROUND(AVG(rating), 1) AS avg_rating FROM reviews WHERE LOWER(app_id) = LOWER(?) AND status = 'published'")
+          .get(appId) as any;
+        const cnt = Number(agg?.cnt || 0);
+        const avg = cnt > 0 ? Number(agg?.avg_rating || 5.0) : 5.0;
+        localSqliteDb
+          .prepare("UPDATE apps SET reviews_count = ?, average_rating = ? WHERE LOWER(id) = LOWER(?)")
+          .run(cnt, avg, appId);
+      }
+      console.log(`[Reviews Cleanup] Moved ${quarantinedIds.length} legacy robotic/metadata review(s) out of public display (to draft) across ${affectedApps.size} app(s).`);
+    }
+  } catch (cleanupErr) {
+    console.warn("[Reviews Cleanup Warning]:", cleanupErr);
   }
 } catch (e) {
   console.warn("Failed to ensure MFA/review tables in local SQLite:", e);
@@ -7550,6 +7604,24 @@ async function startServer() {
       let results = Object.keys(col).map(id => ({ id, ...col[id] }));
       if (colName === "users") {
         results = results.map(sanitizeUserOutput);
+      } else if (colName === "reviews") {
+        const canSeeAllReviews =
+          auth.ok &&
+          (auth.role === "super_admin" ||
+            auth.role === "admin" ||
+            hasAnyServerPermission(auth.user, ["reviews.moderate", "reviews.reply"]));
+        if (!canSeeAllReviews) {
+          results = results.filter(
+            (r: any) =>
+              (!r.status || String(r.status).toLowerCase() === "published") &&
+              !isRoboticMetadataReview(r.comment, {
+                reviewType: r.reviewType || r.review_type,
+                aiGenerated: r.aiGenerated ?? r.ai_generated,
+                isEditorial: r.isEditorial ?? r.is_editorial,
+                editorialTitle: r.editorialTitle || r.editorial_title,
+              })
+          );
+        }
       }
 
       // Handle simple where queries from client, e.g. /api/db/apps?packageName=xxx
@@ -8862,19 +8934,37 @@ async function startServer() {
         adapter.listReviews({ appId, status: statusFilter, sort: "newest", page, limit }),
         adapter.getAppReviewStats(appId),
       ]);
-      const formatted = listRes.rows.map(formatReviewRow);
+      const formattedAll = listRes.rows.map(formatReviewRow);
+      const isPublicView = statusFilter === "published";
+      const formatted = isPublicView
+        ? formattedAll.filter((r: any) => !r.isRoboticLegacy)
+        : formattedAll;
+      const hiddenCount = isPublicView ? formattedAll.length - formatted.length : 0;
+      const publicTotal = Math.max(0, listRes.total - hiddenCount);
+
+      let responseStats = {
+        ...stats,
+        averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
+        reviewsCount: stats.totalPublished,
+      };
+      if (isPublicView && hiddenCount > 0) {
+        const sum = formatted.reduce((acc: number, r: any) => acc + (Number(r.rating) || 0), 0);
+        const avg = formatted.length > 0 ? Math.round((sum / formatted.length) * 10) / 10 : 5.0;
+        responseStats = {
+          ...responseStats,
+          totalPublished: formatted.length,
+          averageRating: avg,
+          reviewsCount: formatted.length,
+        };
+      }
 
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
       return res.json({
         success: true,
         reviews: formatted,
-        total: listRes.total,
+        total: publicTotal,
         page,
-        stats: {
-          ...stats,
-          averageRating: stats.totalPublished > 0 ? stats.averageRating : 5.0,
-          reviewsCount: stats.totalPublished,
-        },
+        stats: responseStats,
       });
     } catch (e: any) {
       console.warn(`[/api/apps/${req.params.id}/reviews GET error]`, e?.message || e);

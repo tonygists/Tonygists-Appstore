@@ -9,9 +9,10 @@ import {
   normalizeFraudStatus,
   pickFraudReportTimestamp,
 } from "./src/lib/dateFormat";
+import { isRoboticMetadataReview } from "./src/lib/autoReviewConfig";
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 export const REQUIRED_TABLES = [
   "schema_migrations",
@@ -1329,6 +1330,55 @@ export async function ensureD1DatabaseInitialized(
       )
       .run()
       .catch(() => {});
+  } catch {}
+
+  // Quarantine any legacy published robotic/metadata reviews out of public display (move to draft; never fabricate or overwrite genuine customer reviews)
+  try {
+    const pubRes = await db
+      .prepare("SELECT id, app_id, comment, review_type, ai_generated, is_editorial, editorial_title FROM reviews WHERE status = 'published'")
+      .all()
+      .catch(() => ({ results: [] }));
+    const affectedApps = new Set<string>();
+    let quarantined = 0;
+    const nowCleanup = new Date().toISOString();
+    for (const r of (pubRes?.results || []) as any[]) {
+      if (
+        isRoboticMetadataReview(r.comment, {
+          reviewType: r.review_type,
+          aiGenerated: r.ai_generated,
+          isEditorial: r.is_editorial,
+          editorialTitle: r.editorial_title,
+        })
+      ) {
+        await db
+          .prepare(
+            "UPDATE reviews SET status = 'draft', editorial_title = CASE WHEN LOWER(COALESCE(editorial_title,'')) IN ('system-generated editorial','') OR LOWER(COALESCE(editorial_title,'')) LIKE 'our editorial team takes a closer look%' THEN 'Sample Review' ELSE editorial_title END, updated_at = ? WHERE id = ?"
+          )
+          .bind(nowCleanup, String(r.id))
+          .run()
+          .catch(() => {});
+        affectedApps.add(String(r.app_id || ""));
+        quarantined++;
+      }
+    }
+    if (quarantined > 0) {
+      for (const appId of affectedApps) {
+        if (!appId) continue;
+        const agg: any = await db
+          .prepare("SELECT COUNT(*) AS cnt, ROUND(AVG(rating), 1) AS avg_rating FROM reviews WHERE LOWER(app_id) = LOWER(?) AND status = 'published'")
+          .bind(appId)
+          .first()
+          .catch(() => null);
+        const cnt = Number(agg?.cnt || 0);
+        const avg = cnt > 0 ? Number(agg?.avg_rating || 5.0) : 5.0;
+        await db
+          .prepare("UPDATE apps SET reviews_count = ?, average_rating = ? WHERE LOWER(id) = LOWER(?)")
+          .bind(cnt, avg, appId)
+          .run()
+          .catch(() => {});
+      }
+      logs.push(`[D1 Migration] Moved ${quarantined} legacy robotic/metadata review(s) to draft across ${affectedApps.size} app(s).`);
+    }
   } catch {}
 
   // 7. Record applied migration version

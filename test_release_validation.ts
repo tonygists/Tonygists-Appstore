@@ -2869,7 +2869,7 @@ async function runTests() {
   console.log("\n[Test 25] Dynamic Website Popup Management End-to-End Verification:");
   {
     const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
-    assert.equal(SCHEMA_VERSION, 16, "D1 SCHEMA_VERSION must be 16 after adding auto review generator schema");
+    assert.equal(SCHEMA_VERSION, 17, "D1 SCHEMA_VERSION must be 17 after adding robotic review cleanup migration");
     assert(REQUIRED_TABLES.includes("website_popups"), "REQUIRED_TABLES must include website_popups");
 
     // Verify website_popups table exists in realSqlite
@@ -3150,7 +3150,7 @@ async function runTests() {
   console.log("\n[Test 26] Advanced Auto Review Generator & SQL Aggregation Verification:");
   {
     const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
-    assert.equal(SCHEMA_VERSION, 16);
+    assert.equal(SCHEMA_VERSION, 17);
     assert(REQUIRED_TABLES.includes("reviewer_names"), "REQUIRED_TABLES must include reviewer_names");
     assert(REQUIRED_TABLES.includes("review_generation_jobs"), "REQUIRED_TABLES must include review_generation_jobs");
 
@@ -3225,7 +3225,7 @@ async function runTests() {
       avoidComments: [],
     });
     assert(promptText.includes("Focus Note Pro"), "Prompt must include target app name");
-    assert(promptText.includes("18 MB"), "Prompt must include APK size");
+    assert(!promptText.includes("18 MB"), "Prompt must NOT inject raw APK size metadata");
 
     const parsedDrafts = parseAiDraftArray(
       '```json\n[{"rating":4,"comment":"Focus Note Pro lists offline markdown storage and local backups for Android 9.0+."}]\n```',
@@ -3784,6 +3784,208 @@ async function runTests() {
     realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_cat_loc_tracker', 'app_cat_call_blocker')").run();
   }
   console.log("  ✓ App-category scoped bulk delete, delete-by-app isolation, live counts & audit log verified.");
+
+  // ------------------------------------------------------------------
+  // Test 29: Global Removal of Robotic/Metadata Review Write-Ups & Natural Sample Review Engine
+  // ------------------------------------------------------------------
+  console.log("\nTest 29: Robotic/Metadata Review Removal, Cleanup Migration & Natural Sample Generator...");
+  {
+    const { generateLocalEditorialDrafts } = await import("./src/lib/localReviewEngine");
+    const { isRoboticMetadataReview } = await import("./src/lib/autoReviewConfig");
+    const { createWorkerAutoReviewAdapter } = await import("./workerExtraRoutes");
+    const { handleAutoReviewApiRoute, formatReviewRow } = await import("./src/lib/autoReviewService");
+
+    // 1. Verify generator produces short, simple, everyday English with zero robotic/metadata phrases across apps
+    const testApps = [
+      { id: "t29_cb", name: "Tonygists Call Blocker", category: "Communication", description: "Blocks unwanted spam calls and unknown numbers" },
+      { id: "t29_lt", name: "Location Tracker", category: "Utilities", description: "Simple GPS location tracker" },
+      { id: "t29_new", name: "Brand New Helper App", category: "Tools", description: "Everyday utility" },
+    ];
+    const forbiddenRegex = /looking closely at the listing|structured around|developer notes summarize|distribution records list|positions itself as|based on the app listing|marketplace profile|declared apk footprint|metadata review|category note:|package details show|allowlist configuration/i;
+
+    for (const testApp of testApps) {
+      const drafts = generateLocalEditorialDrafts({
+        app: testApp,
+        count: 15,
+        style: "Balanced",
+        language: "English",
+        ratings: [5, 5, 4, 4, 3, 5, 4, 4, 5, 3, 2, 4, 5, 4, 5],
+      });
+      assert.ok(drafts.length >= 12, `Expected rich unique natural drafts for ${testApp.name}, got ${drafts.length}`);
+      const seen = new Set<string>();
+      for (const d of drafts) {
+        assert.equal(forbiddenRegex.test(d.comment), false, `Robotic phrase leaked for ${testApp.name}: ${d.comment}`);
+        assert.equal(isRoboticMetadataReview(d.comment, { reviewType: "system_editorial", aiGenerated: 0 }), false, `Flagged natural sample as robotic: ${d.comment}`);
+        assert.ok(d.comment.length <= 260, `Draft too long/essay-like for ${testApp.name}: ${d.comment}`);
+        assert.equal(seen.has(d.comment), false, `Duplicate generated draft for ${testApp.name}`);
+        seen.add(d.comment);
+      }
+    }
+
+    // 2. Seed old robotic reviews + genuine customer reviews across Call Blocker, Location Tracker & New App
+    const nowIso = new Date().toISOString();
+    const insApp = realSqlite.prepare(
+      "INSERT OR REPLACE INTO apps (id, name, category, developer, reviews_count, average_rating) VALUES (?, ?, ?, ?, ?, ?)"
+    );
+    insApp.run("t29_cb", "Tonygists Call Blocker", "Communication", "Tonygists", 4, 4.5);
+    insApp.run("t29_lt", "Location Tracker", "Utilities", "Tonygists", 3, 4.3);
+    insApp.run("t29_new", "Brand New Helper App", "Tools", "Tonygists", 1, 4.0);
+
+    const insRev = realSqlite.prepare(`
+      INSERT INTO reviews (
+        id, app_id, user_id, user_name, reviewer_name, user_email, rating, comment,
+        helpful_count, is_editorial, editorial_title, review_type, ai_generated, status,
+        writing_style, language, comment_hash, generation_job_id, approved_at, approved_by,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'published', '', 'English', '', '', ?, 'admin', ?, ?)
+    `);
+
+    const roboticSamples: Array<[string, string, string, string, number]> = [
+      ["t29_rob_1", "t29_cb", "Structured around call management and blocking, Tonygists Call Blocker delivers a concise marketplace profile under Tonygists. Package details show listed at version 2.1. [Metadata Review #680]", "system_editorial", 0],
+      ["t29_rob_2", "t29_cb", "Looking closely at the listing metadata, Tonygists Call Blocker positions itself neatly around call filtering.", "ai_editorial", 1],
+      ["t29_rob_3", "t29_cb", "Developer notes summarize the package around advanced spam blocking. [Category Note: Communication and Social]", "system_editorial", 0],
+      ["t29_rob_4", "t29_lt", "Distribution records list Location Tracker under Tonygists as a free APK download at v1.0.", "system_editorial", 0],
+      ["t29_rob_5", "t29_lt", "The application positions itself as a lightweight GPS tool. Based on the app listing information, it targets Android 8.0+.", "system_editorial", 0],
+      ["t29_rob_6", "t29_new", "From the published catalog specifications, Brand New Helper App offers a direct entry point.", "system_editorial", 0],
+    ];
+    for (const [id, appId, comment, rType, aiFlag] of roboticSamples) {
+      insRev.run(id, appId, "system", "Legacy Author", "Legacy Author", "", 4, comment, 1, "System-Generated Editorial", rType, aiFlag, nowIso, nowIso, nowIso);
+    }
+
+    const genuineCbComment = "Very good app. It blocks unwanted spam calls and keeps my phone quiet.";
+    const genuineLtComment = "Nice app, very easy to check locations with my family.";
+    insRev.run("t29_real_cb", "t29_cb", "u_real_1", "Ada O.", "Ada O.", "ada@example.com", 5, genuineCbComment, 0, "", "customer", 0, nowIso, nowIso, nowIso);
+    insRev.run("t29_real_lt", "t29_lt", "u_real_2", "Chidi N.", "Chidi N.", "chidi@example.com", 5, genuineLtComment, 0, "", "customer", 0, nowIso, nowIso, nowIso);
+
+    const adapter29 = createWorkerAutoReviewAdapter({ DB: liveD1 } as any);
+    const adminCaller29 = { uid: "admin_29", email: "admin@tonygists.name.ng", role: "super_admin" };
+    const normalUser29 = { uid: "user_29", email: "reader@example.com", role: "user" };
+
+    // 3. Verify RBAC on cleanup endpoint
+    const unauthCleanup = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/cleanup-robotic",
+      method: "POST",
+      query: {},
+      body: {},
+      caller: null,
+      adapter: adapter29,
+    });
+    assert.equal(unauthCleanup?.status, 401);
+
+    const forbCleanup = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/cleanup-robotic",
+      method: "POST",
+      query: {},
+      body: {},
+      caller: normalUser29,
+      adapter: adapter29,
+    });
+    assert.equal(forbCleanup?.status, 403);
+
+    // 4. Dry-run finds all 6 published robotic reviews without mutating DB
+    const dryRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/cleanup-robotic",
+      method: "POST",
+      query: {},
+      body: { dryRun: true },
+      caller: adminCaller29,
+      adapter: adapter29,
+    });
+    assert.equal(dryRes?.status, 200);
+    assert.equal(dryRes?.body.matchedPublishedCount, 6);
+    assert.equal(dryRes?.body.quarantinedCount, 0);
+    assert.equal(dryRes?.body.preservedCustomerCount, 2);
+
+    // 5. Real cleanup moves all 6 robotic reviews to 'draft' & keeps genuine customer reviews untouched
+    const cleanRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/cleanup-robotic",
+      method: "POST",
+      query: {},
+      body: {},
+      caller: adminCaller29,
+      adapter: adapter29,
+    });
+    assert.equal(cleanRes?.status, 200);
+    assert.equal(cleanRes?.body.quarantinedCount, 6);
+    assert.equal(cleanRes?.body.preservedCustomerCount, 2);
+    assert.equal(cleanRes?.body.affectedAppIds.length, 3);
+
+    for (const [id] of roboticSamples) {
+      const row: any = realSqlite.prepare("SELECT status, editorial_title FROM reviews WHERE id = ?").get(id);
+      assert.equal(row.status, "draft", `Expected robotic review ${id} to be moved to draft`);
+      assert.equal(row.editorial_title, "Sample Review", `Expected legacy boilerplate title cleared on ${id}`);
+    }
+
+    const realCbRow: any = realSqlite.prepare("SELECT status, comment, user_name, rating FROM reviews WHERE id = 't29_real_cb'").get();
+    assert.equal(realCbRow.status, "published");
+    assert.equal(realCbRow.comment, genuineCbComment);
+    assert.equal(realCbRow.user_name, "Ada O.");
+    assert.equal(realCbRow.rating, 5);
+
+    const realLtRow: any = realSqlite.prepare("SELECT status, comment, user_name, rating FROM reviews WHERE id = 't29_real_lt'").get();
+    assert.equal(realLtRow.status, "published");
+    assert.equal(realLtRow.comment, genuineLtComment);
+
+    // 6. Verify app aggregates updated accurately
+    const cbApp: any = realSqlite.prepare("SELECT reviews_count, average_rating FROM apps WHERE id = 't29_cb'").get();
+    assert.equal(cbApp.reviews_count, 1);
+    assert.equal(cbApp.average_rating, 5);
+    const ltApp: any = realSqlite.prepare("SELECT reviews_count, average_rating FROM apps WHERE id = 't29_lt'").get();
+    assert.equal(ltApp.reviews_count, 1);
+    assert.equal(ltApp.average_rating, 5);
+    const newApp: any = realSqlite.prepare("SELECT reviews_count FROM apps WHERE id = 't29_new'").get();
+    assert.equal(newApp.reviews_count, 0);
+
+    // 7. Verify formatReviewRow marks robotic drafts honestly & labels sample reviews as Sample Review
+    const formattedRob = formatReviewRow(realSqlite.prepare("SELECT * FROM reviews WHERE id = 't29_rob_1'").get() as any);
+    assert.equal(formattedRob.isRoboticLegacy, true);
+    assert.equal(formattedRob.editorialTitle, "Sample Review");
+
+    // 8. Verify generated review via API produces clean natural sample draft labeled Sample Review
+    const genRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/generate",
+      method: "POST",
+      query: {},
+      body: { appId: "t29_lt", count: 3, writingStyle: "Short", language: "English" },
+      caller: adminCaller29,
+      adapter: adapter29,
+    });
+    assert.equal(genRes?.status, 200);
+    assert.equal(genRes?.body?.job?.generatedCount, 3);
+    assert.equal((genRes?.body.drafts || []).length, 3);
+    for (const r of genRes?.body.drafts || []) {
+      assert.equal(r.status, "draft");
+      assert.equal(r.editorialTitle, "Sample Review");
+      assert.equal(r.isRoboticLegacy, false);
+      assert.equal(forbiddenRegex.test(r.comment), false, `Generated API draft had robotic phrase: ${r.comment}`);
+    }
+
+    // 9. Verify public Worker GET /api/apps/:id/reviews returns ONLY genuine customer reviews (no drafts, no robotic write-ups)
+    const pubCbRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps/t29_cb/reviews", { method: "GET" }),
+      mfaEnv
+    );
+    assert.equal(pubCbRes.status, 200);
+    const pubCbJson: any = await pubCbRes.json();
+    assert.equal(pubCbJson.reviews.length, 1);
+    assert.equal(pubCbJson.reviews[0].comment, genuineCbComment);
+
+    const pubLtRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps/t29_lt/reviews", { method: "GET" }),
+      mfaEnv
+    );
+    assert.equal(pubLtRes.status, 200);
+    const pubLtJson: any = await pubLtRes.json();
+    assert.equal(pubLtJson.reviews.length, 1);
+    assert.equal(pubLtJson.reviews[0].comment, genuineLtComment);
+
+    // Clean up Test 29 rows
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('t29_cb', 't29_lt', 't29_new')").run();
+    realSqlite.prepare("DELETE FROM reviewer_names WHERE app_id IN ('t29_cb', 't29_lt', 't29_new')").run();
+    realSqlite.prepare("DELETE FROM review_generation_jobs WHERE target_app_ids LIKE '%t29_lt%'").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('t29_cb', 't29_lt', 't29_new')").run();
+  }
+  console.log("  ✓ Global robotic/metadata review cleanup, natural sample generator, RBAC & customer preservation verified.");
 
   realSqlite.close();
 

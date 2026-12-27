@@ -237,6 +237,102 @@ export function isReservedReviewerName(name: string): boolean {
   return false;
 }
 
+export function isRoboticMetadataReview(
+  comment: string | null | undefined,
+  meta?: {
+    reviewType?: string | null;
+    aiGenerated?: boolean | number | null;
+    isEditorial?: boolean | number | null;
+    editorialTitle?: string | null;
+  }
+): boolean {
+  const text = String(comment || "").trim();
+  if (!text) return false;
+  const low = text.toLowerCase();
+
+  // Unmistakable legacy boilerplate phrases emitted by the old metadata engine
+  const strongPatterns: RegExp[] = [
+    /\blooking closely at the listing metadata\b/i,
+    /\bstructured around [^,.]{2,80},\s*.{1,80}\bdelivers a concise marketplace profile\b/i,
+    /\bdeveloper notes summarize the package\b/i,
+    /\bdistribution records list\b/i,
+    /\bpositions itself (?:neatly )?(?:as|around)\b/i,
+    /\bbased (?:strictly )?on (?:the app listing|its listed details)\b/i,
+    /\bfrom the published catalog specifications\b/i,
+    /\bevaluated as a catalog entry\b/i,
+    /\breviewed against available metadata\b/i,
+    /\bfrom a catalog-completeness standpoint\b/i,
+    /\btonygists listing review for\b/i,
+    /\bpackage details show\b/i,
+    /\bcompatibility metadata lists\b/i,
+    /\bdeclared apk footprint\b/i,
+    /\bfor deployment context, the apk specification\b/i,
+    /\boverall editorial takeaway:/i,
+    /\bas a catalog consideration\b/i,
+    /\bdeclared permissions reference\b/i,
+    /\ballowlist configuration is recommended\b/i,
+    /\bcarrier-level call routing rules\b/i,
+    /\bhighlighted listing features include\b/i,
+    /\bone notable stated feature in the listing\b/i,
+    /\bthe catalog description emphasizes\b/i,
+    /\baccording to the published overview\b/i,
+    /\bits listing summary describes it as:/i,
+    /\bprospective users should weigh its listed\b/i,
+    /\bcatalog overview:\s*.{1,120}\bkeeps its scope centered\b/i,
+    /\bfor android visitors comparing\b/i,
+    /\badditional metadata clarity would strengthen this listing\b/i,
+    /\bwithout cluttering the catalog sheet with unrelated claims\b/i,
+    /\bits stated utility stays tightly aligned with\b/i,
+    /\bthe metadata keeps expectations grounded in\b/i,
+    /\bsystem-generated editorial summary from published app metadata\b/i,
+    /\bai-assisted editorial summary based on published app metadata\b/i,
+    /\bour editorial team takes a closer look at this application\b/i,
+    /\b\[metadata review\s*#?\d*\]/i,
+    /\b\[category note:[^\]]+\]/i,
+    /\b\[catalog ref\s*#?\d*\]/i,
+    /\b\[listing check\s*\([^\]]+\)\]/i,
+    /\b\[scope brief:[^\]]+\]/i,
+    /\b\[edition check\s*\([^\]]+\)\]/i,
+    /\b\[distribution profile\s*#?\d*\]/i,
+    /\b\[focus:[^\]]+\]/i,
+  ];
+  if (strongPatterns.some((re) => re.test(text))) {
+    return true;
+  }
+
+  // Secondary check ONLY for generated/editorial records (never falsely flag genuine customer reviews)
+  const isGenerated =
+    Boolean(meta?.aiGenerated) ||
+    meta?.reviewType === "system_editorial" ||
+    meta?.reviewType === "ai_editorial";
+  if (isGenerated) {
+    const editorialSignals = [
+      /\blisting metadata\b/,
+      /\bcatalog entry\b/,
+      /\bcatalog sheet\b/,
+      /\bcatalog shelf\b/,
+      /\bmarketplace profile\b/,
+      /\bpublished listing\b/,
+      /\bspecification sheet highlights\b/,
+      /\bpre-install checks\b/,
+      /\bandroid package\b/,
+      /\breader(?:s)? should verify\b/,
+      /\bprospective readers\b/,
+      /\beditorial check\b/,
+      /\bpractical note:\b/,
+      /\bdeclared permissions\b/,
+      /\bmetadata\b/,
+      /\bapk size of\b/,
+      /\bunder tonygists\b/,
+    ];
+    if (editorialSignals.some((re) => re.test(low))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function buildReviewAiDisclosure(review: {
   aiGenerated?: boolean;
   reviewType?: string;
@@ -251,13 +347,13 @@ export function buildReviewAiDisclosure(review: {
       low === "system-generated editorial" ||
       low.startsWith("our editorial team takes a closer look");
     return {
-      label: isRemovedDefault ? "" : rawTitle,
+      label: isRemovedDefault ? "Sample Review" : rawTitle,
       kind: "system_editorial",
     };
   }
   if (review.aiGenerated || review.reviewType === "ai_editorial") {
     return {
-      label: review.editorialTitle || "AI-Generated Editorial Review",
+      label: review.editorialTitle || "Sample Review",
       kind: "ai_editorial",
     };
   }
@@ -389,14 +485,15 @@ export function generateRatingDistribution(
 
 export function buildEditorialSystemInstruction(): string {
   return [
-    "You are a senior software catalog editor writing honest, transparent, app-specific editorial commentary drafts for Tonygists App Store (an Android APK marketplace).",
-    "CRITICAL INTEGRITY RULES:",
-    "1. NEVER invent personal customer experiences, first-person usage stories ('I installed it', 'I bought this', 'I've been using it for weeks', 'my phone crashed', 'best app I ever tried').",
-    "2. Base every statement strictly on the provided application metadata (name, description, category, developer, version, size, Android requirements, features, permissions).",
-    "3. Write in an objective editorial / catalog-review voice (e.g., 'On paper, this listing stands out for...', 'Designed for...', 'Reviewers should note the declared permissions...', 'According to the app specification...').",
-    "4. Every review draft in the batch MUST be meaningfully distinct in structure, angle, focus area, phrasing, and length.",
-    "5. Respect the requested target rating (1-5): higher ratings highlight stated strengths; mid ratings note balanced pros and considerations; lower ratings highlight honest catalog gaps, missing metadata, heavy permissions, or narrower use cases.",
-    "6. NEVER output markdown code fences or extra prose outside the required JSON structure.",
+    "You write short, simple, natural everyday-English sample review drafts for Tonygists App Store.",
+    "STYLE RULES:",
+    "1. Use simple, everyday, friendly English that sounds natural and human — 1 to 3 short sentences.",
+    "2. Focus only on the app's actual purpose and everyday usefulness (for example, blocking unwanted calls for a call blocker, or tracking location easily for a location tracker). Never invent features the app does not have.",
+    "3. STRICTLY FORBIDDEN: Never write technical jargon, SEO text, marketing fluff, APK file sizes, version numbers, Android API levels, permission lists, developer notes, or metadata summaries.",
+    "4. STRICTLY FORBIDDEN phrases: 'Looking closely at the listing metadata', 'Structured around', 'Developer notes summarize', 'Distribution records list', 'positions itself as', 'Based on the app listing information', 'marketplace profile', 'catalog entry', 'Metadata Review', 'Category Note'.",
+    "5. Make every sample draft in the batch meaningfully different in wording, opening, sentence structure, and length.",
+    "6. Match the assigned star rating (1-5): higher ratings are positive and appreciative; 3-star ratings are balanced; 1-2 star ratings are polite and note a simple improvement area.",
+    "7. Do not output markdown code fences or extra prose outside the required JSON array.",
   ].join("\n");
 }
 
@@ -409,17 +506,16 @@ export function buildEditorialBatchPrompt(params: {
   avoidComments: string[];
 }): string {
   const { app, count, style, language, ratings, avoidComments } = params;
-  const cleanFeatures = (app.keyFeatures || []).filter(Boolean).slice(0, 12);
-  const cleanPermissions = (app.permissions || []).filter(Boolean).slice(0, 12);
-  const desc = (app.fullDescription || app.description || app.shortDescription || "No description supplied.").slice(0, 1600);
+  const cleanFeatures = (app.keyFeatures || []).filter(Boolean).slice(0, 8);
+  const desc = (app.shortDescription || app.description || app.fullDescription || "").slice(0, 500);
 
   const styleGuide: Record<ReviewWritingStyle, string> = {
-    Professional: "Crisp, polished, formal marketplace overview tone (2-4 sentences each).",
-    "Expert Editorial": "Analytical software-critic tone comparing design intent, metadata clarity, and target audience (3-5 sentences each).",
-    Technical: "Focus on APK metadata, version, size, Android compatibility, and declared permissions (2-4 sentences each).",
-    Balanced: "Highlight both stated strengths and practical considerations or limitations (2-4 sentences each).",
-    Short: "Concise 1-2 sentence editorial snapshot.",
-    Detailed: "Comprehensive multi-point editorial note covering purpose, stated features, and compatibility (4-6 sentences each).",
+    Professional: "Clear, polite, everyday English (1-2 short sentences each).",
+    "Expert Editorial": "Simple, thoughtful everyday English highlighting practical usefulness (2-3 short sentences each).",
+    Technical: "Simple, clear note about how smoothly it works and how easy it is to set up — no jargon or APK stats (1-2 short sentences).",
+    Balanced: "Short, friendly everyday English sharing a simple strength and a small practical note (1-2 short sentences).",
+    Short: "Very short 1-sentence natural comment.",
+    Detailed: "Friendly, easy-to-read 2-3 sentence comment in plain everyday English.",
   };
 
   const avoidSnippet = avoidComments
@@ -428,28 +524,20 @@ export function buildEditorialBatchPrompt(params: {
     .join("\n");
 
   return [
-    `Generate EXACTLY ${count} distinct AI editorial review drafts in ${language}.`,
-    `Writing style: ${style} — ${styleGuide[style] || styleGuide.Balanced}`,
+    `Generate EXACTLY ${count} distinct, simple, natural sample review drafts in ${language}.`,
+    `Style: ${style} — ${styleGuide[style] || styleGuide.Balanced}`,
     `Assigned star ratings in order: [${ratings.join(", ")}]`,
     "",
-    "APPLICATION METADATA:",
-    `- Name: ${app.name}`,
-    `- Category: ${app.category || "Utilities and Tools"}`,
-    `- Developer: ${app.developer || "Independent Developer"}`,
-    `- Version: ${app.version || "Not specified"}`,
-    `- APK Size: ${app.apkFileSize || "Not specified"}`,
-    `- Min Android: ${app.minAndroid || "Not specified"}`,
-    `- Target Android: ${app.targetAndroid || "Not specified"}`,
-    `- Pricing: ${app.isFree === false && Number(app.price) > 0 ? `Paid (${app.price})` : "Free"}`,
-    `- Description: ${desc}`,
-    `- Listed Features: ${cleanFeatures.length ? cleanFeatures.join(" | ") : "None listed"}`,
-    `- Declared Permissions: ${cleanPermissions.length ? cleanPermissions.join(", ") : "None declared"}`,
-    app.tags?.length ? `- Tags: ${app.tags.slice(0, 10).join(", ")}` : "",
+    "APP CONTEXT (use only to understand what the app does — do NOT quote or summarize this metadata):",
+    `- App Name: ${app.name}`,
+    `- Category: ${app.category || "Utilities"}`,
+    desc ? `- What it does: ${desc}` : "",
+    cleanFeatures.length ? `- Key capabilities: ${cleanFeatures.join(", ")}` : "",
     avoidSnippet
       ? `\nDO NOT repeat or closely paraphrase these existing comments:\n${avoidSnippet}`
       : "",
     "",
-    `Return a JSON array of exactly ${count} objects, each with keys "rating" (integer 1-5 matching the assigned list) and "comment" (string in ${language}, 1-6 sentences with no first-person invented usage claims).`,
+    `Return a JSON array of exactly ${count} objects, each with keys "rating" (integer 1-5 matching the assigned list) and "comment" (short, simple everyday sentence(s) in ${language}, zero metadata or technical write-up).`,
   ]
     .filter(Boolean)
     .join("\n");

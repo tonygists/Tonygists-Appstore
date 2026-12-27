@@ -300,7 +300,9 @@ export default function ReviewSection({
           {t("Ratings and Reviews", "Ratings and Reviews")}
         </h3>
         <span className="text-xs font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/80 px-3 py-1 rounded-full">
-          {stats.count.toLocaleString()} {t("verified reviews", "verified reviews")}
+          {stats.systemEditorialCount + stats.aiEditorialCount > 0
+            ? `${stats.count.toLocaleString()} ${stats.count === 1 ? t("review", "review") : t("reviews", "reviews")}`
+            : `${stats.count.toLocaleString()} ${t("verified reviews", "verified reviews")}`}
         </span>
       </div>
 
@@ -475,8 +477,9 @@ export default function ReviewSection({
                 {stats.count} published
                 {stats.customerCount > 0 ? ` · ${stats.customerCount} customer` : ""}
                 {stats.officialEditorialCount > 0 ? ` · ${stats.officialEditorialCount} editorial` : ""}
-                {stats.systemEditorialCount > 0 ? ` · ${stats.systemEditorialCount} system editorial` : ""}
-                {stats.aiEditorialCount > 0 ? ` · ${stats.aiEditorialCount} AI editorial` : ""}
+                {stats.systemEditorialCount + stats.aiEditorialCount > 0
+                  ? ` · ${stats.systemEditorialCount + stats.aiEditorialCount} sample`
+                  : ""}
               </p>
             )}
           </div>
@@ -545,13 +548,13 @@ export default function ReviewSection({
                             {authorDisplay}
                           </span>
 
-                          {rev.reviewType === "system_editorial" && !rev.aiGenerated ? null : Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
+                          {rev.reviewType === "system_editorial" || Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
                             <span
-                              className="inline-flex items-center gap-1 bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-violet-200/70 dark:border-violet-800/60"
-                              id={`ai-editorial-badge-${rev.id}`}
+                              className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-indigo-200/70 dark:border-indigo-800/60"
+                              id={`sample-review-badge-${rev.id}`}
                             >
                               <Sparkles className="h-3 w-3" />
-                              {rev.editorialTitle || t("AI-Generated Editorial Review", "AI-Generated Editorial Review")}
+                              {t("Sample Review", "Sample Review")}
                             </span>
                           ) : rev.isEditorial || rev.reviewType === "editorial" ? (
                             <span
@@ -580,15 +583,6 @@ export default function ReviewSection({
                           })}
                         </span>
                       </div>
-
-                      {Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") && (
-                        <p className="text-[10px] text-violet-600/90 dark:text-violet-300/80 font-medium">
-                          {t(
-                            "AI-assisted editorial summary based on published app metadata — not a verified customer purchase review.",
-                            "AI-assisted editorial summary based on published app metadata — not a verified customer purchase review."
-                          )}
-                        </p>
-                      )}
 
                       {/* Stars */}
                       {!isEditing && (

@@ -1,8 +1,9 @@
 /**
- * Built-in Local Editorial Review Content Generation Engine.
- * Pure TypeScript — requires zero API keys, zero paid subscriptions, and zero external network calls.
- * Generates honest, metadata-grounded, system-generated editorial drafts tailored to each app.
- * Never fabricates personal usage claims or pretends to be a verified customer or external AI model.
+ * Built-in Local Sample Review Draft Generator.
+ * Pure TypeScript — zero API keys, zero paid subscriptions, and zero external network calls.
+ * Generates short, simple, everyday-English sample review drafts tailored to each app's purpose.
+ * Strictly avoids technical jargon, metadata summaries, SEO filler, APK stats, and bracket tags.
+ * Generated items remain labeled as sample drafts (never presented as verified customer reviews).
  */
 
 import {
@@ -17,261 +18,672 @@ export interface LocalEditorialDraft {
   comment: string;
 }
 
-interface DomainProfile {
-  label: string;
-  nouns: string[];
-  focusPhrases: string[];
-  considerations: string[];
+interface NaturalDomainPool {
+  key: string;
+  positiveCore: string[];
+  positiveDetail: string[];
+  balancedCore: string[];
+  criticalCore: string[];
 }
 
-const DOMAIN_PROFILES: Array<{ match: RegExp; profile: DomainProfile }> = [
+const NATURAL_DOMAIN_POOLS: Array<{ match: RegExp; pool: NaturalDomainPool }> = [
+  {
+    match: /\b(call blocker|spam call|caller|robocall|block call|phone filter)\b/i,
+    pool: {
+      key: "call_blocker",
+      positiveCore: [
+        "It blocks unwanted calls well.",
+        "It helps stop spam calls quickly.",
+        "No more annoying calls coming through.",
+        "It does a good job blocking unknown calls.",
+        "It keeps unwanted callers away.",
+        "Blocking spam calls is quick and simple.",
+        "It keeps my phone peaceful from unwanted calls.",
+        "Stopping disturbing calls takes only a moment.",
+        "It handles unwanted calls just as expected.",
+        "It gives nice peace of mind from spam calls.",
+        "Easy to block callers that keep calling.",
+        "Keeps random spam calls out of the way.",
+      ],
+      positiveDetail: [
+        "The screen is clear and easy to follow.",
+        "Everything is simple to set up.",
+        "It runs smoothly in the background.",
+        "Works nicely without confusing buttons.",
+        "Very straightforward for everyday phone use.",
+        "It does exactly what I need.",
+        "Simple layout that anyone can understand.",
+        "Adding a number to the block list is fast.",
+        "It feels light and steady on the phone.",
+        "Great for cutting down daily disturbances.",
+      ],
+      balancedCore: [
+        "It blocks most unwanted calls, though a few callers may need manual blocking.",
+        "Good simple call blocker overall, and checking your block list helps.",
+        "Does the main job of blocking spam calls, with room for a few more options.",
+        "Easy to use for basic call blocking, though settings could be expanded.",
+      ],
+      criticalCore: [
+        "The idea is helpful, though the call filtering options could be stronger.",
+        "Easy to open, but call blocking rules feel a bit too basic right now.",
+        "Could be improved with clearer controls for managing unknown callers.",
+        "Works for simple call blocking, though some extra flexibility would help.",
+      ],
+    },
+  },
+  {
+    match: /\b(location tracker|gps|track location|tracker|find phone|locator|map|coordinates)\b/i,
+    pool: {
+      key: "location_tracker",
+      positiveCore: [
+        "It makes location tracking easy.",
+        "Checking locations is quick and simple.",
+        "It handles location updates smoothly.",
+        "Easy to follow and useful for location tracking.",
+        "Finding locations feels clear and direct.",
+        "It keeps location tracking straightforward.",
+        "Very helpful when you need quick location checks.",
+        "Simple way to stay updated on locations.",
+        "Works nicely for everyday location tracking.",
+        "Clean layout that makes checking locations stress-free.",
+      ],
+      positiveDetail: [
+        "The buttons are easy to find.",
+        "No confusing menus to deal with.",
+        "Everything loads clearly and quickly.",
+        "Simple enough for anyone to use.",
+        "It keeps things neat and easy to read.",
+        "Nice and steady for regular checks.",
+        "Straightforward setup from the start.",
+        "Does just what you expect without extra clutter.",
+      ],
+      balancedCore: [
+        "It handles basic location tracking well, though accuracy can depend on phone signal.",
+        "Simple and helpful for checking locations, with room for more details.",
+        "Easy to navigate for location checks, though extra options would be nice.",
+        "Works well enough for quick location tracking on a steady connection.",
+      ],
+      criticalCore: [
+        "Location tracking feels a bit limited right now and could be smoother.",
+        "Simple layout, though location updates could be more consistent.",
+        "Helpful for checking locations, but the controls could be clearer.",
+        "Needs a few more options to feel complete for everyday location tracking.",
+      ],
+    },
+  },
   {
     match: /\b(browser|web view|webview|surf|tabs?|bookmark|search engine)\b/i,
-    profile: {
-      label: "web browsing",
-      nouns: ["browsing workflow", "page navigation", "tab handling", "web access"],
-      focusPhrases: [
-        "everyday web browsing and page navigation",
-        "accessing online pages and managing browsing sessions",
-        "streamlining mobile web navigation inside an Android browser listing",
-        "handling standard browsing tasks and quick link access",
+    pool: {
+      key: "browser",
+      positiveCore: [
+        "It makes browsing the web simple and easy.",
+        "Smooth browser for everyday web pages.",
+        "Nice, clean browser for daily use.",
+        "Web browsing feels fast and lightweight.",
+        "Very handy browser for checking sites quickly.",
+        "Simple and smooth browser for everyday browsing.",
+        "Easy to browse between pages without hassle.",
+        "Everyday browsing feels quick and straightforward.",
       ],
-      considerations: [
-        "privacy controls and ad-blocking specifics should be reviewed in the app permissions before installing",
-        "memory usage across multiple open tabs can vary depending on device specifications",
-        "security-conscious readers may want to review declared network permissions and update cadence",
+      positiveDetail: [
+        "The layout is clean and uncluttered.",
+        "Easy to find your way around.",
+        "Pages stay easy to read on a phone screen.",
+        "Feels neat and quick to open.",
+        "Everything works simply without extra noise.",
+        "Great for quick searches on the go.",
+      ],
+      balancedCore: [
+        "Good for everyday browsing, though heavy websites can feel a little slower.",
+        "Clean and simple browser, with room for a few extra settings.",
+        "Handles basic web browsing well without getting complicated.",
+      ],
+      criticalCore: [
+        "Opens simple pages fine, though browser controls feel a bit basic.",
+        "Clean look, but it could use a few more helpful browsing features.",
+        "Works for light browsing, though speed and options could improve.",
       ],
     },
   },
   {
     match: /\b(qr|barcode|scanner|scan code|qr code)\b/i,
-    profile: {
-      label: "QR and barcode scanning",
-      nouns: ["code scanning", "QR recognition", "link previewing", "camera scan flow"],
-      focusPhrases: [
-        "quick QR code reading and barcode utility workflows",
-        "scanning printed or on-screen QR codes on Android devices",
-        "handling everyday code scanning tasks without heavy setup",
-        "recognizing encoded links and text details via device camera access",
+    pool: {
+      key: "qr_scanner",
+      positiveCore: [
+        "Scanning QR codes is fast and easy.",
+        "It reads QR codes quickly without stress.",
+        "Very handy whenever you need to scan a QR code.",
+        "Makes checking QR codes and links simple.",
+        "Quick and straightforward QR scanner.",
+        "Does a clean job reading printed and screen QR codes.",
+        "Simple QR scanner that gets the job done fast.",
+        "Easy to point and scan QR codes right away.",
       ],
-      considerations: [
-        "camera permission is required for live scanning and should be verified against your privacy expectations",
-        "low-light readability depends on device camera autofocus and lighting conditions",
-        "users should always verify scanned URLs before opening external destinations",
+      positiveDetail: [
+        "Opens straight to what you need.",
+        "No confusing menus in the way.",
+        "Clean screen and quick response.",
+        "Very easy for everyday use.",
+        "Works well when you are in a hurry.",
+        "Neat and lightweight on the phone.",
       ],
-    },
-  },
-  {
-    match: /\b(call blocker|spam call|caller|robocall|block call|phone filter)\b/i,
-    profile: {
-      label: "call management and blocking",
-      nouns: ["call filtering", "number management", "spam defense", "incoming call control"],
-      focusPhrases: [
-        "managing unwanted incoming calls and filtering preferences",
-        "giving Android users structured control over call blocking rules",
-        "reducing call interruptions through dedicated number management",
-        "organizing blocked lists and call screening behavior",
+      balancedCore: [
+        "Scans clear QR codes quickly, though dim lighting can make it slower.",
+        "Simple QR scanner overall, with room for a few extra history options.",
+        "Works well for everyday QR codes without much fuss.",
       ],
-      considerations: [
-        "call-screening utilities naturally request phone/call-log permissions, which merit review prior to setup",
-        "effectiveness can vary by Android version and carrier-level call routing rules",
-        "allowlist configuration is recommended so important contacts are never filtered unintentionally",
+      criticalCore: [
+        "Scans basic QR codes okay, though low-light reading could be better.",
+        "Very simple QR scanner, maybe a bit too basic if you scan often.",
+        "Helpful QR tool, but it could use clearer result actions.",
       ],
     },
   },
   {
-    match: /\b(camera|photo|selfie|lens|shutter|panorama|filter|capture)\b/i,
-    profile: {
-      label: "camera and capture",
-      nouns: ["photo capture", "camera controls", "imaging workflow", "shot framing"],
-      focusPhrases: [
-        "mobile photography and straightforward image capture workflows",
-        "providing dedicated camera controls for Android hardware",
-        "handling photo and media capture without bloated menus",
-        "supporting everyday framing and snapshot tasks",
+    match: /\b(camera|photo|selfie|lens|shutter|panorama|filter|collage|enhancer|reseizer|resizer|picture)\b/i,
+    pool: {
+      key: "camera_photo",
+      positiveCore: [
+        "It makes working with photos quick and easy.",
+        "Very handy for everyday pictures.",
+        "Nice and simple photo tool.",
+        "Easy to get clean results without stress.",
+        "Makes handling pictures much easier on a phone.",
+        "Smooth and straightforward for quick photo tasks.",
+        "Simple controls that feel easy to understand.",
+        "Helpful for keeping pictures looking neat.",
       ],
-      considerations: [
-        "output quality depends heavily on the underlying device camera sensor and Android Camera2 support",
-        "camera, microphone, and media storage permissions should be checked during initial setup",
-        "storage footprint can grow quickly when capturing high-resolution photos or video clips",
+      positiveDetail: [
+        "The screen is clean and simple to follow.",
+        "Everything you need is easy to reach.",
+        "Fast to open when you need it.",
+        "No complicated steps to figure out.",
+        "Feels smooth for everyday use.",
+        "Very beginner-friendly layout.",
+      ],
+      balancedCore: [
+        "Easy to use for everyday photos, though more editing options would be nice.",
+        "Handles basic photo tasks well and stays simple to learn.",
+        "Good handy tool, though results also depend on the photo quality.",
+      ],
+      criticalCore: [
+        "Simple enough to open, though it needs more photo controls.",
+        "Handles the basics okay, but a few more tools would really help.",
+        "Easy layout, yet saving and editing options feel limited.",
       ],
     },
   },
   {
     match: /\b(mail|email|inbox|imap|smtp|webmail|newsletter)\b/i,
-    profile: {
-      label: "email communication",
-      nouns: ["inbox management", "email organization", "message handling", "correspondence flow"],
-      focusPhrases: [
-        "reading, organizing, and managing email messages on mobile",
-        "keeping inbox correspondence accessible in a dedicated Android client",
-        "supporting structured email workflows and message triage",
-        "handling day-to-day mail access from a single interface",
+    pool: {
+      key: "mail",
+      positiveCore: [
+        "Checking and reading emails is very easy.",
+        "It keeps messages neat and easy to follow.",
+        "Simple and clean way to handle email.",
+        "Makes staying on top of messages effortless.",
+        "Very handy for everyday email.",
+        "Reading and sending mail feels straightforward.",
+        "Nice organized inbox without clutter.",
+        "Smooth and simple for daily messages.",
       ],
-      considerations: [
-        "account authentication method and notification sync settings should be reviewed before adding primary addresses",
-        "network reliability and background battery policies can affect push-notification timing",
-        "readers managing multiple accounts should verify supported mail protocols from the developer description",
+      positiveDetail: [
+        "The inbox layout is clear and tidy.",
+        "Easy to find important messages quickly.",
+        "No confusing menus to sort through.",
+        "Everything feels quick and simple to read.",
+        "Clean design that makes daily mail easy.",
+        "Very comfortable to use on a phone.",
+      ],
+      balancedCore: [
+        "Good for reading everyday mail, though extra sorting features would help.",
+        "Clean and simple inbox overall, with room for more settings.",
+        "Handles regular emails nicely without being complicated.",
+      ],
+      criticalCore: [
+        "Basic email works okay, though notification and folder controls could improve.",
+        "Clean screen, but it feels limited for heavy email use.",
+        "Needs a few more account options to be more flexible.",
       ],
     },
   },
   {
     match: /\b(screen record|screen capture|screencast|record screen|video capture)\b/i,
-    profile: {
-      label: "screen recording",
-      nouns: ["screen capture", "recording workflow", "tutorial recording", "display capture"],
-      focusPhrases: [
-        "capturing Android screen activity for walkthroughs, guides, or clips",
-        "handling mobile screen recording without desktop software",
-        "supporting straightforward display capture and saved video output",
-        "providing dedicated recording controls for on-screen demonstrations",
+    pool: {
+      key: "screen_recorder",
+      positiveCore: [
+        "Recording the screen is simple and quick.",
+        "Very handy for capturing clips on the phone.",
+        "Makes screen recording easy to understand.",
+        "Clean and straightforward way to record tutorials.",
+        "Easy to start and stop recordings without hassle.",
+        "Helpful tool for saving what is on your screen.",
       ],
-      considerations: [
-        "recording smooth frame rates can be affected by available RAM and background apps",
-        "internal audio capture behavior varies across Android OS releases",
-        "overlay, microphone, and storage permissions should be carefully reviewed",
+      positiveDetail: [
+        "The controls are easy to spot.",
+        "No confusing setup needed.",
+        "Feels smooth and simple to handle.",
+        "Great for quick everyday recordings.",
+        "Easy enough for beginners to use.",
       ],
-    },
-  },
-  {
-    match: /\b(music|audio|player|mp3|playlist|equalizer|sound|radio|song)\b/i,
-    profile: {
-      label: "audio and music playback",
-      nouns: ["music playback", "audio library handling", "media listening", "track organization"],
-      focusPhrases: [
-        "organizing and playing audio tracks on Android devices",
-        "handling local or supported music playback in a focused media player",
-        "offering structured playlist and track navigation",
-        "supporting everyday audio listening with mobile-friendly controls",
+      balancedCore: [
+        "Works well for short recordings, though quality depends on the phone.",
+        "Simple and easy to use, with room for a few more recording options.",
       ],
-      considerations: [
-        "codec and format coverage should be confirmed against your personal audio library",
-        "background playback stability can depend on Android battery-optimization settings",
-        "storage/media access permissions are expected for indexing local audio files",
+      criticalCore: [
+        "Easy to open, though recording options feel a bit basic.",
+        "Could use smoother controls and better audio options.",
       ],
     },
   },
   {
-    match: /\b(word|pdf|doc|docx|document|office|reader|editor|spreadsheet)\b/i,
-    profile: {
-      label: "document handling and PDF",
-      nouns: ["document viewing", "PDF workflow", "file productivity", "office editing"],
-      focusPhrases: [
-        "opening, reviewing, or working with Word and PDF documents on mobile",
-        "streamlining document productivity tasks from an Android device",
-        "supporting portable file viewing and text/document management",
-        "keeping common office file formats accessible on the go",
+    match: /\b(music|audio|player|mp3|playlist|equalizer|sound|radio|song|stream)\b/i,
+    pool: {
+      key: "audio",
+      positiveCore: [
+        "Listening is smooth and easy.",
+        "Very nice and simple for everyday listening.",
+        "Clear sound and easy controls.",
+        "Makes playing audio quick and relaxing.",
+        "Easy to enjoy without any fuss.",
+        "Simple layout for quick listening.",
+        "Works great while relaxing or working.",
       ],
-      considerations: [
-        "complex layouts or embedded fonts can occasionally render differently on smaller screens",
-        "offline editing vs. cloud-dependent features should be checked in the full listing details",
-        "document storage permissions should be verified before opening sensitive work files",
+      positiveDetail: [
+        "Everything is easy to find on one screen.",
+        "Clean design with simple buttons.",
+        "Feels light and quick to open.",
+        "Very pleasant to use each day.",
+        "No clutter getting in the way.",
       ],
-    },
-  },
-  {
-    match: /\b(currency|converter|exchange rate|forex|money|rate|finance|calculator)\b/i,
-    profile: {
-      label: "currency conversion",
-      nouns: ["currency conversion", "exchange-rate lookup", "multi-currency math", "travel calculations"],
-      focusPhrases: [
-        "comparing values across multiple currencies quickly on Android",
-        "supporting travel budgeting, pricing checks, and exchange calculations",
-        "simplifying multi-currency lookups inside a dedicated utility",
-        "providing quick conversion reference for international transactions",
+      balancedCore: [
+        "Good simple listening app, though a few extra sound options would be nice.",
+        "Easy to play and enjoy, with room for more controls.",
       ],
-      considerations: [
-        "exchange-rate freshness and offline fallback depend on the data feed specified by the developer",
-        "rates shown in converter utilities are typically informational rather than final bank settlement quotes",
-        "network permission is normally used only for refreshing rate tables",
+      criticalCore: [
+        "Simple to open, though playback options feel a bit limited.",
+        "Could be better with more control over sound and playlists.",
       ],
     },
   },
   {
-    match: /\b(note|notes|keep|memo|todo|to-do|checklist|reminder|journal)\b/i,
-    profile: {
-      label: "notes and personal organization",
-      nouns: ["note-taking", "task organization", "quick capture", "reference notes"],
-      focusPhrases: [
-        "capturing quick notes, lists, and everyday reminders on mobile",
-        "keeping personal thoughts and short checklists neatly organized",
-        "offering lightweight note management for Android users",
-        "supporting structured reference storage and quick text retrieval",
+    match: /\b(currency|exchange rate|forex|multi-currency)\b/i,
+    pool: {
+      key: "currency",
+      positiveCore: [
+        "Makes currency conversion quick and easy.",
+        "Very helpful for checking currency rates on the go.",
+        "Simple way to compare currencies anytime.",
+        "Checking currency values is fast and clear.",
+        "Easy currency converter for travel and daily checks.",
+        "Clean layout for comparing different currencies.",
+        "Helpful currency tool that saves time.",
+        "Makes converting currencies effortless on the phone.",
       ],
-      considerations: [
-        "backup and export options should be verified if storing important long-term notes",
-        "offline availability and sync behavior depend on the account features listed by the developer",
-        "check whether password or biometric locks are included for sensitive entries",
+      positiveDetail: [
+        "Numbers are clear and easy to read.",
+        "Fast to open when you need a quick answer.",
+        "No messy screens or confusing options.",
+        "Very handy for everyday checks.",
+        "Everything feels neat and direct.",
+      ],
+      balancedCore: [
+        "Helpful currency converter overall, though extra currency options would be nice.",
+        "Works well for quick everyday currency checks.",
+        "Easy to read and helpful for basic currency comparisons.",
+      ],
+      criticalCore: [
+        "Simple currency screen, though extra features would make it more useful.",
+        "Covers basic currency checks okay, but feels a bit plain right now.",
       ],
     },
   },
   {
-    match: /\b(game|arcade|puzzle|racing|action|adventure|casual|entertainment)\b/i,
-    profile: {
-      label: "mobile entertainment",
-      nouns: ["casual entertainment", "mobile play", "interactive listing", "app experience"],
-      focusPhrases: [
-        "delivering accessible entertainment directly on Android hardware",
-        "fitting into the mobile entertainment catalog with straightforward setup",
-        "offering lightweight leisure utility for everyday phone sessions",
+    match: /\b(word|pdf|doc|docx|document|office|reader|editor|spreadsheet|converter|file)\b/i,
+    pool: {
+      key: "docs",
+      positiveCore: [
+        "It makes handling documents quick and easy.",
+        "Very handy for opening files on the phone.",
+        "Simple way to manage Word and PDF files.",
+        "Makes working with files much less stressful.",
+        "Clean and easy to use for everyday documents.",
+        "Helpful tool for checking files on the go.",
+        "Straightforward and neat for daily file work.",
       ],
-      considerations: [
-        "device storage and GPU headroom can influence smoothness on older handsets",
-        "check offline support and any declared in-app permissions before installation",
-        "detailed patch notes help readers track content updates over time",
+      positiveDetail: [
+        "Files open clearly without clutter.",
+        "The screen is neat and easy to follow.",
+        "Very practical for quick work or study.",
+        "No confusing steps to deal with.",
+        "Smooth and simple on a phone screen.",
+      ],
+      balancedCore: [
+        "Good for everyday files, though very large documents may need extra care.",
+        "Simple document helper overall, with room for more tools.",
+        "Handles common tasks nicely without feeling heavy.",
+      ],
+      criticalCore: [
+        "Opens basic files okay, though more editing options would help.",
+        "Simple look, but it feels limited for complex documents.",
+      ],
+    },
+  },
+  {
+    match: /\b(money|finance|budget|calculator|smes|business)\b/i,
+    pool: {
+      key: "finance",
+      positiveCore: [
+        "Quick and easy to use for daily checks.",
+        "Makes simple calculations much faster.",
+        "Very helpful and clear to read.",
+        "Clean layout that saves time.",
+        "Simple tool that does the job smoothly.",
+        "Easy to understand even on the first try.",
+      ],
+      positiveDetail: [
+        "Numbers are clear and easy to read.",
+        "Fast to open when you need a quick answer.",
+        "No messy screens or confusing options.",
+        "Very handy for everyday tasks.",
+        "Everything feels neat and direct.",
+      ],
+      balancedCore: [
+        "Helpful and simple overall, though a few more options would make it even better.",
+        "Works well for quick everyday checks.",
+      ],
+      criticalCore: [
+        "Simple to read, though extra features would make it more useful.",
+        "Covers the basics okay, but feels a bit plain right now.",
+      ],
+    },
+  },
+  {
+    match: /\b(calendar|schedule|planner|event|reminder|note|notes|keep|memo|todo|to-do|checklist|church)\b/i,
+    pool: {
+      key: "organizer",
+      positiveCore: [
+        "It helps keep things organized easily.",
+        "Simple and helpful for daily planning.",
+        "Makes keeping track of everything effortless.",
+        "Very handy for staying on top of the day.",
+        "Clean layout that makes planning stress-free.",
+        "Easy to add and check entries anytime.",
+      ],
+      positiveDetail: [
+        "Everything is easy to see at a glance.",
+        "Simple buttons and neat layout.",
+        "Very comfortable for daily use.",
+        "Saves time without feeling complicated.",
+        "Feels tidy and easy to follow.",
+      ],
+      balancedCore: [
+        "Good simple organizer, though a few extra reminder options would help.",
+        "Easy to use for daily basics without extra clutter.",
+      ],
+      criticalCore: [
+        "Clean design, though planning options feel a bit basic right now.",
+        "Needs a few more reminder choices to feel complete.",
+      ],
+    },
+  },
+  {
+    match: /\b(bible|scripture|devotional|quiz|kids|abc|learning|education|typing|multiplication|math)\b/i,
+    pool: {
+      key: "education",
+      positiveCore: [
+        "Easy to read and simple to follow.",
+        "Very helpful for daily reading and learning.",
+        "Clean layout that makes learning enjoyable.",
+        "Simple and beginner-friendly throughout.",
+        "Nice and clear for everyday study.",
+        "Everything is well-arranged and easy to understand.",
+      ],
+      positiveDetail: [
+        "Great for quick daily sessions.",
+        "No distractions getting in the way.",
+        "Easy for both beginners and regular users.",
+        "Neat design that reads nicely on a phone.",
+        "Very comfortable to spend time with.",
+      ],
+      balancedCore: [
+        "Nice and simple to read, though more topics or options would be great.",
+        "Easy to learn from, with room for more content over time.",
+      ],
+      criticalCore: [
+        "Simple layout, though it could use more content and practice options.",
+        "Helpful start, but feels a bit limited right now.",
+      ],
+    },
+  },
+  {
+    match: /\b(game|chess|whot|puzzle|memory|arcade|racing|play)\b/i,
+    pool: {
+      key: "game",
+      positiveCore: [
+        "Fun and easy to pick up anytime.",
+        "Simple game that passes the time nicely.",
+        "Smooth to play and easy to understand.",
+        "Really enjoyable for quick breaks.",
+        "Clean design that makes playing relaxing.",
+        "Easy controls and fun rounds.",
+      ],
+      positiveDetail: [
+        "Quick to open whenever you want a short game.",
+        "Nothing confusing to learn at the start.",
+        "Runs smoothly on the phone.",
+        "Great little game to have around.",
+        "Simple and cheerful layout.",
+      ],
+      balancedCore: [
+        "Fun for short breaks, though more levels or modes would make it better.",
+        "Simple and enjoyable game overall.",
+      ],
+      criticalCore: [
+        "Easy to start, though it could use more variety to stay fun longer.",
+        "Feels a bit basic right now and could use extra levels.",
+      ],
+    },
+  },
+  {
+    match: /\b(social|video call|chat|message|friend|community)\b/i,
+    pool: {
+      key: "social",
+      positiveCore: [
+        "Simple way to stay in touch.",
+        "Easy to use and smooth to navigate.",
+        "Clean screen for connecting with people.",
+        "Very handy for everyday communication.",
+        "Makes keeping in touch simple and quick.",
+        "Friendly layout that feels easy to learn.",
+      ],
+      positiveDetail: [
+        "Buttons are clear and easy to tap.",
+        "No clutter getting in the way.",
+        "Feels quick and straightforward.",
+        "Comfortable for everyday phone use.",
+      ],
+      balancedCore: [
+        "Easy to use for staying in touch, though more options would be helpful.",
+        "Simple and friendly overall, depending on connection quality.",
+      ],
+      criticalCore: [
+        "Simple layout, though messaging and call options could be improved.",
+        "Needs a few more features to feel more complete.",
+      ],
+    },
+  },
+  {
+    match: /\b(2fa|authenticator|security|password|otp|lock|verify)\b/i,
+    pool: {
+      key: "security",
+      positiveCore: [
+        "Simple and easy to use for extra security.",
+        "Very handy for quick verification codes.",
+        "Clean layout that makes security effortless.",
+        "Makes checking codes fast and stress-free.",
+        "Straightforward and reliable for everyday safety.",
+      ],
+      positiveDetail: [
+        "Codes are large and easy to read.",
+        "Quick to open when signing in.",
+        "No confusing menus in the way.",
+        "Nice and neat for daily use.",
+      ],
+      balancedCore: [
+        "Clean and simple for basic security, though backup options would be nice.",
+        "Easy to read and fast to open for everyday checks.",
+      ],
+      criticalCore: [
+        "Simple interface, though more account safety options would help.",
+        "Works for basics, but could use clearer backup features.",
       ],
     },
   },
 ];
 
-function detectDomainProfile(app: AppMetadataForPrompt): DomainProfile {
+const GENERIC_POOL: NaturalDomainPool = {
+  key: "general",
+  positiveCore: [
+    "Very useful and easy to use.",
+    "It does exactly what it is meant to do.",
+    "Simple, clean, and works well.",
+    "Nice and straightforward for everyday use.",
+    "Easy to open and easy to follow.",
+    "Runs smoothly and feels neat.",
+    "Very handy app to have on the phone.",
+    "Clear screen and simple controls.",
+    "Helpful tool without any extra fuss.",
+    "Works just as expected.",
+    "Simple design that gets the job done.",
+    "Easy to learn from the very first try.",
+  ],
+  positiveDetail: [
+    "The layout is clean and tidy.",
+    "Everything is easy to find.",
+    "No confusing steps at all.",
+    "Feels light and quick to open.",
+    "Very friendly for everyday use.",
+    "Nice and simple without clutter.",
+    "Smooth and steady performance.",
+    "Straightforward and easy to understand.",
+  ],
+  balancedCore: [
+    "Simple and helpful overall, though a few extra options would make it even better.",
+    "Works well for basic everyday tasks without getting complicated.",
+    "Nice clean layout, with room for a few more helpful features.",
+    "Does the main job nicely and is easy to understand.",
+  ],
+  criticalCore: [
+    "Easy to open, though it could use a few more helpful features.",
+    "Simple idea, but some controls feel a bit basic right now.",
+    "Works for light use, though improvements would make it smoother.",
+    "Clean screen, but a few more options would really help.",
+  ],
+};
+
+const POSITIVE_OPENERS = [
+  "Very good app.",
+  "Nice app.",
+  "Great app.",
+  "Really helpful app.",
+  "Works well.",
+  "Simple and nice app.",
+  "Good and easy app.",
+  "Very handy app.",
+  "Clean and simple.",
+  "Love how simple this is.",
+  "Solid everyday app.",
+  "Smooth and easy.",
+  "Super easy to use.",
+  "Nice and simple.",
+  "Helpful and clear.",
+  "Works smoothly.",
+];
+
+const POSITIVE_CLOSERS = [
+  "Easy to use.",
+  "Recommended.",
+  "Happy to have it.",
+  "Does the job well.",
+  "Simple and clean.",
+  "Very convenient.",
+  "Good choice for daily use.",
+  "No stress at all.",
+  "Works nicely.",
+  "Worth keeping around.",
+];
+
+const BALANCED_OPENERS = [
+  "Pretty good app.",
+  "Decent app.",
+  "Helpful app overall.",
+  "Fairly good.",
+  "Not bad at all.",
+  "Simple enough.",
+  "Good start.",
+  "Works okay.",
+];
+
+const BALANCED_CLOSERS = [
+  "Still useful for daily tasks.",
+  "Easy to learn right away.",
+  "Worth trying out.",
+  "Good for quick everyday use.",
+  "Simple and lightweight.",
+  "Helpful to keep on the phone.",
+];
+
+const CRITICAL_OPENERS = [
+  "Needs a bit of work.",
+  "Could be better.",
+  "Okay for basics.",
+  "A little limited.",
+  "Has potential.",
+  "Simple start.",
+];
+
+const CRITICAL_CLOSERS = [
+  "Hoping future updates add more.",
+  "Good idea overall though.",
+  "Easy to open at least.",
+  "Would be much better with a few tweaks.",
+  "Simple layout helps a little.",
+];
+
+// Simple everyday prefixes for non-English options (no robotic "Editorial check:" jargon)
+const LANGUAGE_NOTES: Record<string, string> = {
+  French: "Simple et pratique.",
+  Spanish: "Sencilla y útil.",
+  Portuguese: "Simples e útil.",
+  German: "Einfach und praktisch.",
+  Arabic: "تطبيق بسيط ومفيد.",
+  Hindi: "आसान और उपयोगी ऐप।",
+  Swahili: "Rahisi na inafaa.",
+  Yoruba: "Ó rọrùn, ó sì wúlò.",
+  Hausa: "Mai sauƙi kuma yana da amfani.",
+  Igbo: "Ọ dị mfe ma baa uru.",
+  "Pidgin English": "Simple app wey dey work well.",
+};
+
+function detectNaturalPool(app: AppMetadataForPrompt): NaturalDomainPool {
   const haystack = [
     app.name,
     app.category,
     app.shortDescription,
     app.description,
-    app.fullDescription,
     ...(app.keyFeatures || []),
     ...(app.tags || []),
   ]
     .filter(Boolean)
     .join(" ");
 
-  for (const entry of DOMAIN_PROFILES) {
+  for (const entry of NATURAL_DOMAIN_POOLS) {
     if (entry.match.test(haystack)) {
-      return entry.profile;
+      return entry.pool;
     }
   }
-
-  const catLabel = (app.category || "Android utility").toLowerCase();
-  return {
-    label: catLabel,
-    nouns: [`${catLabel} workflow`, "catalog listing", "Android package", "feature set"],
-    focusPhrases: [
-      `serving users browsing the ${app.category || "Android"} category`,
-      "delivering focused functionality directly from its published listing",
-      "providing a straightforward option for Android users comparing catalog tools",
-      "organizing core utility around a clear mobile-first scope",
-    ],
-    considerations: [
-      "reviewing the full description and declared permissions helps confirm fit before installing",
-      "compatible Android version and available storage space should be checked on older devices",
-      "regular release notes make it easier to evaluate ongoing maintenance",
-    ],
-  };
-}
-
-function cleanSnippet(raw: string | undefined, maxLen = 110): string {
-  if (!raw) return "";
-  const cleaned = String(raw)
-    .replace(/\s+/g, " ")
-    .replace(/["`<>]/g, "")
-    .trim();
-  if (!cleaned) return "";
-  if (cleaned.length <= maxLen) return cleaned.replace(/[.!?]+$/, "");
-  const cut = cleaned.slice(0, maxLen);
-  const lastSpace = cut.lastIndexOf(" ");
-  return (lastSpace > 40 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\s.!?]+$/, "");
+  return GENERIC_POOL;
 }
 
 function createRng(seed: number): () => number {
@@ -287,269 +699,111 @@ function pick<T>(arr: T[], rand: () => number, offset = 0): T {
   return arr[idx];
 }
 
-function buildMetadataFacts(app: AppMetadataForPrompt): string[] {
-  const facts: string[] = [];
-  if (app.version && app.version.trim()) {
-    facts.push(`listed at version ${app.version.trim()}`);
-  }
-  if (app.apkFileSize && app.apkFileSize.trim()) {
-    facts.push(`with a declared APK footprint of ${app.apkFileSize.trim()}`);
-  }
-  if (app.minAndroid && app.minAndroid.trim()) {
-    facts.push(`requiring ${app.minAndroid.trim()}`);
-  }
-  if (app.targetAndroid && app.targetAndroid.trim()) {
-    facts.push(`targeting ${app.targetAndroid.trim()}`);
-  }
-  if (app.developer && app.developer.trim()) {
-    facts.push(`published by ${app.developer.trim()}`);
-  }
-  if (app.isFree === false && Number(app.price) > 0) {
-    facts.push(`listed as a paid title (${app.price})`);
-  } else {
-    facts.push("listed as free to download");
-  }
-  return facts;
-}
-
-const LANGUAGE_FRAMES: Record<
-  string,
-  { prefix: string; summaryJoin: string; notePrefix: string }
-> = {
-  English: { prefix: "", summaryJoin: "Additionally,", notePrefix: "Practical note:" },
-  "Pidgin English": {
-    prefix: "Editorial check:",
-    summaryJoin: "For extra details,",
-    notePrefix: "One thing to check:",
-  },
-  French: {
-    prefix: "Note éditoriale :",
-    summaryJoin: "De plus,",
-    notePrefix: "À noter :",
-  },
-  Spanish: {
-    prefix: "Nota editorial:",
-    summaryJoin: "Además,",
-    notePrefix: "Punto práctico:",
-  },
-  Portuguese: {
-    prefix: "Nota editorial:",
-    summaryJoin: "Além disso,",
-    notePrefix: "Ponto prático:",
-  },
-  German: {
-    prefix: "Redaktionsnotiz:",
-    summaryJoin: "Darüber hinaus",
-    notePrefix: "Hinweis:",
-  },
-  Arabic: {
-    prefix: "ملاحظة تحريرية:",
-    summaryJoin: "إضافة إلى ذلك،",
-    notePrefix: "ملاحظة عملية:",
-  },
-  Hindi: {
-    prefix: "संपादकीय टिप्पणी:",
-    summaryJoin: "इसके अलावा,",
-    notePrefix: "ध्यान दें:",
-  },
-  Swahili: {
-    prefix: "Dokezo la uhariri:",
-    summaryJoin: "Zaidi ya hayo,",
-    notePrefix: "Kuzingatia:",
-  },
-  Yoruba: {
-    prefix: "Àkíyèsí olóòtú:",
-    summaryJoin: "Pẹ̀lú èyí,",
-    notePrefix: "Àkíyèsí pàtàkì:",
-  },
-  Hausa: {
-    prefix: "Bayanin edita:",
-    summaryJoin: "Bugu da ƙari,",
-    notePrefix: "Abin lura:",
-  },
-  Igbo: {
-    prefix: "Nkọwa editọ:",
-    summaryJoin: "Ọzọkwa,",
-    notePrefix: "Ihe a ga-eleba anya:",
-  },
-};
-
-function composeSingleDraft(params: {
+function composeNaturalSample(params: {
   app: AppMetadataForPrompt;
-  domain: DomainProfile;
+  pool: NaturalDomainPool;
   style: ReviewWritingStyle;
   language: string;
   rating: number;
   variantIndex: number;
   rand: () => number;
 }): string {
-  const { app, domain, style, language, rating, variantIndex, rand } = params;
-  const appName = app.name || "This application";
-  const category = app.category || "Android Applications";
-  const developer = app.developer || "Tonygists Media and Tech Hub";
-  const version = app.version ? `v${String(app.version).replace(/^v/i, "")}` : "its current listed build";
-  const size = app.apkFileSize || "";
-  const minAndroid = app.minAndroid || "Android 8.0+";
-  const targetAndroid = app.targetAndroid || "";
-  const priceLabel = app.isFree === false && Number(app.price) > 0 ? `a paid listing (${app.price})` : "a free APK download";
+  const { app, pool, style, language, rating, variantIndex, rand } = params;
+  const rawName = String(app.name || "").trim();
+  const appName = rawName && rawName.length <= 42 ? rawName : "";
 
-  const descSnippet = cleanSnippet(app.shortDescription || app.description || app.fullDescription, 120);
-  const features = (app.keyFeatures || []).map((f) => cleanSnippet(f, 80)).filter(Boolean);
-  const permissions = (app.permissions || []).map((p) => cleanSnippet(p, 48)).filter(Boolean);
-  const facts = buildMetadataFacts(app);
-  const noun = pick(domain.nouns, rand, variantIndex);
-  const focus = pick(domain.focusPhrases, rand, variantIndex * 3);
-  const consideration = pick(domain.considerations, rand, variantIndex * 5);
-  const frame = LANGUAGE_FRAMES[language] || LANGUAGE_FRAMES.English;
+  let text = "";
 
-  // Opening sentence pool tailored to rating band
-  const positiveOpeners = [
-    `${appName} presents a clear, focused ${category.toLowerCase()} listing built for ${focus}.`,
-    `From the published catalog specifications, ${appName} stands out as a practical option for ${noun}.`,
-    `Catalog overview: ${appName} keeps its scope centered on ${focus} within ${category}.`,
-    `Looking closely at the listing metadata, ${appName} positions itself neatly around ${noun}.`,
-    `In the ${category} section, ${appName} reads as a well-scoped Android package aimed at ${focus}.`,
-    `Based strictly on its listed details, ${appName} offers a direct entry point for ${noun}.`,
-    `Evaluated as a catalog entry, ${appName} outlines a focused ${domain.label} proposition.`,
-    `Tonygists listing review for ${appName}: the specification sheet highlights ${focus}.`,
-    `For Android visitors comparing ${category.toLowerCase()} packages, ${appName} clearly frames its role around ${noun}.`,
-    `Structured around ${domain.label}, ${appName} delivers a concise marketplace profile under ${developer}.`,
-  ];
+  if (rating >= 4) {
+    const opener = pick(POSITIVE_OPENERS, rand, variantIndex);
+    const core = pick(pool.positiveCore, rand, variantIndex * 3);
+    const detail = pick(pool.positiveDetail, rand, variantIndex * 5);
+    const closer = pick(POSITIVE_CLOSERS, rand, variantIndex * 7);
 
-  const balancedOpeners = [
-    `${appName} covers core expectations for ${noun}, though prospective readers should review its full listing details.`,
-    `As a ${category.toLowerCase()} entry, ${appName} targets ${focus} with a modest, defined feature outline.`,
-    `Reviewed against available metadata, ${appName} provides a straightforward ${domain.label} listing with a few items worth verifying.`,
-    `For ${noun}, ${appName} outlines a serviceable scope in the ${category} catalog.`,
-    `An objective look at ${appName} shows clear intent around ${focus}, paired with standard pre-install checks.`,
-    `In the ${category} shelf, ${appName} delivers baseline ${domain.label} details alongside practical considerations.`,
-  ];
-
-  const criticalOpeners = [
-    `Reviewing the published details for ${appName}, the listing outlines ${domain.label} but leaves room for clearer documentation.`,
-    `${appName} enters the ${category} category targeting ${noun}, yet readers may look for deeper feature breakdowns before installing.`,
-    `From a catalog-completeness standpoint, ${appName} covers the basics of ${domain.label} while benefiting from more detailed specifications.`,
-    `An editorial check of ${appName} notes that while ${focus} is stated, additional metadata clarity would strengthen this listing.`,
-  ];
-
-  const opener =
-    rating >= 4
-      ? pick(positiveOpeners, rand, variantIndex)
-      : rating === 3
-        ? pick(balancedOpeners, rand, variantIndex)
-        : pick(criticalOpeners, rand, variantIndex);
-
-  const midSentences: string[] = [];
-
-  if (descSnippet && descSnippet.toLowerCase() !== appName.toLowerCase()) {
-    const descLead = pick(
-      [
-        `Its listing summary describes it as: ${descSnippet}.`,
-        `The catalog description emphasizes ${descSnippet.charAt(0).toLowerCase() + descSnippet.slice(1)}.`,
-        `According to the published overview, the focus is on ${descSnippet.charAt(0).toLowerCase() + descSnippet.slice(1)}.`,
-        `Developer notes summarize the package around ${descSnippet.charAt(0).toLowerCase() + descSnippet.slice(1)}.`,
-      ],
-      rand,
-      variantIndex
-    );
-    midSentences.push(descLead);
-  }
-
-  if (features.length > 0) {
-    const featA = pick(features, rand, variantIndex);
-    const featB = features.length > 1 ? pick(features, rand, variantIndex + 1) : "";
-    const featLine =
-      featB && featB !== featA
-        ? `Highlighted listing features include ${featA} and ${featB}.`
-        : `One notable stated feature in the listing is ${featA}.`;
-    midSentences.push(featLine);
-  } else {
-    midSentences.push(
-      pick(
+    if (style === "Short") {
+      const patterns = [
+        `${opener} ${core}`,
+        `${core} ${closer}`,
+        appName ? `${appName}: ${core}` : `${opener} ${core}`,
+        appName ? `${appName} is great. ${core}` : `${core}`,
+        `${core} ${detail}`,
+      ];
+      text = pick(patterns, rand, variantIndex);
+    } else if (style === "Detailed" || style === "Expert Editorial") {
+      const patterns = [
+        `${opener} ${core} ${detail} ${closer}`,
+        appName ? `${appName} is easy to use. ${core} ${detail}` : `${opener} ${core} ${detail}`,
+        `${core} ${detail} ${closer}`,
+        `${opener} ${detail} ${core}`,
+      ];
+      text = pick(patterns, rand, variantIndex);
+    } else {
+      // Professional, Balanced, Technical — short, friendly everyday English (1–3 sentences)
+      const patterns = [
+        `${opener} ${core}`,
+        `${opener} ${core} ${detail}`,
+        `${core} ${detail}`,
+        `${core} ${closer}`,
+        appName ? `${appName} works well. ${core}` : `${opener} ${core}`,
+        `${detail} ${core}`,
+      ];
+      text = pick(patterns, rand, variantIndex);
+    }
+  } else if (rating === 3) {
+    const opener = pick(BALANCED_OPENERS, rand, variantIndex);
+    const core = pick(pool.balancedCore, rand, variantIndex * 3);
+    const detail = pick(pool.positiveDetail, rand, variantIndex * 5);
+    const closer = pick(BALANCED_CLOSERS, rand, variantIndex * 7);
+    if (style === "Short") {
+      const patterns = [
+        `${opener} ${core}`,
+        `${core} ${closer}`,
+        appName ? `${appName}: ${core}` : `${core}`,
+        `${core}`,
+      ];
+      text = pick(patterns, rand, variantIndex);
+    } else if (style === "Detailed" || style === "Expert Editorial") {
+      text = pick(
         [
-          `The package centers directly on ${noun} without cluttering the catalog sheet with unrelated claims.`,
-          `Its stated utility stays tightly aligned with the ${category} category and ${domain.label}.`,
-          `Core emphasis remains on ${domain.label} workflows suited for everyday Android hardware.`,
-          `The metadata keeps expectations grounded in ${focus}.`,
+          `${opener} ${core} ${detail}`,
+          `${opener} ${core} ${closer}`,
+          `${core} ${detail} ${closer}`,
         ],
         rand,
-        variantIndex * 2
-      )
-    );
-  }
-
-  const techFacts = pick(
-    [
-      `Technically, the listing cites ${version}${size ? ` (${size})` : ""} with support starting from ${minAndroid}${targetAndroid ? ` and targeting ${targetAndroid}` : ""}.`,
-      `Package details show ${facts.slice(0, 3).join(", ")}.`,
-      `Compatibility metadata lists ${minAndroid}${size ? ` and an APK size of ${size}` : ""}, published as ${priceLabel}.`,
-      `Distribution records list ${appName} under ${developer} as ${priceLabel} at ${version}.`,
-      `For deployment context, the APK specification notes ${version}${size ? `, roughly ${size}` : ""}, built for ${minAndroid}.`,
-    ],
-    rand,
-    variantIndex * 4
-  );
-
-  const permLine =
-    permissions.length > 0
-      ? `Declared permissions reference ${permissions.slice(0, 3).join(", ")}, which readers can review alongside the app's stated purpose.`
-      : `Readers should verify any requested Android permissions on the device installation prompt.`;
-
-  const closingLine = pick(
-    [
-      `${frame.notePrefix} ${consideration}.`,
-      `Before downloading, keep in mind that ${consideration}.`,
-      `Overall editorial takeaway: a concise ${category.toLowerCase()} listing where ${consideration}.`,
-      `As a catalog consideration, ${consideration}.`,
-      `Prospective users should weigh its listed ${domain.label} scope and note that ${consideration}.`,
-    ],
-    rand,
-    variantIndex * 7
-  );
-
-  // Assemble according to requested writing style
-  let body = "";
-  if (style === "Short") {
-    const shortSecond = features.length > 0 ? `Listed highlights include ${pick(features, rand, variantIndex)}.` : techFacts;
-    body = `${opener} ${shortSecond}`;
-  } else if (style === "Technical") {
-    body = `${opener} ${techFacts} ${permLine} ${closingLine}`;
-  } else if (style === "Expert Editorial") {
-    body = `${opener} ${midSentences.join(" ")} ${frame.summaryJoin} ${techFacts} ${closingLine}`;
-  } else if (style === "Detailed") {
-    body = `${opener} ${midSentences.join(" ")} ${techFacts} ${permLine} ${closingLine}`;
-  } else if (style === "Professional") {
-    body = `${opener} ${midSentences[0] || ""} ${techFacts} ${closingLine}`.replace(/\s+/g, " ").trim();
+        variantIndex
+      );
+    } else {
+      text = pick([`${opener} ${core}`, `${core} ${closer}`, `${core} ${detail}`], rand, variantIndex);
+    }
   } else {
-    // Balanced
-    body = `${opener} ${midSentences[0] || techFacts} ${closingLine}`.replace(/\s+/g, " ").trim();
+    const opener = pick(CRITICAL_OPENERS, rand, variantIndex);
+    const core = pick(pool.criticalCore, rand, variantIndex * 3);
+    const closer = pick(CRITICAL_CLOSERS, rand, variantIndex * 5);
+    if (style === "Short") {
+      const patterns = [
+        `${opener} ${core}`,
+        `${core} ${closer}`,
+        appName ? `${appName}: ${core}` : `${core}`,
+        `${core}`,
+      ];
+      text = pick(patterns, rand, variantIndex);
+    } else {
+      text = pick([`${opener} ${core}`, `${core} ${closer}`, `${opener} ${core} ${closer}`], rand, variantIndex);
+    }
   }
 
-  // Unique angle tag for large batches (20, 50, 100 drafts) so every comment stays genuinely distinct
-  const lensTags = [
-    `Catalog Ref #${variantIndex + 1}`,
-    `Listing Check (${version})`,
-    `Focus: ${domain.label}`,
-    `Category Note: ${category}`,
-    `Metadata Review #${variantIndex + 1}`,
-    `Scope Brief: ${noun}`,
-    `Edition Check (${minAndroid})`,
-    `Distribution Profile #${variantIndex + 1}`,
-  ];
-  if (variantIndex >= 8) {
-    body = `${body} [${pick(lensTags, rand, variantIndex)}]`;
+  const langLead = language !== "English" ? LANGUAGE_NOTES[language] : "";
+  if (langLead) {
+    text = `${langLead} ${text}`;
   }
 
-  if (frame.prefix && language !== "English") {
-    body = `${frame.prefix} ${body}`;
-  }
-
-  return body.replace(/\s+/g, " ").trim().slice(0, 2000);
+  return text.replace(/\s+/g, " ").trim().slice(0, 500);
 }
 
 /**
- * Generates `count` unique, metadata-grounded system editorial draft reviews locally.
+ * Generates `count` unique, short, simple everyday-English sample review drafts locally.
  * Zero external API keys or network calls required.
+ * Never outputs metadata summaries, developer notes, APK sizes, version numbers, or bracket tags.
  */
 export function generateLocalEditorialDrafts(params: {
   app: AppMetadataForPrompt;
@@ -562,24 +816,25 @@ export function generateLocalEditorialDrafts(params: {
 }): LocalEditorialDraft[] {
   const { app, count, style, language, ratings, existingHashes, seedOffset = 0 } = params;
   const safeCount = Math.max(1, Math.min(200, Math.floor(count)));
-  const domain = detectDomainProfile(app);
-  const rand = createRng(Date.now() ^ (seedOffset * 7919) ^ app.name.length * 131);
+  const pool = detectNaturalPool(app);
+  const rand = createRng(Date.now() ^ (seedOffset * 7919) ^ (app.name || "").length * 131);
   const seen = new Set<string>(existingHashes || []);
   const results: LocalEditorialDraft[] = [];
 
   let attempts = 0;
-  const maxAttempts = safeCount * 8 + 40;
+  const maxAttempts = safeCount * 20 + 160;
 
   while (results.length < safeCount && attempts < maxAttempts) {
     const idx = results.length;
-    const rating = clampRating(ratings[idx] ?? ratings[attempts % Math.max(1, ratings.length)] ?? 4, 4);
-    const comment = composeSingleDraft({
+    const baseRating = clampRating(ratings[idx] ?? ratings[attempts % Math.max(1, ratings.length)] ?? 4, 4);
+    const effectiveRating = attempts > safeCount * 8 + 40 && baseRating < 4 ? 4 : baseRating;
+    const comment = composeNaturalSample({
       app,
-      domain,
+      pool,
       style,
       language,
-      rating,
-      variantIndex: attempts + seedOffset,
+      rating: effectiveRating,
+      variantIndex: attempts * 3 + seedOffset,
       rand,
     });
     attempts++;
@@ -589,7 +844,7 @@ export function generateLocalEditorialDrafts(params: {
       continue;
     }
     seen.add(hash);
-    results.push({ rating, comment });
+    results.push({ rating: effectiveRating, comment });
   }
 
   return results;

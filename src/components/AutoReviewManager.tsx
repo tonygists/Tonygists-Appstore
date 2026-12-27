@@ -211,6 +211,8 @@ export default function AutoReviewManager({
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
   const [showDeleteAllCategoryModal, setShowDeleteAllCategoryModal] = useState(false);
   const [deleteAllAckChecked, setDeleteAllAckChecked] = useState(false);
+  const [showCleanupRoboticModal, setShowCleanupRoboticModal] = useState(false);
+  const [cleaningRobotic, setCleaningRobotic] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const bulkBusyRef = useRef(false);
   const deletingIdRef = useRef<string | null>(null);
@@ -972,22 +974,36 @@ export default function AutoReviewManager({
             </span>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Works immediately with the built-in local editorial engine — no Gemini key or paid AI required. Drafts stay in <span className="font-semibold">draft</span> status and carry honest editorial labels once published.
+            Generates short, natural everyday-English <span className="font-semibold">sample</span> review drafts without any API key or metadata summaries. Generated drafts stay in <span className="font-semibold">draft</span> status and are clearly labeled as <span className="font-semibold">Sample Review</span> — never presented as verified customer reviews.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            loadOverview();
-            if (["management", "drafts", "editorial", "customer"].includes(section)) loadReviews();
-            if (section === "names") loadNames();
-          }}
-          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer min-h-[40px]"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loadingOverview ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
+        <div className="self-start sm:self-auto flex flex-wrap items-center gap-2">
+          {canModerate && (
+            <button
+              type="button"
+              id="btn-cleanup-robotic-reviews"
+              disabled={cleaningRobotic}
+              onClick={() => setShowCleanupRoboticModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 text-xs font-bold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer min-h-[40px] disabled:opacity-50"
+            >
+              {cleaningRobotic ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <AlertCircle className="h-3.5 w-3.5" />}
+              Clean Up Old Robotic Reviews
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              loadOverview();
+              if (["management", "drafts", "editorial", "customer", "bulk-delete"].includes(section)) loadReviews();
+              if (section === "names") loadNames();
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer min-h-[40px]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingOverview ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* KPI Strip */}
@@ -1524,8 +1540,8 @@ export default function AutoReviewManager({
                   className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
                 >
                   <option value="all">All Types</option>
-                  <option value="system_editorial">System Editorial</option>
-                  <option value="ai_editorial">AI Editorial</option>
+                  <option value="system_editorial">Sample Review</option>
+                  <option value="ai_editorial">AI Sample Review</option>
                   <option value="editorial">Official Editorial</option>
                   <option value="customer">Customer</option>
                 </select>
@@ -2395,6 +2411,74 @@ export default function AutoReviewManager({
           </div>
         </div>
       )}
+      {showCleanupRoboticModal && (
+        <div
+          className="fixed inset-0 z-[9999] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cleanup-robotic-title"
+          id="cleanup-robotic-modal"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-9 w-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <AlertCircle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h5 id="cleanup-robotic-title" className="text-sm font-black text-slate-900 dark:text-white">
+                  Remove Old Robotic Reviews from Public Pages?
+                </h5>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  This scans every app in the store and moves published metadata-based or robotic write-ups out of public display into <span className="font-bold">Draft</span> so you can review or delete them.
+                </p>
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                  Genuine customer reviews remain 100% untouched.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={cleaningRobotic}
+                onClick={() => setShowCleanupRoboticModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="confirm-cleanup-robotic-btn"
+                disabled={cleaningRobotic}
+                onClick={async () => {
+                  if (cleaningRobotic) return;
+                  setCleaningRobotic(true);
+                  try {
+                    const data = await apiFetch<any>("/api/admin/reviews/cleanup-robotic", {
+                      method: "POST",
+                      body: JSON.stringify({ appId: "all" }),
+                    });
+                    try { localStorage.removeItem("admin_reviews_cache"); } catch {}
+                    setShowCleanupRoboticModal(false);
+                    showBanner(true, data.message || "Robotic review cleanup completed.");
+                    notifyReviewsChanged(Array.isArray(data.affectedAppIds) ? data.affectedAppIds : []);
+                    onAppModified?.();
+                    loadOverview();
+                    loadReviews();
+                  } catch (err: any) {
+                    showBanner(false, err?.message || "Failed to clean up robotic reviews.");
+                  } finally {
+                    setCleaningRobotic(false);
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {cleaningRobotic && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {cleaningRobotic ? "Cleaning..." : "Move Robotic Reviews to Draft"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2470,11 +2554,11 @@ function ReviewCard({
           <span className="text-xs text-amber-500">{"★".repeat(Math.round(rev.rating || 4))}{"☆".repeat(5 - Math.round(rev.rating || 4))}</span>
           {isSystemEd ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
-              System Editorial
+              Sample Review
             </span>
           ) : isAi ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200/60 dark:border-violet-800/60">
-              AI Editorial
+              Sample Review (AI)
             </span>
           ) : isEd ? (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
@@ -2483,6 +2567,11 @@ function ReviewCard({
           ) : (
             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
               Customer
+            </span>
+          )}
+          {rev.isRoboticLegacy && (
+            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60">
+              Legacy Robotic Text
             </span>
           )}
           {rev.writingStyle && <span className="text-[9px] text-slate-400">{rev.writingStyle}</span>}
