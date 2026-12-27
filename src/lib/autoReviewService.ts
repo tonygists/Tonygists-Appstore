@@ -188,9 +188,14 @@ export function formatReviewRow(row: ReviewDbRow) {
   );
   const status: ReviewStatus = sanitizeReviewStatus(row.status, "published");
   const rawEditorialTitle = String(row.editorial_title || "").trim();
+  const rawEditorialLower = rawEditorialTitle.toLowerCase();
+  const isRemovedEditorialDefault =
+    !rawEditorialTitle ||
+    rawEditorialLower === "system-generated editorial" ||
+    rawEditorialLower.startsWith("our editorial team takes a closer look");
   const editorialTitle = isSystemEd
-    ? !rawEditorialTitle || rawEditorialTitle.toLowerCase() === "system-generated editorial"
-      ? "Our editorial team takes a closer look at this application."
+    ? isRemovedEditorialDefault
+      ? ""
       : rawEditorialTitle
     : rawEditorialTitle ||
       (isAi
@@ -552,13 +557,16 @@ async function generateAppDraftsChunked(params: {
 
       const nowIso = new Date().toISOString();
       const reviewId = makeId(isExternalAi ? "review_ai" : "review_sys");
+      const rawLabel = String(settings.aiDisclosureLabel || "").trim();
+      const rawLabelLower = rawLabel.toLowerCase();
       const editorialTitle = isExternalAi
         ? "AI-Generated Editorial Review"
-        : settings.aiDisclosureLabel &&
-            !/^ai[- ]generated/i.test(settings.aiDisclosureLabel) &&
-            settings.aiDisclosureLabel.trim().toLowerCase() !== "system-generated editorial"
-          ? settings.aiDisclosureLabel
-          : "Our editorial team takes a closer look at this application.";
+        : rawLabel &&
+            !/^ai[- ]generated/i.test(rawLabel) &&
+            rawLabelLower !== "system-generated editorial" &&
+            !rawLabelLower.startsWith("our editorial team takes a closer look")
+          ? rawLabel
+          : "";
 
       const row: ReviewDbRow = {
         id: reviewId,
@@ -868,7 +876,14 @@ export async function handleAutoReviewApiRoute(params: {
         maxDraftsPerAppRequest: Math.min(200, Math.max(1, Number(body?.maxDraftsPerAppRequest ?? prev.maxDraftsPerAppRequest) || 100)),
         maxBulkAppsPerJob: Math.min(200, Math.max(1, Number(body?.maxBulkAppsPerJob ?? prev.maxBulkAppsPerJob) || 60)),
         rateLimitPerMinute: Math.min(120, Math.max(1, Number(body?.rateLimitPerMinute ?? prev.rateLimitPerMinute) || 20)),
-        aiDisclosureLabel: String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80) || "Our editorial team takes a closer look at this application.",
+        aiDisclosureLabel: (() => {
+          const val = String(body?.aiDisclosureLabel ?? prev.aiDisclosureLabel).trim().slice(0, 80);
+          const low = val.toLowerCase();
+          if (low === "system-generated editorial" || low.startsWith("our editorial team takes a closer look")) {
+            return "";
+          }
+          return val;
+        })(),
         preferredProvider:
           body?.preferredProvider === "local" ||
           body?.preferredProvider === "gemini" ||
@@ -1470,13 +1485,20 @@ export async function handleAutoReviewApiRoute(params: {
       comment_hash: hash,
       review_type: resolved.isExternalAi ? "ai_editorial" : "system_editorial",
       ai_generated: resolved.isExternalAi ? 1 : 0,
-      editorial_title: resolved.isExternalAi
-        ? "AI-Generated Editorial Review"
-        : settings.aiDisclosureLabel &&
-            !/^ai[- ]generated/i.test(settings.aiDisclosureLabel) &&
-            settings.aiDisclosureLabel.trim().toLowerCase() !== "system-generated editorial"
-          ? settings.aiDisclosureLabel
-          : "Our editorial team takes a closer look at this application.",
+      editorial_title: (() => {
+        if (resolved.isExternalAi) return "AI-Generated Editorial Review";
+        const val = String(settings.aiDisclosureLabel || "").trim();
+        const low = val.toLowerCase();
+        if (
+          !val ||
+          /^ai[- ]generated/i.test(val) ||
+          low === "system-generated editorial" ||
+          low.startsWith("our editorial team takes a closer look")
+        ) {
+          return "";
+        }
+        return val;
+      })(),
       updated_at: nowIso,
     });
     const updated = await adapter.getReviewById(reviewId);
