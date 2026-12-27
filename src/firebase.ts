@@ -421,17 +421,19 @@ export interface BulkDeleteReviewsResult {
   message: string;
 }
 
-export async function bulkDeleteReviews(ids: string[]): Promise<BulkDeleteReviewsResult> {
+export async function bulkDeleteReviews(ids: string[], appId?: string): Promise<BulkDeleteReviewsResult> {
   const cleanIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
   if (cleanIds.length === 0) {
     throw new Error("Please select at least one review to delete.");
   }
   const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+  const body: Record<string, any> = { ids: cleanIds, action: "delete" };
+  if (appId && appId !== "all") body.appId = appId;
   const res = await fetch("/api/admin/reviews/bulk-delete", {
     method: "POST",
     headers,
     cache: "no-store",
-    body: JSON.stringify({ ids: cleanIds, action: "delete" }),
+    body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({
     success: false,
@@ -450,6 +452,43 @@ export async function bulkDeleteReviews(ids: string[]): Promise<BulkDeleteReview
     missingIds: Array.isArray(data.missingIds) ? data.missingIds : [],
     failedItems: Array.isArray(data.failedItems) ? data.failedItems : [],
     affectedAppIds: Array.isArray(data.affectedAppIds) ? data.affectedAppIds : [],
+    message: String(data.message || `Deleted ${Number(data.deletedCount ?? 0)} review(s).`),
+  };
+  if (result.deletedIds.length > 0) {
+    notifyReviewsChanged(result.affectedAppIds);
+  }
+  return result;
+}
+
+export async function deleteAllReviewsByApp(appId: string): Promise<BulkDeleteReviewsResult> {
+  const cleanAppId = String(appId || "").trim();
+  if (!cleanAppId || cleanAppId.toLowerCase() === "all") {
+    throw new Error("Please select a specific app category first.");
+  }
+  const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+  const res = await fetch("/api/admin/reviews/delete-by-app", {
+    method: "POST",
+    headers,
+    cache: "no-store",
+    body: JSON.stringify({ appId: cleanAppId }),
+  });
+  const data = await res.json().catch(() => ({
+    success: false,
+    message: `Delete all failed (HTTP ${res.status}).`,
+  }));
+  if (!res.ok || data?.success === false) {
+    const err: any = new Error(data?.message || `Delete all failed (HTTP ${res.status}).`);
+    err.result = data;
+    throw err;
+  }
+  const result: BulkDeleteReviewsResult = {
+    success: Boolean(data.success),
+    partial: Boolean(data.partial),
+    deletedCount: Number(data.deletedCount ?? 0),
+    deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
+    missingIds: [],
+    failedItems: Array.isArray(data.failedItems) ? data.failedItems : [],
+    affectedAppIds: Array.isArray(data.affectedAppIds) ? data.affectedAppIds : [cleanAppId],
     message: String(data.message || `Deleted ${Number(data.deletedCount ?? 0)} review(s).`),
   };
   if (result.deletedIds.length > 0) {

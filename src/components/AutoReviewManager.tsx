@@ -46,6 +46,7 @@ import {
 type SubSection =
   | "generator"
   | "management"
+  | "bulk-delete"
   | "drafts"
   | "editorial"
   | "customer"
@@ -117,6 +118,7 @@ async function apiFetch<T = any>(url: string, init?: RequestInit): Promise<T> {
 const SUB_TABS: Array<{ id: SubSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "generator", label: "Auto Generator", icon: Sparkles },
   { id: "management", label: "All Reviews", icon: Layers },
+  { id: "bulk-delete", label: "Bulk Delete", icon: Trash2 },
   { id: "drafts", label: "Drafts", icon: FileText },
   { id: "editorial", label: "Editorial", icon: ShieldCheck },
   { id: "customer", label: "Customer", icon: MessageSquare },
@@ -207,6 +209,8 @@ export default function AutoReviewManager({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  const [showDeleteAllCategoryModal, setShowDeleteAllCategoryModal] = useState(false);
+  const [deleteAllAckChecked, setDeleteAllAckChecked] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const bulkBusyRef = useRef(false);
   const deletingIdRef = useRef<string | null>(null);
@@ -233,9 +237,62 @@ export default function AutoReviewManager({
     const m = new Map<string, string>();
     for (const a of apps) m.set(a.id.toLowerCase(), a.name);
     for (const a of appSearchResults) m.set(a.id.toLowerCase(), a.name);
+    for (const s of perAppStats) {
+      if (s.appId && s.appName && !m.has(s.appId.toLowerCase())) {
+        m.set(s.appId.toLowerCase(), s.appName);
+      }
+    }
     if (selectedAppMeta) m.set(selectedAppMeta.id.toLowerCase(), selectedAppMeta.name);
     return m;
-  }, [apps, appSearchResults, selectedAppMeta]);
+  }, [apps, appSearchResults, perAppStats, selectedAppMeta]);
+
+  // Dynamically combine apps catalog + DB review stats (never hardcode app names)
+  const appCategoriesWithCounts = useMemo(() => {
+    const countMap = new Map<string, { id: string; name: string; total: number; published: number }>();
+    for (const a of apps) {
+      countMap.set(a.id.toLowerCase(), { id: a.id, name: a.name, total: 0, published: 0 });
+    }
+    for (const s of perAppStats) {
+      const key = String(s.appId || "").toLowerCase();
+      if (!key) continue;
+      const total =
+        Number(s.totalPublished || 0) +
+        Number(s.totalDrafts || 0) +
+        Number(s.totalPending || 0) +
+        Number(s.totalRejected || 0);
+      const existing = countMap.get(key);
+      if (existing) {
+        existing.total = total;
+        existing.published = Number(s.totalPublished || 0);
+      } else {
+        countMap.set(key, {
+          id: s.appId,
+          name: s.appName || appNameMap.get(key) || s.appId,
+          total,
+          published: Number(s.totalPublished || 0),
+        });
+      }
+    }
+    return Array.from(countMap.values()).sort((a, b) => {
+      if (b.total !== a.total) return b.total - a.total;
+      return a.name.localeCompare(b.name);
+    });
+  }, [apps, perAppStats, appNameMap]);
+
+  const totalAllAppsReviews = useMemo(
+    () => appCategoriesWithCounts.reduce((sum, item) => sum + item.total, 0),
+    [appCategoriesWithCounts]
+  );
+
+  const selectedCategoryInfo = useMemo(() => {
+    if (filterAppId === "all") return null;
+    return appCategoriesWithCounts.find((a) => a.id.toLowerCase() === filterAppId.toLowerCase()) || {
+      id: filterAppId,
+      name: appNameMap.get(filterAppId.toLowerCase()) || filterAppId,
+      total: reviewsTotal,
+      published: 0,
+    };
+  }, [filterAppId, appCategoriesWithCounts, appNameMap, reviewsTotal]);
 
   const localFilterApps = useCallback(
     (q: string): SearchableAppItem[] => {
@@ -343,7 +400,7 @@ export default function AutoReviewManager({
   const loadReviews = useCallback(
     async (opts?: { page?: number; forceSection?: SubSection; reset?: boolean }) => {
       const activeSec = opts?.forceSection || section;
-      if (!["management", "drafts", "editorial", "customer"].includes(activeSec)) return;
+      if (!["management", "bulk-delete", "drafts", "editorial", "customer"].includes(activeSec)) return;
       setLoadingReviews(true);
       try {
         const params = new URLSearchParams();
@@ -408,7 +465,7 @@ export default function AutoReviewManager({
   }, [loadOverview]);
 
   useEffect(() => {
-    if (["management", "drafts", "editorial", "customer"].includes(section)) {
+    if (["management", "bulk-delete", "drafts", "editorial", "customer"].includes(section)) {
       loadReviews();
     } else if (section === "names") {
       loadNames();
@@ -651,9 +708,11 @@ export default function AutoReviewManager({
     bulkBusyRef.current = true;
     setBulkBusy(true);
     try {
+      const payload: Record<string, any> = { ids, action: "delete" };
+      if (filterAppId && filterAppId !== "all") payload.appId = filterAppId;
       const data = await apiFetch<any>("/api/admin/reviews/bulk-delete", {
         method: "POST",
-        body: JSON.stringify({ ids, action: "delete" }),
+        body: JSON.stringify(payload),
       });
       const deletedIds: string[] = Array.isArray(data?.deletedIds) ? data.deletedIds : [];
       const failedItems: Array<{ id: string; reason: string }> = Array.isArray(data?.failedItems) ? data.failedItems : [];
@@ -702,6 +761,61 @@ export default function AutoReviewManager({
       showBanner(
         false,
         err?.message || "Bulk delete failed. No reviews were removed from the screen."
+      );
+    } finally {
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteAllInCategory() {
+    if (!filterAppId || filterAppId === "all" || bulkBusyRef.current) {
+      setShowDeleteAllCategoryModal(false);
+      return;
+    }
+    const targetAppId = filterAppId;
+    const targetAppName = selectedCategoryInfo?.name || appNameMap.get(targetAppId.toLowerCase()) || targetAppId;
+    bulkBusyRef.current = true;
+    setBulkBusy(true);
+    try {
+      const data = await apiFetch<any>("/api/admin/reviews/delete-by-app", {
+        method: "POST",
+        body: JSON.stringify({ appId: targetAppId }),
+      });
+      const deletedIds: string[] = Array.isArray(data?.deletedIds) ? data.deletedIds : [];
+      const failedItems: Array<{ id: string; reason: string }> = Array.isArray(data?.failedItems) ? data.failedItems : [];
+      const deletedSet = new Set<string>(deletedIds);
+
+      setReviews((prev) => prev.filter((r) => !deletedSet.has(r.id)));
+      setLatestGenerated((prev) => prev.filter((r) => !deletedSet.has(r.id)));
+      setSelectedIds({});
+      setReviewsPage(1);
+      setShowDeleteAllCategoryModal(false);
+      setDeleteAllAckChecked(false);
+
+      if (failedItems.length > 0) {
+        showBanner(
+          false,
+          `Deleted ${deletedIds.length} review(s) from ${targetAppName}, but ${failedItems.length} failed (${failedItems[0].reason}).`
+        );
+      } else {
+        showBanner(
+          true,
+          data?.message || `Permanently deleted all ${deletedIds.length} review(s) from ${targetAppName}.`
+        );
+      }
+
+      if (deletedIds.length > 0) {
+        notifyReviewsChanged([targetAppId]);
+      }
+      await Promise.all([loadOverview(), loadReviews({ page: 1 })]);
+      onReviewsChanged?.(targetAppId);
+    } catch (err: any) {
+      setShowDeleteAllCategoryModal(false);
+      setDeleteAllAckChecked(false);
+      showBanner(
+        false,
+        err?.message || `Failed to delete reviews for ${targetAppName}.`
       );
     } finally {
       bulkBusyRef.current = false;
@@ -915,7 +1029,7 @@ export default function AutoReviewManager({
 
       {/* Sub-navigation (scrollable on mobile) */}
       <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-        {SUB_TABS.map((tab) => {
+        {SUB_TABS.filter((tab) => tab.id !== "bulk-delete" || canModerate).map((tab) => {
           const Icon = tab.icon;
           const active = section === tab.id;
           return (
@@ -924,6 +1038,7 @@ export default function AutoReviewManager({
               type="button"
               onClick={() => {
                 setSection(tab.id);
+                setSelectedIds({});
                 setReviewsPage(1);
               }}
               className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-bold transition-all cursor-pointer ${
@@ -1258,9 +1373,88 @@ export default function AutoReviewManager({
         </div>
       )}
 
-      {/* SECTIONS 2, 3, 4, 5: REVIEW LISTS */}
-      {["management", "drafts", "editorial", "customer"].includes(section) && (
+      {/* SECTIONS 2, 2b, 3, 4, 5: REVIEW LISTS & BULK DELETE BY APP CATEGORY */}
+      {["management", "bulk-delete", "drafts", "editorial", "customer"].includes(section) && (
         <div className="space-y-4">
+          {/* App Category Selector Panel (dynamically loaded from database apps + live review counts) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-3.5 sm:p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  {section === "bulk-delete" ? (
+                    <Trash2 className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                  ) : (
+                    <Layers className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  )}
+                  <h5 className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                    {section === "bulk-delete" ? "Bulk Delete by App Category" : "Filter by App Category"}
+                  </h5>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Choose an app to view, select, or delete only its reviews without affecting any other app.
+                </p>
+              </div>
+              {canModerate && filterAppId !== "all" && (selectedCategoryInfo?.total || reviewsTotal) > 0 && (
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setDeleteAllAckChecked(false);
+                    setShowDeleteAllCategoryModal(true);
+                  }}
+                  id="delete-all-in-category-btn"
+                  className="self-start sm:self-auto shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-600 hover:text-white dark:hover:bg-rose-600 dark:hover:text-white text-xs font-bold transition-colors disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete All Reviews in This Category ({selectedCategoryInfo?.total || reviewsTotal})
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => {
+                  setFilterAppId("all");
+                  setSelectedIds({});
+                  setReviewsPage(1);
+                }}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-50 ${
+                  filterAppId === "all"
+                    ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                    : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-400"
+                }`}
+              >
+                All Apps <span className="opacity-80 tabular-nums">({totalAllAppsReviews})</span>
+              </button>
+              {appCategoriesWithCounts.map((item) => {
+                const isActive = filterAppId.toLowerCase() === item.id.toLowerCase();
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => {
+                      setFilterAppId(item.id);
+                      setSelectedIds({});
+                      setReviewsPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-50 ${
+                      isActive
+                        ? section === "bulk-delete"
+                          ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                          : "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                        : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-400"
+                    }`}
+                  >
+                    {item.name} <span className="opacity-80 tabular-nums">({item.total})</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Filters & Backend Search */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-3.5 space-y-2.5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
@@ -1283,11 +1477,19 @@ export default function AutoReviewManager({
 
               <select
                 value={filterAppId}
-                onChange={(e) => { setFilterAppId(e.target.value); setReviewsPage(1); }}
+                onChange={(e) => {
+                  setFilterAppId(e.target.value);
+                  setSelectedIds({});
+                  setReviewsPage(1);
+                }}
+                aria-label="Filter reviews by app category"
+                id="auto-reviews-app-category-select"
                 className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs text-slate-900 dark:text-white"
               >
-                <option value="all">All Apps</option>
-                {apps.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                <option value="all">All Apps ({totalAllAppsReviews})</option>
+                {appCategoriesWithCounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name} ({a.total})</option>
+                ))}
               </select>
 
               <select
@@ -1301,7 +1503,7 @@ export default function AutoReviewManager({
                 ))}
               </select>
 
-              {(section === "management" || section === "customer") && (
+              {(section === "management" || section === "bulk-delete" || section === "customer") && (
                 <select
                   value={filterStatus}
                   onChange={(e) => { setFilterStatus(e.target.value); setReviewsPage(1); }}
@@ -1315,7 +1517,7 @@ export default function AutoReviewManager({
                 </select>
               )}
 
-              {section === "management" && (
+              {(section === "management" || section === "bulk-delete") && (
                 <select
                   value={filterType}
                   onChange={(e) => { setFilterType(e.target.value); setReviewsPage(1); }}
@@ -2076,9 +2278,13 @@ export default function AutoReviewManager({
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              You are about to permanently delete{" "}
+              Are you sure you want to permanently delete{" "}
               <strong className="text-slate-900 dark:text-white">{selectedCount}</strong>{" "}
-              review{selectedCount === 1 ? "" : "s"} from the database and the Tonygists App Store. This action cannot be undone.
+              review{selectedCount === 1 ? "" : "s"} from{" "}
+              <strong className="text-slate-900 dark:text-white">
+                {selectedCategoryInfo ? selectedCategoryInfo.name : "All Apps"}
+              </strong>
+              ? This action cannot be undone and immediately updates the public Tonygists App Store.
             </p>
 
             <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
@@ -2099,6 +2305,91 @@ export default function AutoReviewManager({
               >
                 {bulkBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {bulkBusy ? "Deleting..." : `Delete ${selectedCount} Review${selectedCount === 1 ? "" : "s"}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE ALL REVIEWS IN THIS CATEGORY CONFIRMATION MODAL */}
+      {showDeleteAllCategoryModal && selectedCategoryInfo && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-all-category-title"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-rose-200 dark:border-rose-800 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400">
+                  <AlertCircle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h5 id="delete-all-category-title" className="text-sm font-black text-slate-900 dark:text-white">
+                    Delete All Reviews in This Category
+                  </h5>
+                  <p className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                    {selectedCategoryInfo.name} · {selectedCategoryInfo.total || reviewsTotal} review{(selectedCategoryInfo.total || reviewsTotal) === 1 ? "" : "s"}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => {
+                  setShowDeleteAllCategoryModal(false);
+                  setDeleteAllAckChecked(false);
+                }}
+                className="text-slate-400 hover:text-slate-600 disabled:opacity-40 cursor-pointer"
+                aria-label="Close confirmation dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Are you sure you want to permanently delete all{" "}
+              <strong className="text-slate-900 dark:text-white">{selectedCategoryInfo.total || reviewsTotal}</strong>{" "}
+              review{(selectedCategoryInfo.total || reviewsTotal) === 1 ? "" : "s"} from{" "}
+              <strong className="text-slate-900 dark:text-white">{selectedCategoryInfo.name}</strong>?
+              Reviews belonging to other apps will <strong className="text-slate-900 dark:text-white">not</strong> be affected.
+            </p>
+
+            <label className="flex items-start gap-2 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-800/60 p-3 text-[11px] text-rose-800 dark:text-rose-200 font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={deleteAllAckChecked}
+                disabled={bulkBusy}
+                onChange={(e) => setDeleteAllAckChecked(e.target.checked)}
+                className="mt-0.5 rounded border-rose-400 text-rose-600 h-4 w-4"
+              />
+              <span>
+                I understand this will permanently delete every review for {selectedCategoryInfo.name} and record an audit log.
+              </span>
+            </label>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => {
+                  setShowDeleteAllCategoryModal(false);
+                  setDeleteAllAckChecked(false);
+                }}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy || !deleteAllAckChecked}
+                onClick={handleConfirmDeleteAllInCategory}
+                id="confirm-delete-all-category-btn"
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {bulkBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {bulkBusy ? "Deleting..." : `Delete All ${selectedCategoryInfo.name} Reviews`}
               </button>
             </div>
           </div>

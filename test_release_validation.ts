@@ -3634,6 +3634,157 @@ async function runTests() {
   }
   console.log("  ✓ Bulk review delete RBAC, exact-ID deletion, partial/total failures, cross-app guard & store sync verified.");
 
+  // 28. Category-Based Bulk Delete & Delete All Reviews by App
+  console.log("[Test 28] App-Category Scoped Bulk Delete, Delete-By-App Isolation, Counts & Audit Log");
+  {
+    const { createWorkerAutoReviewAdapter } = await import("./workerExtraRoutes");
+    const { handleAutoReviewApiRoute } = await import("./src/lib/autoReviewService");
+    const nowIso = new Date().toISOString();
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_cat_loc_tracker', 'app_cat_call_blocker')").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_cat_loc_tracker', 'app_cat_call_blocker')").run();
+    realSqlite.prepare(`INSERT INTO apps (id, name, package_name, category, version, description, average_rating, reviews_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("app_cat_loc_tracker", "Location Tracker", "com.tonygists.loctracker", "Utilities and Tools", "1.0", "Tracks device location", 5.0, 0, "published");
+    realSqlite.prepare(`INSERT INTO apps (id, name, package_name, category, version, description, average_rating, reviews_count, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("app_cat_call_blocker", "Tonygists Call Blocker", "com.tonygists.callblocker", "Communication and Social", "2.1", "Blocks unwanted spam calls", 5.0, 0, "published");
+
+    const addRev = (id: string, appId: string, rating: number, comment: string) => {
+      realSqlite.prepare(`INSERT INTO reviews (id, app_id, user_id, user_name, reviewer_name, user_email, rating, comment, status, review_type, ai_generated, is_editorial, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', 'customer', 0, 0, ?, ?)`)
+        .run(id, appId, `u_${id}`, `Tester ${id}`, `Tester ${id}`, `${id}@test.com`, rating, comment, nowIso, nowIso);
+    };
+    addRev("rev_loc_1", "app_cat_loc_tracker", 5, "Location tracker review 1");
+    addRev("rev_loc_2", "app_cat_loc_tracker", 4, "Location tracker review 2");
+    addRev("rev_loc_3", "app_cat_loc_tracker", 3, "Location tracker review 3");
+    addRev("rev_call_1", "app_cat_call_blocker", 5, "Call blocker review 1 stays safe");
+    addRev("rev_call_2", "app_cat_call_blocker", 4, "Call blocker review 2 stays safe");
+
+    const auditEntries: Array<{ actorId: string; actorEmail: string; action: string; details: string }> = [];
+    const baseCatAdapter = createWorkerAutoReviewAdapter(liveEnv as any);
+    const catAdapter = {
+      ...baseCatAdapter,
+      logAudit: async (entry: { actorId: string; actorEmail: string; action: string; details: string }) => {
+        auditEntries.push(entry);
+      },
+    };
+    await catAdapter.syncAppAggregates("app_cat_loc_tracker");
+    await catAdapter.syncAppAggregates("app_cat_call_blocker");
+
+    const adminCaller = {
+      uid: "user_super_owner",
+      email: "owner@tonygists.name.ng",
+      role: "super_admin",
+      permissions: { "reviews.moderate": true },
+    };
+
+    // 1. Unauthenticated & non-admin blocked
+    const unauthDelAll = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/delete-by-app",
+      method: "POST",
+      query: {},
+      body: { appId: "app_cat_loc_tracker" },
+      caller: null as any,
+      adapter: catAdapter,
+    });
+    assert.equal(unauthDelAll?.status, 401);
+
+    const visitorDelAll = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/delete-by-app",
+      method: "POST",
+      query: {},
+      body: { appId: "app_cat_loc_tracker" },
+      caller: { uid: "u_vis", email: "vis@test.com", role: "user", permissions: {} },
+      adapter: catAdapter,
+    });
+    assert.equal(visitorDelAll?.status, 403);
+
+    // 2. Reject "all" appId so entire store cannot be wiped
+    const allRejected = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/delete-by-app",
+      method: "POST",
+      query: {},
+      body: { appId: "all" },
+      caller: adminCaller,
+      adapter: catAdapter,
+    });
+    assert.equal(allRejected?.status, 400, "delete-by-app must reject 'all'");
+
+    // 3. Cross-app scope protection on bulk-delete: rev_call_1 must NOT be deleted when scoped to Location Tracker
+    const crossScopeRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/bulk-delete",
+      method: "POST",
+      query: {},
+      body: { ids: ["rev_loc_1", "rev_call_1"], appId: "app_cat_loc_tracker" },
+      caller: adminCaller,
+      adapter: catAdapter,
+    });
+    assert.equal(crossScopeRes?.status, 200);
+    assert.equal(crossScopeRes?.body?.partial, true);
+    assert.deepEqual(crossScopeRes?.body?.deletedIds, ["rev_loc_1"]);
+    assert.equal(crossScopeRes?.body?.failedItems?.length, 1);
+    assert.equal(crossScopeRes?.body?.failedItems?.[0]?.id, "rev_call_1");
+    assert(realSqlite.prepare("SELECT id FROM reviews WHERE id = 'rev_call_1'").get(), "Call Blocker review must never be deleted when scoped to Location Tracker");
+    assert(!realSqlite.prepare("SELECT id FROM reviews WHERE id = 'rev_loc_1'").get(), "Scoped Location Tracker review must be deleted");
+
+    // 4. Delete ALL remaining reviews in Location Tracker category
+    const delAllRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/delete-by-app",
+      method: "POST",
+      query: {},
+      body: { appId: "app_cat_loc_tracker" },
+      caller: adminCaller,
+      adapter: catAdapter,
+    });
+    assert.equal(delAllRes?.status, 200);
+    assert.equal(delAllRes?.body?.deletedCount, 2, "Must delete remaining 2 Location Tracker reviews");
+    assert.equal(delAllRes?.body?.appName, "Location Tracker");
+    assert.equal(
+      (realSqlite.prepare("SELECT COUNT(*) as c FROM reviews WHERE app_id = 'app_cat_loc_tracker'").get() as any).c,
+      0,
+      "Zero reviews should remain for Location Tracker"
+    );
+    assert.equal(
+      (realSqlite.prepare("SELECT COUNT(*) as c FROM reviews WHERE app_id = 'app_cat_call_blocker'").get() as any).c,
+      2,
+      "Both Call Blocker reviews must remain untouched"
+    );
+
+    // 5. Audit log recorded with app name & deleted count
+    assert(
+      auditEntries.some((e) => e.action === "reviews.delete_by_app" && e.details.includes("Location Tracker") && e.details.includes("2 review(s)")),
+      "Audit log must record reviews.delete_by_app with app name and count"
+    );
+
+    // 6. Dynamic GET /api/admin/reviews/apps reflects live reviewCount per app
+    const appsListRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/apps",
+      method: "GET",
+      query: { limit: "100" },
+      body: null,
+      caller: adminCaller,
+      adapter: catAdapter,
+    });
+    assert.equal(appsListRes?.status, 200);
+    const locEntry = appsListRes?.body?.apps?.find((a: any) => a.id === "app_cat_loc_tracker");
+    const callEntry = appsListRes?.body?.apps?.find((a: any) => a.id === "app_cat_call_blocker");
+    assert.equal(locEntry?.reviewCount, 0, "Location Tracker live reviewCount must be 0");
+    assert.equal(callEntry?.reviewCount, 2, "Call Blocker live reviewCount must be 2");
+
+    // 7. Retrying delete-by-app on now-empty Location Tracker returns 404
+    const retryEmptyRes = await handleAutoReviewApiRoute({
+      path: "/api/admin/reviews/delete-by-app",
+      method: "POST",
+      query: {},
+      body: { appId: "app_cat_loc_tracker" },
+      caller: adminCaller,
+      adapter: catAdapter,
+    });
+    assert.equal(retryEmptyRes?.status, 404);
+
+    // Clean up Test 28 rows
+    realSqlite.prepare("DELETE FROM reviews WHERE app_id IN ('app_cat_loc_tracker', 'app_cat_call_blocker')").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id IN ('app_cat_loc_tracker', 'app_cat_call_blocker')").run();
+  }
+  console.log("  ✓ App-category scoped bulk delete, delete-by-app isolation, live counts & audit log verified.");
+
   realSqlite.close();
 
   console.log("\n==========================================");

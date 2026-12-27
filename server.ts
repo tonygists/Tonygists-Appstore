@@ -3810,6 +3810,31 @@ function createExpressAutoReviewAdapter(onBackupSync?: () => void): AutoReviewSt
       await executeD1Sql("DELETE FROM reviews WHERE id = ?", [id]);
       syncLegacyJsonSnapshot(null, id);
     },
+    deleteReviewsByApp: async (appId: string) => {
+      const rows = await executeD1Sql("SELECT id FROM reviews WHERE LOWER(app_id) = LOWER(?)", [appId]).catch(() => []);
+      const ids = Array.isArray(rows) ? rows.map((r: any) => String(r.id)).filter(Boolean) : [];
+      if (ids.length === 0) {
+        return { deletedIds: [], deletedCount: 0, failedItems: [] };
+      }
+      try {
+        await executeD1Sql("DELETE FROM reviews WHERE LOWER(app_id) = LOWER(?)", [appId]);
+        for (const id of ids) syncLegacyJsonSnapshot(null, id);
+        return { deletedIds: ids, deletedCount: ids.length, failedItems: [] };
+      } catch {
+        const deletedIds: string[] = [];
+        const failedItems: Array<{ id: string; reason: string }> = [];
+        for (const id of ids) {
+          try {
+            await executeD1Sql("DELETE FROM reviews WHERE id = ? AND LOWER(app_id) = LOWER(?)", [id, appId]);
+            syncLegacyJsonSnapshot(null, id);
+            deletedIds.push(id);
+          } catch (err: any) {
+            failedItems.push({ id, reason: err?.message || "Database delete failed." });
+          }
+        }
+        return { deletedIds, deletedCount: deletedIds.length, failedItems };
+      }
+    },
     getAppReviewStats: async (appId: string) => {
       const rows = await executeD1Sql(
         `SELECT ${REVIEW_STATS_SELECT_SQL} FROM reviews WHERE LOWER(app_id) = LOWER(?)`,

@@ -1001,6 +1001,36 @@ export function createWorkerAutoReviewAdapter(env: WorkerEnv): AutoReviewStorage
     deleteReview: async (id: string) => {
       await env.DB.prepare("DELETE FROM reviews WHERE id = ?").bind(id).run();
     },
+    deleteReviewsByApp: async (appId: string) => {
+      const res = await env.DB.prepare("SELECT id FROM reviews WHERE LOWER(app_id) = LOWER(?)").bind(appId).all().catch(() => ({ results: [] }));
+      const ids = ((res?.results || []) as any[]).map((r) => String(r.id)).filter(Boolean);
+      if (ids.length === 0) {
+        return { deletedIds: [], deletedCount: 0, failedItems: [] };
+      }
+      try {
+        // Use atomic D1 batch delete scoped strictly by app_id
+        if (typeof env.DB.batch === "function") {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM reviews WHERE LOWER(app_id) = LOWER(?)").bind(appId),
+          ]);
+        } else {
+          await env.DB.prepare("DELETE FROM reviews WHERE LOWER(app_id) = LOWER(?)").bind(appId).run();
+        }
+        return { deletedIds: ids, deletedCount: ids.length, failedItems: [] };
+      } catch {
+        const deletedIds: string[] = [];
+        const failedItems: Array<{ id: string; reason: string }> = [];
+        for (const id of ids) {
+          try {
+            await env.DB.prepare("DELETE FROM reviews WHERE id = ? AND LOWER(app_id) = LOWER(?)").bind(id, appId).run();
+            deletedIds.push(id);
+          } catch (err: any) {
+            failedItems.push({ id, reason: err?.message || "Database delete failed." });
+          }
+        }
+        return { deletedIds, deletedCount: deletedIds.length, failedItems };
+      }
+    },
     getAppReviewStats: async (appId: string) => {
       const row = await env.DB.prepare(`SELECT ${WORKER_REVIEW_STATS_SQL} FROM reviews WHERE LOWER(app_id) = LOWER(?)`).bind(appId).first().catch(() => null);
       return row ? mapWorkerStatsRow(appId, row) : emptyWorkerReviewStats(appId);

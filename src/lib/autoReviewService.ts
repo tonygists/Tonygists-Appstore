@@ -113,6 +113,7 @@ export interface AutoReviewStorageAdapter {
   insertReview(row: ReviewDbRow): Promise<void>;
   updateReview(id: string, patch: Partial<ReviewDbRow>): Promise<void>;
   deleteReview(id: string): Promise<void>;
+  deleteReviewsByApp?(appId: string): Promise<{ deletedIds: string[]; deletedCount: number; failedItems: Array<{ id: string; reason: string }> }>;
   getAppReviewStats(appId: string): Promise<AppReviewStats>;
   syncAppAggregates(appId: string): Promise<AppReviewStats>;
   getAllAppsReviewStats(): Promise<AppReviewStats[]>;
@@ -1285,6 +1286,14 @@ export async function handleAutoReviewApiRoute(params: {
       };
     }
 
+    const scopedAppId = String(body?.appId || "").trim();
+    const isScopedApp = Boolean(scopedAppId && scopedAppId.toLowerCase() !== "all");
+    let scopedAppName = "";
+    if (isScopedApp) {
+      const targetApp = await adapter.getAppById(scopedAppId).catch(() => null);
+      scopedAppName = targetApp?.name || scopedAppId;
+    }
+
     const affectedApps = new Set<string>();
     const nowIso = new Date().toISOString();
     const updatedIds: string[] = [];
@@ -1301,6 +1310,13 @@ export async function handleAutoReviewApiRoute(params: {
       }
       if (!existing) {
         missingIds.push(id);
+        continue;
+      }
+      if (isScopedApp && String(existing.app_id || "").toLowerCase() !== scopedAppId.toLowerCase()) {
+        failedItems.push({
+          id,
+          reason: `Review does not belong to ${scopedAppName || scopedAppId}.`,
+        });
         continue;
       }
       affectedApps.add(existing.app_id);
@@ -1338,19 +1354,20 @@ export async function handleAutoReviewApiRoute(params: {
     const updatedCount = updatedIds.length;
     const isDelete = action === "delete";
     const affectedAppIds = Array.from(affectedApps);
+    const idPreview = updatedIds.slice(0, 10).join(", ") + (updatedIds.length > 10 ? ` (+${updatedIds.length - 10} more)` : "");
 
     if (adapter.logAudit && updatedCount > 0) {
       await adapter.logAudit({
         actorId: caller.uid,
         actorEmail: caller.email,
         action: `reviews.bulk_${action}`,
-        details: `Applied "${action}" to ${updatedCount} review(s) across ${affectedApps.size} app(s)${failedItems.length ? ` (${failedItems.length} failed)` : ""}${missingIds.length ? ` (${missingIds.length} missing)` : ""}`,
+        details: `Applied "${action}" to ${updatedCount} review(s)${isScopedApp ? ` for app "${scopedAppName}" (${scopedAppId})` : ` across ${affectedApps.size} app(s)`}${idPreview ? ` [ids: ${idPreview}]` : ""}${failedItems.length ? ` (${failedItems.length} failed)` : ""}${missingIds.length ? ` (${missingIds.length} missing)` : ""}`,
       }).catch(() => {});
     }
 
     if (failedItems.length > 0 && updatedCount === 0) {
       return {
-        status: 500,
+        status: isScopedApp && failedItems.every((f) => f.reason.includes("does not belong")) ? 400 : 500,
         body: {
           success: false,
           partial: false,
@@ -1387,10 +1404,11 @@ export async function handleAutoReviewApiRoute(params: {
     }
 
     const partial = failedItems.length > 0 || missingIds.length > 0;
+    const fromSuffix = isScopedApp ? ` from ${scopedAppName}` : "";
     const message = isDelete
       ? partial
-        ? `Deleted ${updatedCount} review(s). ${failedItems.length ? `${failedItems.length} failed. ` : ""}${missingIds.length ? `${missingIds.length} already removed.` : ""}`.trim()
-        : `Permanently deleted ${updatedCount} review(s).`
+        ? `Deleted ${updatedCount} review(s)${fromSuffix}. ${failedItems.length ? `${failedItems.length} failed. ` : ""}${missingIds.length ? `${missingIds.length} already removed.` : ""}`.trim()
+        : `Permanently deleted ${updatedCount} review(s)${fromSuffix}.`
       : partial
         ? `Updated ${updatedCount} review(s). ${failedItems.length ? `${failedItems.length} failed. ` : ""}${missingIds.length ? `${missingIds.length} not found.` : ""}`.trim()
         : `Applied "${action}" to ${updatedCount} review(s).`;
@@ -1407,7 +1425,122 @@ export async function handleAutoReviewApiRoute(params: {
         missingIds,
         failedItems,
         affectedAppIds,
+        appId: isScopedApp ? scopedAppId : undefined,
+        appName: isScopedApp ? scopedAppName : undefined,
         message,
+      },
+      headers: NO_STORE_HEADERS,
+    };
+  }
+
+  // 8a. Delete ALL Reviews for a Single App Category: POST /api/admin/reviews/delete-by-app
+  if (path === "/api/admin/reviews/delete-by-app" && method === "POST") {
+    if (!caller || (!caller.uid && !caller.email)) {
+      return { status: 401, body: { success: false, message: "Authentication required." }, headers: NO_STORE_HEADERS };
+    }
+    if (!canAccessReviewAdmin(caller, "moderate")) {
+      return { status: 403, body: { success: false, message: "Forbidden: reviews.moderate required." }, headers: NO_STORE_HEADERS };
+    }
+    const appId = String(body?.appId || "").trim();
+    if (!appId || appId.toLowerCase() === "all") {
+      return {
+        status: 400,
+        body: { success: false, message: "Please select a specific app category before deleting all reviews." },
+        headers: NO_STORE_HEADERS,
+      };
+    }
+
+    const appMeta = await adapter.getAppById(appId).catch(() => null);
+    const appName = appMeta?.name || appId;
+
+    // Fetch existing review IDs strictly scoped to this appId so we can return exact deletedIds + audit trail
+    const existingList = await adapter.listReviews({ appId, page: 1, limit: 10000 });
+    const targetIds = existingList.rows
+      .filter((r) => String(r.app_id || "").toLowerCase() === appId.toLowerCase())
+      .map((r) => r.id);
+
+    if (targetIds.length === 0) {
+      return {
+        status: 404,
+        body: {
+          success: false,
+          deletedCount: 0,
+          deletedIds: [],
+          failedItems: [],
+          appId,
+          appName,
+          message: `No reviews found for ${appName}.`,
+        },
+        headers: NO_STORE_HEADERS,
+      };
+    }
+
+    let deletedIds: string[] = [];
+    let failedItems: Array<{ id: string; reason: string }> = [];
+
+    if (adapter.deleteReviewsByApp) {
+      const batchRes = await adapter.deleteReviewsByApp(appId);
+      deletedIds = batchRes.deletedIds;
+      failedItems = batchRes.failedItems;
+    } else {
+      for (const id of targetIds) {
+        try {
+          await adapter.deleteReview(id);
+          deletedIds.push(id);
+        } catch (err: any) {
+          failedItems.push({ id, reason: err?.message || "Database delete failed." });
+        }
+      }
+    }
+
+    const stats = await adapter.syncAppAggregates(appId).catch(() => null);
+    const deletedCount = deletedIds.length;
+    const partial = failedItems.length > 0;
+
+    if (adapter.logAudit && deletedCount > 0) {
+      const idPreview = deletedIds.slice(0, 15).join(", ") + (deletedIds.length > 15 ? ` (+${deletedIds.length - 15} more)` : "");
+      await adapter.logAudit({
+        actorId: caller.uid,
+        actorEmail: caller.email,
+        action: "reviews.delete_by_app",
+        details: `Deleted ${deletedCount} review(s) from app "${appName}" (${appId})${failedItems.length ? ` (${failedItems.length} failed)` : ""} [ids: ${idPreview}]`,
+      }).catch(() => {});
+    }
+
+    if (deletedCount === 0 && failedItems.length > 0) {
+      return {
+        status: 500,
+        body: {
+          success: false,
+          partial: false,
+          deletedCount: 0,
+          deletedIds: [],
+          failedItems,
+          affectedAppIds: [appId],
+          appId,
+          appName,
+          stats,
+          message: `Failed to delete reviews for ${appName}: ${failedItems[0].reason}`,
+        },
+        headers: NO_STORE_HEADERS,
+      };
+    }
+
+    return {
+      status: 200,
+      body: {
+        success: true,
+        partial,
+        deletedCount,
+        deletedIds,
+        failedItems,
+        affectedAppIds: [appId],
+        appId,
+        appName,
+        stats,
+        message: partial
+          ? `Deleted ${deletedCount} review(s) from ${appName}, but ${failedItems.length} failed.`
+          : `Permanently deleted all ${deletedCount} review(s) from ${appName}.`,
       },
       headers: NO_STORE_HEADERS,
     };
@@ -1421,7 +1554,13 @@ export async function handleAutoReviewApiRoute(params: {
     const q = String(query.search || "").trim().toLowerCase();
     const catFilter = String(query.category || "").trim().toLowerCase();
     const limit = Math.min(200, Math.max(1, Number(query.limit || 50)));
-    const allApps = await adapter.listApps();
+    const [allApps, allStats] = await Promise.all([
+      adapter.listApps(),
+      adapter.getAllAppsReviewStats().catch(() => [] as AppReviewStats[]),
+    ]);
+    const statsByApp = new Map<string, AppReviewStats>();
+    for (const s of allStats) statsByApp.set(s.appId.toLowerCase(), s);
+
     const filtered = allApps.filter((a) => {
       if (catFilter && catFilter !== "all" && String(a.category || "").toLowerCase() !== catFilter) {
         return false;
@@ -1448,14 +1587,22 @@ export async function handleAutoReviewApiRoute(params: {
       status: 200,
       body: {
         success: true,
-        apps: filtered.slice(0, limit).map((a) => ({
-          id: a.id,
-          name: a.name,
-          category: a.category || "Utilities and Tools",
-          developer: a.developer || "",
-          version: a.version || "",
-          apkFileSize: a.apkFileSize || "",
-        })),
+        apps: filtered.slice(0, limit).map((a) => {
+          const st = statsByApp.get(a.id.toLowerCase());
+          const totalReviews = st
+            ? st.totalPublished + st.totalDrafts + st.totalPending + st.totalRejected
+            : 0;
+          return {
+            id: a.id,
+            name: a.name,
+            category: a.category || "Utilities and Tools",
+            developer: a.developer || "",
+            version: a.version || "",
+            apkFileSize: a.apkFileSize || "",
+            reviewCount: totalReviews,
+            publishedCount: st?.totalPublished || 0,
+          };
+        }),
         total: filtered.length,
         totalInStore: allApps.length,
         categories,
