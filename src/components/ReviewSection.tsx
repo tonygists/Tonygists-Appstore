@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Star, ThumbsUp, Trash2, ShieldCheck, MessageSquare, CheckCircle, Edit3, X, ChevronDown, Sparkles } from "lucide-react";
+import { Star, ThumbsUp, Trash2, ShieldCheck, MessageSquare, CheckCircle, Edit3, ChevronDown } from "lucide-react";
 import { Review, AppDetails } from "../types";
 import { getReviews, addReview, deleteReview, updateReview, voteHelpfulReview } from "../firebase";
 import { motion, AnimatePresence } from "motion/react";
@@ -470,16 +470,12 @@ export default function ReviewSection({
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="space-y-0.5">
             <h4 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider">
-              {t("User & Sample Reviews", "User & Sample Reviews")}
+              {t("Reviews", "Reviews")}
             </h4>
             {stats.count > 0 && (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {stats.count} published
-                {stats.customerCount > 0 ? ` · ${stats.customerCount} customer` : ""}
                 {stats.officialEditorialCount > 0 ? ` · ${stats.officialEditorialCount} official` : ""}
-                {stats.systemEditorialCount + stats.aiEditorialCount > 0
-                  ? ` · ${stats.systemEditorialCount + stats.aiEditorialCount} sample`
-                  : ""}
               </p>
             )}
           </div>
@@ -548,15 +544,7 @@ export default function ReviewSection({
                             {authorDisplay}
                           </span>
 
-                          {rev.reviewType === "system_editorial" || Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? (
-                            <span
-                              className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-0.5 rounded-full border border-indigo-200/70 dark:border-indigo-800/60"
-                              id={`sample-review-badge-${rev.id}`}
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              {t("Sample Review", "Sample Review")}
-                            </span>
-                          ) : rev.isEditorial || rev.reviewType === "editorial" ? (
+                          {rev.reviewType === "system_editorial" || Boolean(rev.aiGenerated || rev.reviewType === "ai_editorial") ? null : rev.isEditorial || rev.reviewType === "editorial" ? (
                             <span
                               className="inline-flex items-center gap-1 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 text-[10px] font-black px-2 py-0.5 rounded-full border border-amber-200/50 dark:border-amber-900/50"
                               id={`editorial-badge-${rev.id}`}
