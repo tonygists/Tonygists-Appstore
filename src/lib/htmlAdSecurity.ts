@@ -221,12 +221,23 @@ export function hardenScriptAdMarkup(rawHtml?: string | null): string {
     /(\b(?:href|src|action)\s*=\s*)(["']?)\s*(?:javascript|vbscript)[^"'\s>]*\2/gi,
     '$1"about:blank"'
   );
+  // Normalize protocol-relative URLs (e.g. Adsterra `src="//pl123.profitablegatecpm.com/.../invoke.js"`)
+  // so they load reliably inside opaque-origin `srcDoc` iframes.
+  html = html.replace(
+    /(\b(?:src|href|data-src)\s*=\s*)(["'])\s*\/\/([^"']+)\2/gi,
+    '$1$2https://$3$2'
+  );
+  html = html.replace(
+    /(\b(?:src|href|data-src)\s*=\s*)\/\/([^\s>"']+)/gi,
+    '$1https://$2'
+  );
   return html;
 }
 
 /**
  * Builds an isolated srcDoc HTML document with controlled CSP, auto-resizing,
- * graceful error fallback messaging, and click telemetry via postMessage.
+ * opaque-origin storage safety shim (prevents ad scripts from aborting with SecurityError),
+ * graceful non-destructive error reporting, and click telemetry via postMessage.
  * Always render with sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms"
  * (NO allow-same-origin, NO allow-top-navigation).
  */
@@ -243,10 +254,17 @@ export function buildSandboxedAdSrcDoc(opts: {
     : sanitizeStaticAdHtml(rawCode);
 
   const csp = isScriptAd
-    ? "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; frame-src https:; connect-src https:; media-src https:; object-src 'none'; base-uri 'none';"
+    ? "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: blob:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; frame-src https: about: blob: data:; child-src https: about: blob:; worker-src https: blob:; connect-src https:; media-src https: blob:; form-action https:; object-src 'none'; base-uri 'none';"
     : "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; object-src 'none'; base-uri 'none';";
 
-  const bridgeScript = `<script>(function(){try{var ch=${JSON.stringify(channelId)};var lastH=0;function post(type,extra){try{window.parent.postMessage(Object.assign({type:type,id:ch},extra||{}),"*");}catch(e){}}function sendSize(){try{var w=document.getElementById("tg-ad-wrap")||document.body;var h=Math.max(w?w.scrollHeight:0,document.body?document.body.scrollHeight:0,60);if(h>0&&Math.abs(h-lastH)>1){lastH=h;post("tg-html-block-resize",{height:Math.min(h,1800)});}}catch(e){}}window.addEventListener("error",function(){post("tg-html-ad-error",{reason:"script_or_asset_error"});},true);document.addEventListener("click",function(ev){try{var a=ev.target&&ev.target.closest?ev.target.closest("a"):null;if(a){post("tg-html-ad-click",{href:a.getAttribute("href")||""});}}catch(e){}},true);if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(sendSize);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}if(typeof MutationObserver!=="undefined"){new MutationObserver(sendSize).observe(document.documentElement,{childList:true,subtree:true,attributes:true});}window.addEventListener("load",sendSize);setTimeout(sendSize,80);setTimeout(sendSize,400);setInterval(sendSize,1000);}catch(e){}})();</script>`;
+  // Runs BEFORE ad scripts: strictly isolated in-memory shims inside the opaque-origin frame
+  // so ad networks checking localStorage/sessionStorage/cookie do not throw SecurityError and abort.
+  // Grants ZERO access to the host storefront origin, cookies, or storage.
+  const preShimScript = isScriptAd
+    ? `<script>(function(){try{var _mk=function(){var m=Object.create(null);return{getItem:function(k){return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},setItem:function(k,v){m[String(k)]=String(v);},removeItem:function(k){delete m[String(k)];},clear:function(){m=Object.create(null);},key:function(i){var ks=Object.keys(m);return ks[i]||null;},get length(){return Object.keys(m).length;}};};try{window.localStorage;}catch(e){try{Object.defineProperty(window,"localStorage",{value:_mk(),configurable:true});}catch(_){}}try{window.sessionStorage;}catch(e){try{Object.defineProperty(window,"sessionStorage",{value:_mk(),configurable:true});}catch(_){}}try{document.cookie;}catch(e){try{Object.defineProperty(document,"cookie",{get:function(){return"";},set:function(){},configurable:true});}catch(_){}}}catch(e){}})();</script>`
+    : "";
 
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;overflow-x:hidden;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1e293b;}img,video,iframe{max-width:100%;height:auto;}#tg-ad-wrap{width:100%;max-width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box;padding:2px;}#tg-ad-wrap>*{max-width:100%;box-sizing:border-box;}</style></head><body><div id="tg-ad-wrap">${bodyContent}</div>${bridgeScript}</body></html>`;
+  const bridgeScript = `<script>(function(){try{var ch=${JSON.stringify(channelId)};var lastH=0;var primaryScriptFailed=false;var reportedErr=false;function post(type,extra){try{window.parent.postMessage(Object.assign({type:type,id:ch},extra||{}),"*");}catch(e){}}function hasVisibleAd(){try{var w=document.getElementById("tg-ad-wrap");if(!w)return false;var media=w.querySelectorAll("iframe,img,svg,canvas,video,ins");for(var i=0;i<media.length;i++){var r=media[i].getBoundingClientRect();if(r.width>10&&r.height>10)return true;}var txt=(w.innerText||"").replace(/\\s+/g,"").trim();if(txt.length>4)return true;}catch(e){}return false;}function measure(){try{var w=document.getElementById("tg-ad-wrap")||document.body;var h=Math.max(w?w.scrollHeight:0,w?Math.ceil(w.getBoundingClientRect().height):0,document.body?document.body.scrollHeight:0);var frames=w?w.querySelectorAll("iframe"):[];for(var i=0;i<frames.length;i++){var attrH=parseInt(frames[i].getAttribute("height")||"0",10);var rectH=Math.ceil(frames[i].getBoundingClientRect().height||0);h=Math.max(h,attrH||0,rectH||0);}return h;}catch(e){return 0;}}function sendSize(){var h=measure();if(h>0&&Math.abs(h-lastH)>1){lastH=h;post("tg-html-block-resize",{height:Math.min(Math.max(h,50),2400)});}}window.addEventListener("error",function(ev){var t=ev&&ev.target;if(t&&t.tagName==="SCRIPT"&&t.getAttribute("src")){primaryScriptFailed=true;setTimeout(function(){if(primaryScriptFailed&&!reportedErr&&!hasVisibleAd()){reportedErr=true;post("tg-html-ad-error",{reason:"primary_script_blocked"});}},1800);}},true);document.addEventListener("click",function(ev){try{var a=ev.target&&ev.target.closest?ev.target.closest("a"):null;if(a){post("tg-html-ad-click",{href:a.getAttribute("href")||""});}}catch(e){}},true);if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(sendSize);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}if(typeof MutationObserver!=="undefined"){new MutationObserver(sendSize).observe(document.documentElement,{childList:true,subtree:true,attributes:true});}window.addEventListener("load",function(){sendSize();setTimeout(function(){if(!reportedErr&&!hasVisibleAd()&&primaryScriptFailed){reportedErr=true;post("tg-html-ad-error",{reason:"no_ad_rendered"});}},2500);});setTimeout(sendSize,100);setTimeout(sendSize,500);setTimeout(sendSize,1500);setInterval(sendSize,1200);}catch(e){}})();</script>`;
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;overflow-x:hidden;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1e293b;}img,video,iframe{max-width:100%;}#tg-ad-wrap{width:100%;max-width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box;padding:2px;}#tg-ad-wrap>*{max-width:100%;box-sizing:border-box;}</style>${preShimScript}</head><body><div id="tg-ad-wrap">${bodyContent}</div>${bridgeScript}</body></html>`;
 }

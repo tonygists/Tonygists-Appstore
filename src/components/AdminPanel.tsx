@@ -11288,6 +11288,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                             </span>
                             <span>Slot: {getAdPlacementLabel(htmlFormPlacement)}</span>
                           </div>
+                          {detectAdProvider(htmlFormCode) !== "HTML Banner" && (
+                            <div className="px-3 py-2 bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 rounded-xl text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
+                              <strong>{detectAdProvider(htmlFormCode)} note:</strong> Third-party ad networks may stay blank in preview if your browser has an ad blocker, if the domain is not approved in your ad dashboard, or before the ad is <strong>Published Live</strong>.
+                            </div>
+                          )}
                           {htmlFormCode.trim() ? (
                             <SandboxedHtmlAd
                               isPreview
@@ -11485,8 +11490,41 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                         <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300">
                                           {provider}
                                         </span>
+                                        <span className={`px-2 py-0.5 text-[9px] rounded-full font-black sm:hidden ${statusColor}`}>
+                                          {statusLabel}
+                                        </span>
                                       </div>
                                       <span className="text-[10px] text-slate-400 font-mono block">{block.id}</span>
+                                      {can("ads.manage") && check.reason !== "live" && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              const titleVal = block.title || (block as any).name || "Unnamed Ad";
+                                              const canonPl = normalizeAdPlacement(block.placement || (block as any).placementLocation);
+                                              const nowIso = new Date().toISOString();
+                                              const updatedBlock = {
+                                                ...block,
+                                                title: titleVal,
+                                                placement: canonPl,
+                                                html_code: codeVal,
+                                                status: "active" as const,
+                                                published: true,
+                                                visibility: "published" as const,
+                                                updated_at: nowIso,
+                                              };
+                                              await saveHtmlBlock(updatedBlock);
+                                              setHtmlBlocks((prev) => prev.map((b) => (b.id === block.id ? (updatedBlock as any) : b)));
+                                              setSuccessMsg(`"${titleVal}" is now published live!`);
+                                            } catch (err: any) {
+                                              setErrorMsg("Failed to publish ad: " + err?.message);
+                                            }
+                                          }}
+                                          className="mt-1 inline-flex items-center px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer sm:hidden"
+                                        >
+                                          Publish Live
+                                        </button>
+                                      )}
                                     </div>
                                   </td>
                                   <td className="py-3.5 px-4">

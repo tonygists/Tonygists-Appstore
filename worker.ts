@@ -308,7 +308,7 @@ function formatHtmlBlockRow(row: any): any {
   const code = row.html_code !== undefined ? row.html_code : (row.htmlContent !== undefined ? row.htmlContent : (row.html_content || row.code || ""));
   const name = row.title || row.name || "HTML Block";
   const placement = row.placement || row.placement_location || row.placementLocation || "homepage";
-  const status = row.status === "inactive" ? "inactive" : "active";
+  const status = row.status === "inactive" ? "inactive" : row.status === "paused" ? "paused" : "active";
   const published = row.published === 1 || row.published === true || row.visibility === "published";
   const now = new Date().toISOString();
   return {

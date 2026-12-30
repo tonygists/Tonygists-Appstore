@@ -2145,7 +2145,6 @@ function AppContent() {
       
       {/* GLOBAL HEADER BAR */}
       <header className="sticky top-0 z-40 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 py-2 sm:py-3.5 px-2 sm:px-4 flex flex-col gap-1 sm:gap-1.5" id="global-header">
-        {renderHtmlBlocksByPlacement("header")}
         <div className="max-w-7xl mx-auto w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-0.5 sm:gap-4 min-w-0">
           <div className="w-full sm:w-auto flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-1.5 gap-y-1 sm:gap-4 min-w-0 sm:flex-1">
             {/* Logo element */}
