@@ -1013,28 +1013,75 @@ try {
   console.warn("Failed to seed sqlite apps table:", e);
 }
 
-const CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "cad68148-e8f4-414b-b8d8-4734bdd6def0";
-const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || "";
-const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || "";
+const CF_D1_DATABASE_ID = String(process.env.CLOUDFLARE_D1_DATABASE_ID || "cad68148-e8f4-414b-b8d8-4734bdd6def0").trim().replace(/^["']|["']$/g, "");
+const CF_ACCOUNT_ID = String(process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || process.env.R2_ACCOUNT_ID || "").trim().replace(/^["']|["']$/g, "");
+const CF_API_TOKEN = String(process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN || "")
+  .trim()
+  .replace(/^["']|["']$/g, "")
+  .replace(/^Bearer\s+/i, "")
+  .trim();
 
-if (CF_API_TOKEN && CF_ACCOUNT_ID) {
-  console.log(`[Cloudflare D1] Direct REST API enabled for database: ${CF_D1_DATABASE_ID} (Account: ${CF_ACCOUNT_ID.slice(0, 6)}...)`);
-} else {
+let cfRestApiDisabled = !(CF_API_TOKEN && CF_ACCOUNT_ID);
+let cfRestApiVerified = false;
+let cfAuthNoticeLogged = false;
+let cfProbePromise: Promise<boolean> | null = null;
+
+if (cfRestApiDisabled) {
   console.log(`[Cloudflare D1] Running local SQLite database engine at data/tonygists_db.sqlite`);
 }
 
-let cfRestApiDisabled = false;
-let cfAuthNoticeLogged = false;
+async function ensureCloudflareD1RestReady(): Promise<boolean> {
+  if (cfRestApiDisabled || !CF_API_TOKEN || !CF_ACCOUNT_ID) return false;
+  if (cfRestApiVerified) return true;
+  if (cfProbePromise) return cfProbePromise;
 
-async function executeD1Sql(sql: string, params: any[] = []): Promise<any[]> {
-  // 1. Direct Cloudflare D1 Production REST API execution when credentials are configured and valid
-  if (!cfRestApiDisabled && CF_API_TOKEN && CF_ACCOUNT_ID) {
+  cfProbePromise = (async () => {
     try {
       const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${CF_D1_DATABASE_ID}/query`;
       const res = await fetch(cfUrl, {
         method: "POST",
         headers: {
-          "Authorization": `Bearer ${CF_API_TOKEN.trim()}`,
+          "Authorization": `Bearer ${CF_API_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ sql: "SELECT 1 as ok", params: [] }),
+      });
+      if (res.ok) {
+        const json = (await res.json().catch(() => ({}))) as any;
+        if (json?.success) {
+          cfRestApiVerified = true;
+          console.log(`[Cloudflare D1] Direct REST API verified for database: ${CF_D1_DATABASE_ID} (Account: ${CF_ACCOUNT_ID.slice(0, 6)}...)`);
+          return true;
+        }
+      }
+      cfRestApiDisabled = true;
+      if (!cfAuthNoticeLogged) {
+        cfAuthNoticeLogged = true;
+        console.log("[Cloudflare D1] Running local SQLite database engine at data/tonygists_db.sqlite (D1 REST API token inactive or lacks D1 access).");
+      }
+      return false;
+    } catch {
+      cfRestApiDisabled = true;
+      if (!cfAuthNoticeLogged) {
+        cfAuthNoticeLogged = true;
+        console.log("[Cloudflare D1] Running local SQLite database engine at data/tonygists_db.sqlite (D1 REST API unreachable).");
+      }
+      return false;
+    }
+  })();
+
+  return cfProbePromise;
+}
+
+async function executeD1Sql(sql: string, params: any[] = []): Promise<any[]> {
+  // 1. Direct Cloudflare D1 Production REST API execution only after verified auth check
+  if (await ensureCloudflareD1RestReady()) {
+    try {
+      const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${CF_D1_DATABASE_ID}/query`;
+      const res = await fetch(cfUrl, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${CF_API_TOKEN}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify({ sql, params })
@@ -1059,14 +1106,16 @@ async function executeD1Sql(sql: string, params: any[] = []): Promise<any[]> {
         }
       } else {
         const errJson = await res.json().catch(() => ({})) as any;
-        console.warn(`[Cloudflare D1 REST API Warning] HTTP ${res.status}:`, errJson?.errors || errJson);
-        // Fallback gracefully to in-process SQLite on non-200 responses
-        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 400 || errJson.errors?.[0]?.code === 10000 || errJson.errors?.[0]?.code === 1000) {
+        const errCode = Number(errJson?.errors?.[0]?.code || 0);
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 400 || errCode === 10000 || errCode === 1000) {
           cfRestApiDisabled = true;
+          cfRestApiVerified = false;
           if (!cfAuthNoticeLogged) {
             cfAuthNoticeLogged = true;
-            console.log("[Cloudflare D1] Cloudflare API Token or D1 ID returned HTTP non-200. Falling back smoothly to local SQLite database engine.");
+            console.log("[Cloudflare D1] Falling back smoothly to local SQLite database engine.");
           }
+        } else {
+          console.warn(`[Cloudflare D1 REST API Notice] HTTP ${res.status}`);
         }
       }
     } catch (cfErr: any) {
