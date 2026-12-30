@@ -45,6 +45,8 @@ import { DownloadProvider } from "./context/DownloadContext";
 import AndroidInstallerModal from "./components/AndroidInstallerModal";
 import AppSandboxOverlay from "./components/AppSandboxOverlay";
 import { PublicWebsitePopup } from "./components/PublicWebsitePopup";
+import SandboxedHtmlAd from "./components/SandboxedHtmlAd";
+import { matchesPlacementSlot, isAdActiveForVisitor } from "./lib/htmlAdSecurity";
 import { 
   signInWithPopup, 
   signInWithRedirect, 
@@ -116,7 +118,7 @@ function hasConsoleAccess(profile?: UserProfile | null): boolean {
   return ALL_PERMISSIONS.some((p) => hasUserPermission(profile, p.id));
 }
 
-function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings" {
+function getDefaultConsoleTab(profile?: UserProfile | null): "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings" {
   if (!profile) return "apps-manager";
   if (isProtectedOwnerEmail(profile.email) || normalizeUserRole(profile.role) === "super_admin") return "dashboard";
   if (hasUserPermission(profile, "analytics.view_all") || hasUserPermission(profile, "analytics.view_own")) return "dashboard";
@@ -152,6 +154,7 @@ function getUserRoleBadge(profile?: UserProfile | null): { label: string; classN
 const ADMIN_ROUTE_MAP: { [key: string]: string } = {
   "/admin/dashboard": "dashboard",
   "/admin/analytics": "analytics",
+  "/admin/download-monitoring": "download-monitoring",
   "/admin/apps": "apps-manager",
   "/admin/apps/publish": "add-app",
   "/admin/fraud-reports": "fraud-reports",
@@ -170,6 +173,7 @@ const ADMIN_ROUTE_MAP: { [key: string]: string } = {
 const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "dashboard": "/admin/dashboard",
   "analytics": "/admin/analytics",
+  "download-monitoring": "/admin/download-monitoring",
   "apps-manager": "/admin/apps",
   "add-app": "/admin/apps/publish",
   "apk-versions": "/admin/apk-versions",
@@ -185,45 +189,6 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "r2-settings": "/admin/r2"
 };
 
-function HtmlScriptBlockIframe({ blockId, rawCode, title }: { blockId: string; rawCode: string; title: string }) {
-  const [frameHeight, setFrameHeight] = useState<number>(120);
-  const msgChannelId = `tg_html_blk_${blockId}`;
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onMsg = (ev: MessageEvent) => {
-      if (!ev.data || ev.data.type !== "tg-html-block-resize" || ev.data.id !== msgChannelId) return;
-      const h = Number(ev.data.height);
-      if (Number.isFinite(h) && h >= 40 && h <= 2400) {
-        setFrameHeight(Math.ceil(h));
-      }
-    };
-    window.addEventListener("message", onMsg);
-    return () => window.removeEventListener("message", onMsg);
-  }, [msgChannelId]);
-
-  const parentHostJson = JSON.stringify(typeof window !== "undefined" ? window.location.hostname || "" : "");
-  const resizeHelperScript = `<script>(function(){try{window.__TG_PARENT_HOST__=${parentHostJson};var lastH=0;function send(){try{var root=document.getElementById("tg-html-wrap")||document.body;var h=Math.max(root?root.scrollHeight:0,document.body?document.body.scrollHeight:0,70);if(h&&Math.abs(h-lastH)>1){lastH=h;window.parent.postMessage({type:"tg-html-block-resize",id:${JSON.stringify(msgChannelId)},height:h},"*");}}catch(e){}}if(typeof ResizeObserver!=="undefined"){var ro=new ResizeObserver(send);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}if(typeof MutationObserver!=="undefined"){new MutationObserver(send).observe(document.documentElement,{childList:true,subtree:true,attributes:true});}window.addEventListener("load",send);setInterval(send,500);setTimeout(send,50);}catch(e){}})();</script>`;
-
-  const srcDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base target="_blank"><style>html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;overflow-x:hidden;font-family:system-ui,-apple-system,sans-serif;}#tg-html-wrap{width:100%;max-width:100%;display:flex;flex-direction:column;align-items:center;}#tg-html-wrap>*{max-width:100%;}#tonygists-countdown,[data-tonygists-countdown]{width:100%;}</style><script>window.__TG_PARENT_HOST__=${parentHostJson};</script></head><body><div id="tg-html-wrap">${rawCode}</div>${resizeHelperScript}</body></html>`;
-
-  return (
-    <div
-      className="html-block-render-frame reset-styles w-full overflow-hidden"
-      id={`html-block-rendered-${blockId}`}
-    >
-      <iframe
-        sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-top-navigation"
-        srcDoc={srcDoc}
-        style={{ height: `${frameHeight}px` }}
-        className="w-full border-0 block transition-[height] duration-150"
-        title={title || "Custom HTML Block"}
-        loading="lazy"
-      />
-    </div>
-  );
-}
-
 function AppContent() {
   // Theme state
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -232,44 +197,24 @@ function AppContent() {
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   });
 
-  // Dynamic HTML Code Block placement helper with script sandboxing and dual-field resilience
+  // Dynamic HTML Advertisement & Block renderer — isolated sandboxed iframe with schedule & device target checks
   const renderHtmlBlocksByPlacement = (placement: string) => {
     if (!Array.isArray(htmlBlocks) || htmlBlocks.length === 0) return null;
-    const activePublishedBlocks = htmlBlocks.filter(
-      b => (b.placement === placement || (b as any).placementLocation === placement) &&
-           (b.status === "active" || !(b as any).status) &&
-           (b.published === true || (b as any).visibility === "published")
-    );
+    const isMobile = typeof window !== "undefined" ? window.innerWidth < 768 : false;
+    const activePublishedBlocks = htmlBlocks.filter((b) => {
+      if (!matchesPlacementSlot(b.placement || (b as any).placementLocation, placement)) {
+        return false;
+      }
+      const code = b.html_code || (b as any).htmlContent || (b as any).code || "";
+      if (!code.trim()) return false;
+      return isAdActiveForVisitor(b, { isMobileViewport: isMobile }).eligible;
+    });
     if (activePublishedBlocks.length === 0) return null;
     return (
       <div className="html-placement-wrapper space-y-4 my-4" id={`html-placement-${placement}`}>
-        {activePublishedBlocks.map((block) => {
-          const rawCode = block.html_code || (block as any).htmlContent || (block as any).code || "";
-          if (!rawCode.trim()) return null;
-
-          // If block contains script tags (e.g. ads, tracking, widgets), sandbox in an auto-resizing isolated iframe
-          const containsScript = /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi.test(rawCode);
-
-          if (containsScript) {
-            return (
-              <HtmlScriptBlockIframe
-                key={block.id}
-                blockId={block.id}
-                rawCode={rawCode}
-                title={block.title || "Custom HTML Block"}
-              />
-            );
-          }
-
-          return (
-            <div
-              key={block.id}
-              className="html-block-render reset-styles"
-              dangerouslySetInnerHTML={{ __html: rawCode }}
-              id={`html-block-rendered-${block.id}`}
-            />
-          );
-        })}
+        {activePublishedBlocks.map((block) => (
+          <SandboxedHtmlAd key={block.id} block={block} />
+        ))}
       </div>
     );
   };
@@ -329,7 +274,7 @@ function AppContent() {
   const [notifications, setNotifications] = useState<SystemNotification[]>(DEFAULT_NOTIFICATIONS);
   const [activeView, setActiveView] = useState<"landing" | "details" | "admin" | "wishlist" | "downloads" | "security" | "about" | "contact" | "faq" | "policies" | "terms" | "privacy" | "sitemap">("landing");
   const [policySection, setPolicySection] = useState<"all" | "download" | "submission" | "security" | "refund">("all");
-  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
+  const [adminActiveTab, setAdminActiveTab] = useState<"dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings">("dashboard");
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null);
 
   // Notifications drawer state
@@ -760,11 +705,31 @@ function AppContent() {
     }
     syncUserDataAndNotifs();
 
+    const handleHtmlBlocksChanged = () => {
+      getHtmlBlocks(true)
+        .then((blocks) => {
+          if (Array.isArray(blocks)) setHtmlBlocks(blocks);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
+
     return () => {
       unsubscribe();
       window.removeEventListener("tonygists_download_updated", handleDownloadUpdated);
+      window.removeEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
     };
   }, []);
+
+  useEffect(() => {
+    if (activeView === "landing") {
+      getHtmlBlocks(true)
+        .then((blocks) => {
+          if (Array.isArray(blocks)) setHtmlBlocks(blocks);
+        })
+        .catch(() => {});
+    }
+  }, [activeView]);
 
   // Keep userProfile synchronized across dashboards, tab switches, and window focus
   useEffect(() => {
@@ -1077,6 +1042,8 @@ function AppContent() {
 
       const titleMap: { [key: string]: string } = {
         "dashboard": "Admin Dashboard - Tonygists Market Manager",
+        "analytics": "Store & Download Analytics - Admin Console",
+        "download-monitoring": "App Download Monitoring - Admin Console",
         "apps-manager": "Manage Apps - Tonygists App Catalog",
         "add-app": "Publish App - Tonygists Publisher Hub",
         "fraud-reports": "Fraud Reports - Admin Console",
@@ -1087,6 +1054,7 @@ function AppContent() {
         "play-store": "Google Play & SEO - Admin Console",
         "countdowns": "Smart Countdown Manager - Admin Console",
         "popups": "Popup Management - Admin Console",
+        "html-code": "HTML Code Manager - Admin Console",
         "apk-versions": "APK Version Management - Admin Console"
       };
 
@@ -1183,7 +1151,7 @@ function AppContent() {
     }
   }, [activeView, selectedAppId, apps, adminActiveTab]);
 
-  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings") => {
+  const handleAdminTabChange = (tab: "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings") => {
     setAdminActiveTab(tab);
     const targetPath = ADMIN_TAB_TO_ROUTE[tab] || "/admin/dashboard";
     if (window.location.pathname !== targetPath) {
@@ -2489,7 +2457,7 @@ function AppContent() {
         </nav>
       </header>
 
-      {renderHtmlBlocksByPlacement("top_of_page")}
+      {activeView !== "landing" && activeView !== "admin" && renderHtmlBlocksByPlacement("top_of_dashboard")}
 
       {/* CORE VIEWPORT CANVAS CONTAINER */}
       <main className="flex-1 py-6 max-w-7xl mx-auto w-full px-4" id="main-content-canvas">
@@ -2566,9 +2534,16 @@ function AppContent() {
                 renderHtmlBlocks={renderHtmlBlocksByPlacement}
                 hasCustomHomepageCountdown={htmlBlocks.some((b) => {
                   const pl = b.placement || (b as any).placementLocation;
-                  const active = (b.status === "active" || !(b as any).status) && (b.published === true || (b as any).visibility === "published");
+                  const matches =
+                    matchesPlacementSlot(pl, "top_of_dashboard") ||
+                    matchesPlacementSlot(pl, "below_welcome") ||
+                    matchesPlacementSlot(pl, "between_listings");
                   const code = b.html_code || (b as any).htmlContent || (b as any).code || "";
-                  return active && (pl === "homepage" || pl === "top_of_page" || pl === "between_content") && (code.includes("countdown-widget.js") || code.includes("tonygists-countdown"));
+                  return (
+                    matches &&
+                    isAdActiveForVisitor(b).eligible &&
+                    (code.includes("countdown-widget.js") || code.includes("tonygists-countdown"))
+                  );
                 })}
               />
             )}
@@ -2944,14 +2919,11 @@ function AppContent() {
             )}
           </AnimatePresence>
         )}
-        {renderHtmlBlocksByPlacement("custom_page")}
+        {activeView !== "landing" && activeView !== "admin" && renderHtmlBlocksByPlacement("dedicated_section")}
       </main>
 
       {/* FOOTER METADATA DETAILS */}
       <footer className="bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800/80 py-10 px-4 mt-auto transition-colors flex flex-col gap-6" id="global-footer">
-        <div className="max-w-7xl mx-auto w-full">
-          {renderHtmlBlocksByPlacement("footer")}
-        </div>
         <div className="max-w-7xl mx-auto grid grid-cols-1 sm:grid-cols-3 gap-8 text-xs font-semibold text-slate-500 w-full" id="footer-grid">
           
           <div className="space-y-4" id="footer-col-1">
@@ -3078,7 +3050,12 @@ function AppContent() {
         </div>
 
         <div className="max-w-7xl mx-auto border-t border-slate-50 dark:border-slate-800/60 mt-8 pt-4 flex flex-col sm:flex-row items-center justify-between gap-4 text-[11px] text-slate-400" id="footer-copyright-strip">
-          <span>{t("copyright")}</span>
+          <div className="flex flex-col gap-1">
+            <span>{t("copyright")}</span>
+            <span className="text-[10px] text-slate-400">
+              Download requests record basic device type, browser, and approximate IP country/region metrics for platform security and analytics (no GPS location is collected).
+            </span>
+          </div>
           <div className="flex flex-wrap gap-4 items-center" id="footer-legal-links">
             {(() => {
               const isAdmin = isProtectedOwnerEmail(userProfile?.email) || ["super_admin", "admin"].includes(normalizeUserRole(userProfile?.role)) || hasUserPermission(userProfile, "settings.seo_manage");

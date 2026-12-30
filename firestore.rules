@@ -1,9 +1,81 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'tonygists2@gmail.com' ||
+        request.auth.token.email == 'tonygiststv@gmail.com' ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'super_admin'])
+      );
+    }
+
+    // Public catalog read; admin-only writes
+    match /apps/{appId} {
       allow read: if true;
-      allow write: if request.auth != null;
+      allow write: if isAdmin();
+    }
+
+    // Public published reviews read; signed-in create own / admin moderate
+    match /reviews/{reviewId} {
+      allow read: if resource.data.status == 'published' || isAdmin();
+      allow create: if isSignedIn();
+      allow update, delete: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+    }
+
+    // Published HTML ads readable publicly; drafts and edits restricted to admins
+    match /html_blocks/{blockId} {
+      allow read: if (resource.data.published == true && resource.data.status == 'active') || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Private visitor, download tracking, email alert logs, and ad telemetry: strictly admin-only read
+    match /downloads/{docId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if false; // Written exclusively via authenticated/rate-limited backend API
+    }
+
+    match /download_email_notifications/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /analytics_events/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /html_ad_events/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /email_logs/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Storefront user profiles: owner or admin only
+    match /users/{userId} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow create: if isSignedIn() && request.auth.uid == userId;
+      allow update: if isAdmin() || (isSignedIn() && request.auth.uid == userId && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'permissions', 'adminPrivileges', 'isPremium']));
+      allow delete: if isAdmin();
+    }
+
+    // Admin configuration documents
+    match /settings/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /notifications/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if isAdmin();
     }
   }
 }

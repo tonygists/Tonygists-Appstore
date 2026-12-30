@@ -137,6 +137,18 @@ import CountdownManager from "./CountdownManager";
 import PopupManagement from "./PopupManagement";
 import GreetingClockCard from "./GreetingClockCard";
 import AutoReviewManager from "./AutoReviewManager";
+import DownloadMonitoringPanel from "./DownloadMonitoringPanel";
+import SandboxedHtmlAd from "./SandboxedHtmlAd";
+import {
+  AD_PLACEMENT_OPTIONS,
+  AdDeviceTarget,
+  detectAdProvider,
+  getAdPlacementLabel,
+  isAdActiveForVisitor,
+  normalizeAdDeviceTarget,
+  normalizeAdPlacement,
+  validateAdHtmlCode,
+} from "../lib/htmlAdSecurity";
 import { formatLagosDateTime, pickFraudReportTimestamp } from "../lib/dateFormat";
 import {
   ALL_PERMISSIONS,
@@ -153,6 +165,7 @@ import {
 const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
   "dashboard": "/admin/dashboard",
   "analytics": "/admin/analytics",
+  "download-monitoring": "/admin/download-monitoring",
   "apps-manager": "/admin/apps",
   "add-app": "/admin/apps/publish",
   "apk-versions": "/admin/apk-versions",
@@ -172,8 +185,8 @@ interface AdminPanelProps {
   userEmail: string;
   onAppModified: () => void | Promise<void>;
   onNotificationsUpdated?: () => void | Promise<void>;
-  activeTab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings";
-  onTabChange: (tab: "dashboard" | "analytics" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings") => void;
+  activeTab: "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings";
+  onTabChange: (tab: "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings") => void;
   currentUserProfile?: UserProfile | null;
 }
 
@@ -343,6 +356,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const tabVisibility: Record<AdminPanelProps["activeTab"], boolean> = {
     "dashboard": isAdmin || can("analytics.view_all") || can("analytics.view_own") || can("apps.create") || can("apps.edit_all"),
     "analytics": can("analytics.view_all") || can("analytics.view_own"),
+    "download-monitoring": can("analytics.view_all") || can("analytics.view_own"),
     "apps-manager": can("apps.create") || can("apps.edit_all") || can("apps.edit_own") || can("apps.publish") || can("apps.delete") || can("apps.upload_apk") || isAdmin,
     "add-app": isEditing ? (can("apps.edit_all") || can("apps.edit_own") || can("apps.upload_apk")) : can("apps.create"),
     "apk-versions": can("apps.upload_apk") || can("apps.manage_versions") || can("apps.manage_releases") || isAdmin,
@@ -664,12 +678,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
   const [isLoadingHtml, setIsLoadingHtml] = useState(false);
   const [editingHtmlBlock, setEditingHtmlBlock] = useState<HtmlBlock | null>(null);
   const [htmlFormName, setHtmlFormName] = useState("");
-  const [htmlFormPlacement, setHtmlFormPlacement] = useState<string>("homepage");
+  const [htmlFormPlacement, setHtmlFormPlacement] = useState<string>("below_welcome");
   const [htmlFormCode, setHtmlFormCode] = useState("");
-  const [htmlFormStatus, setHtmlFormStatus] = useState<"active" | "inactive">("active");
+  const [htmlFormStatus, setHtmlFormStatus] = useState<"active" | "paused" | "inactive">("active");
   const [htmlFormPublished, setHtmlFormPublished] = useState(false);
+  const [htmlFormDeviceTarget, setHtmlFormDeviceTarget] = useState<AdDeviceTarget>("all");
+  const [htmlFormStartDate, setHtmlFormStartDate] = useState("");
+  const [htmlFormExpiryDate, setHtmlFormExpiryDate] = useState("");
+  const [htmlFilterPlacement, setHtmlFilterPlacement] = useState<string>("ALL");
   const [htmlPreviewActive, setHtmlPreviewActive] = useState(false);
   const [previewModalBlock, setPreviewModalBlock] = useState<HtmlBlock | null>(null);
+  const [htmlDeleteConfirmBlock, setHtmlDeleteConfirmBlock] = useState<HtmlBlock | null>(null);
 
   const loadHtmlDiagnostics = async () => {
     setIsLoadingDiagnostics(true);
@@ -4171,6 +4190,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
               groupTitle: "Download Management",
               tabs: [
                 { id: "apk-versions", label: t("APK Versions", "APK Versions"), icon: Layers, show: tabVisibility["apk-versions"] },
+                { id: "download-monitoring", label: t("Download Monitoring", "Download Monitoring"), icon: Download, show: tabVisibility["download-monitoring"] },
                 { id: "analytics", label: t("Analytics", "Analytics"), icon: Activity, show: tabVisibility["analytics"], count: r2Analytics?.realtimeActiveVisitors || 0 },
                 { id: "r2-settings", label: t("Storage & Email", "Storage & Email"), icon: HardDrive, show: tabVisibility["r2-settings"] },
               ],
@@ -4300,6 +4320,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         <span className="text-slate-300 dark:text-slate-700">/</span>
         <span className="text-slate-900 dark:text-white capitalize font-black">
           {activeTab === "analytics" ? "Store & Download Analytics" :
+           activeTab === "download-monitoring" ? "App Download Monitoring" :
            activeTab === "apps-manager" ? "Manage Apps" :
            activeTab === "add-app" ? (isEditing ? "Edit App" : "Publish App") :
            activeTab === "fraud-reports" ? "Fraud Reports" :
@@ -4308,7 +4329,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
            activeTab === "countdowns" ? "Smart Countdown Manager" :
            activeTab === "popups" ? "Popup Management" :
            activeTab === "r2-settings" ? "Storage & Email Diagnostics" :
-           activeTab === "html-code" ? "HTML Code Manager" :
+           activeTab === "html-code" ? "HTML Advertisement Manager" :
            activeTab.replace("-", " ")}
         </span>
       </nav>
@@ -5190,6 +5211,13 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
           {activeTab === "analytics" && tabVisibility["analytics"] && (
             <div className="animate-fade-in" id="admin-analytics-view">
               <AnalyticsDashboard userEmail={userEmail} apps={apps} />
+            </div>
+          )}
+
+          {/* APP DOWNLOAD MONITORING TAB */}
+          {activeTab === "download-monitoring" && tabVisibility["download-monitoring"] && (
+            <div className="animate-fade-in" id="admin-download-monitoring-view">
+              <DownloadMonitoringPanel userEmail={effectiveEmail} isSuperAdmin={isSuperAdmin} apps={apps} />
             </div>
           )}
 
@@ -10934,727 +10962,732 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
             </div>
           )}
 
-          {/* HTML CODE MANAGER TAB */}
-          {activeTab === "html-code" && tabVisibility["html-code"] && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8 animate-fade-in" id="html-code-container">
-              {/* Header */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
-                <div>
-                  <h3 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
-                    <Code className="h-5 w-5 text-indigo-500" />
-                    HTML Code Manager
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Create, manage, and inject custom HTML blocks into various locations on the public marketplace storefront.
-                  </p>
+          {/* HTML ADVERTISEMENT & CODE MANAGER TAB */}
+          {activeTab === "html-code" && tabVisibility["html-code"] && (() => {
+            const startNewHtmlBlock = () => {
+              setEditingHtmlBlock({
+                id: `html_${Date.now()}`,
+                title: "",
+                placement: "below_welcome",
+                html_code: "",
+                status: "active",
+                published: false,
+                device_target: "all",
+                start_date: null,
+                expiry_date: null,
+                created_by: userEmail,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                audit_logs: []
+              });
+              setHtmlFormName("");
+              setHtmlFormPlacement("below_welcome");
+              setHtmlFormCode("");
+              setHtmlFormStatus("active");
+              setHtmlFormPublished(false);
+              setHtmlFormDeviceTarget("all");
+              setHtmlFormStartDate("");
+              setHtmlFormExpiryDate("");
+              setHtmlPreviewActive(false);
+            };
+
+            const startEditHtmlBlock = (block: HtmlBlock) => {
+              const blockCode = block.html_code || (block as any).htmlContent || "";
+              const blockTitle = block.title || (block as any).name || "";
+              const blockPlacement = normalizeAdPlacement(block.placement || (block as any).placementLocation);
+              const rawStatus = String(block.status || "active").toLowerCase();
+              const normalizedStatus: "active" | "paused" | "inactive" =
+                rawStatus === "inactive" ? "inactive" : rawStatus === "paused" ? "paused" : "active";
+              const toInputDate = (val?: string | null) => {
+                if (!val) return "";
+                const d = new Date(val);
+                if (Number.isNaN(d.getTime())) return String(val).slice(0, 16);
+                return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+              };
+
+              setEditingHtmlBlock(block);
+              setHtmlFormName(blockTitle);
+              setHtmlFormPlacement(blockPlacement);
+              setHtmlFormCode(blockCode);
+              setHtmlFormStatus(normalizedStatus);
+              setHtmlFormPublished(block.published ?? ((block as any).visibility === "published" || false));
+              setHtmlFormDeviceTarget(normalizeAdDeviceTarget(block.device_target || (block as any).deviceTarget));
+              setHtmlFormStartDate(toInputDate(block.start_date ?? (block as any).startDate));
+              setHtmlFormExpiryDate(toInputDate(block.expiry_date ?? (block as any).expiryDate));
+              setHtmlPreviewActive(false);
+            };
+
+            const persistHtmlBlock = async (publishOverride?: boolean) => {
+              if (!htmlFormName.trim()) {
+                setErrorMsg("Please specify a descriptive advertisement or block name.");
+                return;
+              }
+              const validation = validateAdHtmlCode(htmlFormCode);
+              if (!validation.ok) {
+                setErrorMsg(validation.error || "Invalid HTML advertisement code.");
+                return;
+              }
+              const isPublished = publishOverride !== undefined ? publishOverride : htmlFormPublished;
+              setIsLoadingHtml(true);
+              setErrorMsg(null);
+              try {
+                const nowStr = new Date().toISOString();
+                const existingLogs = editingHtmlBlock?.audit_logs || [];
+                const updatedLogs = [
+                  ...existingLogs,
+                  {
+                    timestamp: nowStr,
+                    performed_by: userEmail,
+                    action: existingLogs.length === 0 ? "created" : "updated"
+                  }
+                ];
+                const canonPlacement = normalizeAdPlacement(htmlFormPlacement);
+                const startIso = htmlFormStartDate ? new Date(htmlFormStartDate).toISOString() : null;
+                const expiryIso = htmlFormExpiryDate ? new Date(htmlFormExpiryDate).toISOString() : null;
+                const updatedBlock: HtmlBlock = {
+                  ...(editingHtmlBlock || {}),
+                  id: editingHtmlBlock?.id || `html_${Date.now()}`,
+                  title: htmlFormName.trim(),
+                  name: htmlFormName.trim(),
+                  placement: canonPlacement,
+                  placementLocation: canonPlacement,
+                  html_code: htmlFormCode,
+                  htmlContent: htmlFormCode,
+                  status: isPublished && htmlFormStatus === "inactive" ? "active" : htmlFormStatus,
+                  published: isPublished,
+                  visibility: isPublished ? "published" : "draft",
+                  device_target: htmlFormDeviceTarget,
+                  deviceTarget: htmlFormDeviceTarget,
+                  start_date: startIso,
+                  startDate: startIso,
+                  expiry_date: expiryIso,
+                  expiryDate: expiryIso,
+                  updated_at: nowStr,
+                  updatedAt: nowStr,
+                  created_at: editingHtmlBlock?.created_at || (editingHtmlBlock as any)?.createdAt || nowStr,
+                  createdAt: editingHtmlBlock?.created_at || (editingHtmlBlock as any)?.createdAt || nowStr,
+                  audit_logs: updatedLogs,
+                  created_by: editingHtmlBlock?.created_by || (editingHtmlBlock as any)?.createdBy || userEmail,
+                  createdBy: editingHtmlBlock?.created_by || (editingHtmlBlock as any)?.createdBy || userEmail
+                } as any;
+
+                await saveHtmlBlock(updatedBlock);
+                setSuccessMsg(
+                  `Advertisement "${htmlFormName.trim()}" ${isPublished ? "saved and published live" : "saved as draft"}!`
+                );
+                setEditingHtmlBlock(null);
+                const refreshed = await getHtmlBlocks(true);
+                setHtmlBlocks(refreshed);
+                loadHtmlDiagnostics();
+              } catch (err: any) {
+                setErrorMsg("Error saving HTML Advertisement: " + (err?.message || String(err)));
+              } finally {
+                setIsLoadingHtml(false);
+              }
+            };
+
+            const validationPreview = validateAdHtmlCode(htmlFormCode);
+            const filteredBlocks = htmlBlocks.filter((b) => {
+              if (htmlFilterPlacement === "ALL") return true;
+              return normalizeAdPlacement(b.placement || (b as any).placementLocation) === htmlFilterPlacement;
+            });
+
+            return (
+              <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-8 animate-fade-in" id="html-code-container">
+                {/* Header */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+                  <div>
+                    <h3 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+                      <Code className="h-5 w-5 text-indigo-500" />
+                      HTML Advertisement &amp; Code Manager
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Create, schedule, preview, pause, and publish Google AdSense, Adsterra, or custom HTML banners inside isolated storefront slots.
+                    </p>
+                  </div>
+
+                  {!editingHtmlBlock && can("ads.manage") && (
+                    <button
+                      type="button"
+                      onClick={startNewHtmlBlock}
+                      className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+                      id="add-new-html-block-btn"
+                    >
+                      <Plus className="h-4 w-4" /> Add HTML Advertisement
+                    </button>
+                  )}
                 </div>
 
-                {!editingHtmlBlock && can("ads.manage") && (
-                  <button
-                    onClick={() => {
-                      setEditingHtmlBlock({
-                        id: `html_${Date.now()}`,
-                        title: "",
-                        placement: "homepage",
-                        html_code: "",
-                        status: "active",
-                        published: false,
-                        created_by: userEmail,
-                        created_at: new Date().toISOString(),
-                        updated_at: new Date().toISOString(),
-                        audit_logs: []
-                      });
-                      setHtmlFormName("");
-                      setHtmlFormPlacement("homepage");
-                      setHtmlFormCode("");
-                      setHtmlFormStatus("active");
-                      setHtmlFormPublished(false);
-                      setHtmlPreviewActive(false);
-                    }}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
-                    id="add-new-html-block-btn"
-                  >
-                    <Plus className="h-4 w-4" /> Add HTML Block
-                  </button>
-                )}
-              </div>
-
-              {/* EDITOR FORM VIEW */}
-              {editingHtmlBlock ? (
-                <div className="space-y-6 max-w-4xl" id="html-editor-form">
-                  <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-850">
-                    <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                      {editingHtmlBlock.title ? `Editing: ${editingHtmlBlock.title}` : "Create New HTML Block"}
-                    </span>
-                    <button
-                      onClick={() => setEditingHtmlBlock(null)}
-                      className="text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-bold transition-colors cursor-pointer"
-                    >
-                      Back to list
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Block Name (for identification)</label>
-                      <input
-                        type="text"
-                        value={htmlFormName}
-                        onChange={(e) => setHtmlFormName(e.target.value)}
-                        placeholder="e.g. Black Friday Promotional Banner"
-                        className="w-full text-xs px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-slate-900 dark:text-white font-medium"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Placement / Location</label>
-                      <select
-                        value={htmlFormPlacement}
-                        onChange={(e) => setHtmlFormPlacement(e.target.value)}
-                        className="w-full text-xs px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
-                      >
-                        <option value="header">Header (Top Navbar/Inject)</option>
-                        <option value="top_of_page">Top of Page (Alert/Notice Area)</option>
-                        <option value="homepage">Homepage Banner Block</option>
-                        <option value="between_content">Between Content Sections</option>
-                        <option value="sidebar">Sidebar Widget Area</option>
-                        <option value="footer">Footer Section</option>
-                        <option value="custom_page">Custom HTML Static Area</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Toggle switches */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50/50 dark:bg-slate-800/10 p-4 rounded-2xl border border-slate-100 dark:border-slate-800">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <span className="text-xs font-extrabold text-slate-700 dark:text-slate-300 block">Enable Block</span>
-                        <span className="text-[10px] text-slate-500">Toggle whether this HTML is active.</span>
-                      </div>
+                {/* EDITOR FORM VIEW */}
+                {editingHtmlBlock ? (
+                  <div className="space-y-6 max-w-4xl" id="html-editor-form">
+                    <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl border border-slate-100 dark:border-slate-850">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        {editingHtmlBlock.title ? `Editing: ${editingHtmlBlock.title}` : "Create New HTML Advertisement"}
+                      </span>
                       <button
-                        onClick={() => setHtmlFormStatus(htmlFormStatus === "active" ? "inactive" : "active")}
-                        className={`w-11 h-6 rounded-full transition-colors flex items-center p-0.5 ${
-                          htmlFormStatus === "active" ? "bg-emerald-500" : "bg-slate-300 dark:bg-slate-700"
-                        }`}
+                        type="button"
+                        onClick={() => setEditingHtmlBlock(null)}
+                        className="text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-bold transition-colors cursor-pointer"
                       >
-                        <span className={`bg-white w-5 h-5 rounded-full shadow-md transform transition-transform ${
-                          htmlFormStatus === "active" ? "translate-x-5" : "translate-x-0"
-                        }`} />
+                        Back to list
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between border-t sm:border-t-0 sm:border-l border-slate-100 dark:border-slate-800 pt-3 sm:pt-0 sm:pl-4">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <div>
-                        <span className="text-xs font-extrabold text-slate-700 dark:text-slate-300 block">Publish Live</span>
-                        <span className="text-[10px] text-slate-500">Directly publish live to public readers.</span>
-                      </div>
-                      <button
-                        onClick={() => setHtmlFormPublished(!htmlFormPublished)}
-                        className={`w-11 h-6 rounded-full transition-colors flex items-center p-0.5 ${
-                          htmlFormPublished ? "bg-indigo-600" : "bg-slate-300 dark:bg-slate-700"
-                        }`}
-                      >
-                        <span className={`bg-white w-5 h-5 rounded-full shadow-md transform transition-transform ${
-                          htmlFormPublished ? "translate-x-5" : "translate-x-0"
-                        }`} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Code Editor Tabs: Code vs Preview */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
-                      <div className="flex gap-2">
-                        <button
-                          onClick={() => setHtmlPreviewActive(false)}
-                          className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
-                            !htmlPreviewActive 
-                              ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900" 
-                              : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                          }`}
-                        >
-                          Raw HTML Code
-                        </button>
-                        <button
-                          onClick={() => setHtmlPreviewActive(true)}
-                          className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
-                            htmlPreviewActive 
-                              ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900" 
-                              : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                          }`}
-                        >
-                          Live Preview
-                        </button>
-                      </div>
-                      <span className="text-[10px] text-slate-400 font-mono">HTML5 / standard classes supported</span>
-                    </div>
-
-                    {!htmlPreviewActive ? (
-                      <div className="relative">
-                        <textarea
-                          value={htmlFormCode}
-                          onChange={(e) => setHtmlFormCode(e.target.value)}
-                          rows={14}
-                          placeholder="<!-- Paste or enter your custom HTML code here -->&#10;<div class='p-4 bg-indigo-50 border border-indigo-200 text-indigo-800 rounded-xl'>&#10;  <h4 class='font-bold'>Special Announcement</h4>&#10;  <p class='text-xs'>We are live with HTML blocks!</p>&#10;</div>"
-                          className="w-full font-mono text-[11px] p-4 bg-slate-950 text-emerald-400 border border-slate-800 rounded-2xl focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
-                          id="html-raw-code-textarea"
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Advertisement / Block Name</label>
+                        <input
+                          type="text"
+                          value={htmlFormName}
+                          onChange={(e) => setHtmlFormName(e.target.value)}
+                          placeholder="e.g. Adsterra 468x60 Leaderboard"
+                          className="w-full text-xs px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent text-slate-900 dark:text-white font-medium"
                         />
                       </div>
-                    ) : (
-                      <div className="min-h-[300px] p-2 bg-slate-50 dark:bg-slate-950/40 rounded-2xl border border-slate-100 dark:border-slate-850 overflow-hidden flex flex-col">
-                        <div className="flex items-center justify-between px-3 py-1.5 bg-slate-100 dark:bg-slate-800/60 rounded-lg text-[10px] text-slate-500 font-mono mb-2">
-                          <span className="flex items-center gap-1.5 font-bold">
-                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                            Sandboxed Isolated Preview
-                          </span>
-                          <span>Placement: {htmlFormPlacement}</span>
-                        </div>
-                        {htmlFormCode.trim() ? (
-                          <iframe
-                            title="HTML Block Live Sandbox Preview"
-                            sandbox="allow-scripts allow-same-origin allow-popups"
-                            srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><script src="https://cdn.tailwindcss.com"></script><style>body{margin:0;padding:12px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1e293b;background:transparent;}img{max-width:100%;height:auto;}</style></head><body>${htmlFormCode}</body></html>`}
-                            className="w-full h-[320px] bg-white rounded-xl border border-slate-200 dark:border-slate-800 shadow-inner"
-                          />
-                        ) : (
-                          <div className="flex flex-col items-center justify-center py-16 text-slate-400 dark:text-slate-600 gap-2">
-                            <Eye className="h-8 w-8 stroke-[1.5]" />
-                            <span className="text-xs font-bold">Code is empty. Write some HTML to preview it live.</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
 
-                  {/* Audit Logs History */}
-                  {editingHtmlBlock.audit_logs && editingHtmlBlock.audit_logs.length > 0 && (
-                    <div className="space-y-2 p-4 bg-slate-50/50 dark:bg-slate-800/10 rounded-2xl border border-slate-100 dark:border-slate-800">
-                      <label className="text-[10px] font-black uppercase text-slate-400 block tracking-wide">Block Modification Audit Logs</label>
-                      <div className="space-y-1.5 max-h-32 overflow-y-auto">
-                        {editingHtmlBlock.audit_logs.map((log, lIdx) => (
-                          <div key={lIdx} className="text-[10px] flex items-center justify-between text-slate-600 dark:text-slate-400 font-medium">
-                            <span className="flex items-center gap-1">
-                              <span className="font-bold text-indigo-500">{log.action === "created" ? "Created" : "Updated"}</span> by {log.performed_by}
-                            </span>
-                            <span className="text-slate-400">{new Date(log.timestamp).toLocaleString()}</span>
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Placement Slot</label>
+                        <select
+                          value={htmlFormPlacement}
+                          onChange={(e) => setHtmlFormPlacement(e.target.value)}
+                          className="w-full text-xs px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
+                        >
+                          {AD_PLACEMENT_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Device Visibility Target</label>
+                        <select
+                          value={htmlFormDeviceTarget}
+                          onChange={(e) => setHtmlFormDeviceTarget(e.target.value as AdDeviceTarget)}
+                          className="w-full text-xs px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
+                        >
+                          <option value="all">All Devices (Desktop &amp; Mobile)</option>
+                          <option value="desktop">Desktop Only</option>
+                          <option value="mobile">Mobile Only</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Scheduling & Lifecycle */}
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4 bg-slate-50/70 dark:bg-slate-800/30 p-4 rounded-2xl border border-slate-100 dark:border-slate-800">
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Lifecycle State</label>
+                        <select
+                          value={htmlFormStatus}
+                          onChange={(e) => setHtmlFormStatus(e.target.value as "active" | "paused" | "inactive")}
+                          className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-semibold"
+                        >
+                          <option value="active">Active (Eligible to serve)</option>
+                          <option value="paused">Paused (Temporarily hidden)</option>
+                          <option value="inactive">Disabled</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Publish Live</label>
+                        <button
+                          type="button"
+                          onClick={() => setHtmlFormPublished(!htmlFormPublished)}
+                          className={`w-full px-3 py-2 rounded-xl text-xs font-black border transition-colors cursor-pointer ${
+                            htmlFormPublished
+                              ? "bg-indigo-600 text-white border-indigo-600"
+                              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                          }`}
+                        >
+                          {htmlFormPublished ? "Published Live" : "Draft Only"}
+                        </button>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Start Date (Optional)</label>
+                        <input
+                          type="datetime-local"
+                          value={htmlFormStartDate}
+                          onChange={(e) => setHtmlFormStartDate(e.target.value)}
+                          className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-extrabold text-slate-500 uppercase mb-1">Expiry Date (Optional)</label>
+                        <input
+                          type="datetime-local"
+                          value={htmlFormExpiryDate}
+                          onChange={(e) => setHtmlFormExpiryDate(e.target.value)}
+                          className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Validation warnings */}
+                    {validationPreview.warnings.length > 0 && (
+                      <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-300 space-y-1">
+                        {validationPreview.warnings.map((w, idx) => (
+                          <div key={idx} className="flex items-center gap-1.5 font-semibold">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span>{w}</span>
                           </div>
                         ))}
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {/* Actions buttons */}
-                  <div className="flex gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-                    <button
-                      onClick={async () => {
-                        if (!htmlFormName.trim()) {
-                          setErrorMsg("Please specify a descriptive name for this block.");
-                          return;
-                        }
-                        setIsLoadingHtml(true);
-                        try {
-                          const nowStr = new Date().toISOString();
-                          const existingLogs = editingHtmlBlock.audit_logs || [];
-                          const updatedLogs = [
-                            ...existingLogs,
-                            {
-                              timestamp: nowStr,
-                              performed_by: userEmail,
-                              action: existingLogs.length === 0 ? "created" : "updated"
-                            }
-                          ];
-
-                          const updatedBlock: HtmlBlock = {
-                            ...editingHtmlBlock,
-                            id: editingHtmlBlock.id || `html_${Date.now()}`,
-                            title: htmlFormName.trim(),
-                            name: htmlFormName.trim(),
-                            placement: htmlFormPlacement,
-                            placementLocation: htmlFormPlacement,
-                            html_code: htmlFormCode,
-                            htmlContent: htmlFormCode,
-                            status: htmlFormStatus,
-                            published: htmlFormPublished,
-                            visibility: htmlFormPublished ? "published" : "draft",
-                            updated_at: nowStr,
-                            updatedAt: nowStr,
-                            created_at: editingHtmlBlock.created_at || (editingHtmlBlock as any).createdAt || nowStr,
-                            createdAt: editingHtmlBlock.created_at || (editingHtmlBlock as any).createdAt || nowStr,
-                            audit_logs: updatedLogs,
-                            created_by: editingHtmlBlock.created_by || (editingHtmlBlock as any).createdBy || userEmail,
-                            createdBy: editingHtmlBlock.created_by || (editingHtmlBlock as any).createdBy || userEmail
-                          } as any;
-
-                          await saveHtmlBlock(updatedBlock);
-                          setSuccessMsg(`HTML Block "${htmlFormName}" saved successfully to Cloudflare D1 & R2!`);
-                          setEditingHtmlBlock(null);
-                          
-                          // Reload list with force refresh from server
-                          const refreshed = await getHtmlBlocks(true);
-                          setHtmlBlocks(refreshed);
-                        } catch (err: any) {
-                          setErrorMsg("Error saving HTML Block: " + (err?.message || String(err)));
-                        } finally {
-                          setIsLoadingHtml(false);
-                        }
-                      }}
-                      disabled={isLoadingHtml}
-                      className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-md cursor-pointer flex items-center gap-1.5"
-                    >
-                      {isLoadingHtml ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" /> Saving Block...
-                        </>
-                      ) : (
-                        "Save HTML Block"
-                      )}
-                    </button>
-                    <button
-                      onClick={() => setEditingHtmlBlock(null)}
-                      className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                /* TABLE LIST VIEW */
-                <div className="space-y-6">
-                  {/* ADVERTISING DELIVERY & SCRIPT DIAGNOSTICS PANEL */}
-                  <div className="bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <div className="p-2 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 rounded-xl">
-                          <Activity className="h-5 w-5" />
+                    {/* Code Editor Tabs: Code vs Isolated Preview */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setHtmlPreviewActive(false)}
+                            className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                              !htmlPreviewActive
+                                ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900"
+                                : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                            }`}
+                          >
+                            Raw HTML / Ad Script Code
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setHtmlPreviewActive(true)}
+                            className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                              htmlPreviewActive
+                                ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900"
+                                : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                            }`}
+                          >
+                            Sandboxed Preview
+                          </button>
                         </div>
-                        <div>
-                          <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">
-                            Advertising Delivery & Script Diagnostics
-                          </h4>
-                          <p className="text-[11px] text-slate-500">
-                            Real-time verification of Cloudflare R2 persistence, Adsterra/AdSense script loaders, and sandboxed rendering.
+                        <span className="text-[10px] text-slate-400 font-mono">
+                          Provider detected: {detectAdProvider(htmlFormCode)}
+                        </span>
+                      </div>
+
+                      {!htmlPreviewActive ? (
+                        <textarea
+                          value={htmlFormCode}
+                          onChange={(e) => setHtmlFormCode(e.target.value)}
+                          rows={12}
+                          placeholder="<!-- Paste Google AdSense, Adsterra, or custom HTML banner code here -->"
+                          className="w-full font-mono text-[11px] p-4 bg-slate-950 text-emerald-400 border border-slate-800 rounded-2xl focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
+                          id="html-raw-code-textarea"
+                        />
+                      ) : (
+                        <div className="min-h-[220px] p-3 bg-slate-50 dark:bg-slate-950/40 rounded-2xl border border-slate-100 dark:border-slate-850 overflow-hidden flex flex-col gap-2">
+                          <div className="flex items-center justify-between px-3 py-1.5 bg-slate-100 dark:bg-slate-800/60 rounded-lg text-[10px] text-slate-500 font-mono">
+                            <span className="flex items-center gap-1.5 font-bold">
+                              <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                              Isolated Sandboxed Preview (No Same-Origin Host Access)
+                            </span>
+                            <span>Slot: {getAdPlacementLabel(htmlFormPlacement)}</span>
+                          </div>
+                          {htmlFormCode.trim() ? (
+                            <SandboxedHtmlAd
+                              isPreview
+                              block={{
+                                id: editingHtmlBlock.id || "preview_block",
+                                title: htmlFormName || "Preview Ad",
+                                html_code: htmlFormCode,
+                                placement: htmlFormPlacement,
+                                status: "active",
+                                published: true,
+                                created_by: userEmail,
+                                created_at: new Date().toISOString(),
+                                updated_at: new Date().toISOString(),
+                              }}
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center justify-center py-12 text-slate-400 gap-2">
+                              <Eye className="h-8 w-8 stroke-[1.5]" />
+                              <span className="text-xs font-bold">Paste HTML or ad script code to preview it safely.</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Actions buttons */}
+                    <div className="flex flex-wrap gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => persistHtmlBlock(true)}
+                        disabled={isLoadingHtml}
+                        className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-md cursor-pointer flex items-center gap-1.5"
+                      >
+                        {isLoadingHtml ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                        Save &amp; Publish Live
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => persistHtmlBlock(false)}
+                        disabled={isLoadingHtml}
+                        className="px-4 py-2.5 bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Save as Draft
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingHtmlBlock(null)}
+                        className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  /* TABLE LIST VIEW */
+                  <div className="space-y-6">
+                    {/* ADVERTISING DELIVERY & SCRIPT DIAGNOSTICS PANEL */}
+                    <div className="bg-slate-50/70 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="p-2 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 rounded-xl">
+                            <Activity className="h-5 w-5" />
+                          </div>
+                          <div>
+                            <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-white">
+                              Advertising Delivery &amp; Security Diagnostics
+                            </h4>
+                            <p className="text-[11px] text-slate-500">
+                              Real-time verification of storage persistence, placement mapping, schedule eligibility, and strict iframe sandboxing.
+                            </p>
+                          </div>
+                        </div>
+
+                        {(can("ads.diagnostics") || can("ads.manage")) && (
+                          <button
+                            type="button"
+                            onClick={loadHtmlDiagnostics}
+                            disabled={isLoadingDiagnostics}
+                            className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${isLoadingDiagnostics ? "animate-spin" : ""}`} />
+                            <span>{isLoadingDiagnostics ? "Diagnosing..." : "Run Diagnostic Check"}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Total Ad Blocks</span>
+                          <span className="text-base font-black text-slate-900 dark:text-white block">
+                            {htmlDiagnostics?.totalBlocks ?? htmlBlocks.length}
+                          </span>
+                        </div>
+                        <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Live / Published</span>
+                          <span className="text-base font-black text-emerald-600 dark:text-emerald-400 block">
+                            {htmlBlocks.filter((b) => isAdActiveForVisitor(b).eligible).length} Live
+                          </span>
+                        </div>
+                        <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Total Impressions / Clicks</span>
+                          <span className="text-sm font-black text-indigo-600 dark:text-indigo-400 block">
+                            {htmlBlocks.reduce((acc, b) => acc + Number(b.impressions_count ?? b.impressionsCount ?? 0), 0).toLocaleString()} /{" "}
+                            {htmlBlocks.reduce((acc, b) => acc + Number(b.clicks_count ?? b.clicksCount ?? 0), 0).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Iframe Isolation</span>
+                          <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-bold block truncate" title="sandbox='allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms' (No Same-Origin)">
+                            Strict Sandbox (No Same-Origin)
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Filter by Placement */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-slate-500">Filter by Placement:</span>
+                        <select
+                          value={htmlFilterPlacement}
+                          onChange={(e) => setHtmlFilterPlacement(e.target.value)}
+                          className="text-xs px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-semibold"
+                        >
+                          <option value="ALL">All Placements ({htmlBlocks.length})</option>
+                          {AD_PLACEMENT_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {filteredBlocks.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center py-16 border border-dashed border-slate-200 dark:border-slate-850 rounded-3xl gap-4">
+                        <div className="p-4 rounded-full bg-slate-50 dark:bg-slate-800 text-slate-400">
+                          <Code className="h-10 w-10 stroke-[1.2]" />
+                        </div>
+                        <div className="text-center space-y-1">
+                          <h4 className="text-sm font-black text-slate-800 dark:text-white">No HTML Advertisements Found</h4>
+                          <p className="text-xs text-slate-400 max-w-sm">
+                            Add Google AdSense, Adsterra, or custom HTML advertisements to display inside sandboxed storefront slots.
                           </p>
                         </div>
                       </div>
+                    ) : (
+                      <div className="overflow-x-auto rounded-2xl border border-slate-100 dark:border-slate-800/80">
+                        <table className="w-full border-collapse text-left">
+                          <thead>
+                            <tr className="bg-slate-50 dark:bg-slate-800/50 text-[10px] font-black uppercase tracking-wider text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                              <th className="py-3 px-4">Ad Name / Provider</th>
+                              <th className="py-3 px-4">Placement &amp; Device</th>
+                              <th className="py-3 px-4">Status</th>
+                              <th className="py-3 px-4">Schedule</th>
+                              <th className="py-3 px-4">Impr. / Clicks</th>
+                              <th className="py-3 px-4 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-50 dark:divide-slate-800/60 text-xs font-semibold text-slate-850 dark:text-slate-200">
+                            {filteredBlocks.map((block) => {
+                              const codeVal = block.html_code || (block as any).htmlContent || "";
+                              const provider = detectAdProvider(codeVal);
+                              const check = isAdActiveForVisitor(block);
+                              const impCount = Number(block.impressions_count ?? (block as any).impressionsCount ?? 0);
+                              const clkCount = Number(block.clicks_count ?? (block as any).clicksCount ?? 0);
+                              const deviceTarget = normalizeAdDeviceTarget(block.device_target || (block as any).deviceTarget);
 
-                      {(can("ads.diagnostics") || can("ads.manage")) && (
-                        <button
-                          type="button"
-                          onClick={loadHtmlDiagnostics}
-                          disabled={isLoadingDiagnostics}
-                          className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${isLoadingDiagnostics ? "animate-spin" : ""}`} />
-                          <span>{isLoadingDiagnostics ? "Diagnosing..." : "Run Diagnostic Check"}</span>
-                        </button>
-                      )}
-                    </div>
+                              const statusLabel =
+                                check.reason === "live"
+                                  ? "Live"
+                                  : check.reason === "paused"
+                                  ? "Paused"
+                                  : check.reason === "scheduled"
+                                  ? "Scheduled"
+                                  : check.reason === "expired"
+                                  ? "Expired"
+                                  : "Draft";
 
-                    {/* Summary Badges */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Total HTML/Ad Blocks</span>
-                        <span className="text-base font-black text-slate-900 dark:text-white block">
-                          {htmlDiagnostics?.totalBlocks ?? htmlBlocks.length}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Active & Published</span>
-                        <span className="text-base font-black text-emerald-600 dark:text-emerald-400 block">
-                          {htmlDiagnostics ? `${htmlDiagnostics.activeBlocks} Active / ${htmlDiagnostics.publishedBlocks} Live` : `${htmlBlocks.filter(b => b.status === "active").length} Active`}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Cloudflare Storage</span>
-                        <span className="text-xs font-black text-indigo-600 dark:text-indigo-400 block flex items-center gap-1">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>R2 & D1 Synced</span>
-                        </span>
-                      </div>
-                      <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Storefront Sandbox</span>
-                        <span className="text-[10px] font-mono text-slate-700 dark:text-slate-300 block truncate" title="allow-scripts allow-same-origin allow-popups allow-forms allow-top-navigation">
-                          Sandboxed & Safe
-                        </span>
-                      </div>
-                    </div>
+                              const statusColor =
+                                check.reason === "live"
+                                  ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                                  : check.reason === "paused"
+                                  ? "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                                  : check.reason === "expired"
+                                  ? "bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300"
+                                  : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300";
 
-                    {/* Per-block diagnostic checklist */}
-                    {htmlDiagnostics?.diagnostics && htmlDiagnostics.diagnostics.length > 0 && (
-                      <div className="space-y-2 pt-1 border-t border-slate-200/60 dark:border-slate-800/80">
-                        <span className="text-[10px] uppercase font-black text-slate-400 block tracking-wide">
-                          Live Block Delivery Checklist
-                        </span>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          {htmlDiagnostics.diagnostics.map((diag: any) => (
-                            <div key={diag.id} className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-150 dark:border-slate-800 space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="font-bold text-xs text-slate-900 dark:text-white truncate">
-                                  {diag.title}
-                                </span>
-                                <span className="px-2 py-0.5 rounded text-[9px] font-bold uppercase bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
-                                  {diag.provider}
-                                </span>
-                              </div>
-                              <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-medium text-slate-600 dark:text-slate-400">
-                                <div className="flex items-center gap-1">
-                                  <span className={diag.cloudflare_r2.synced ? "text-emerald-500 font-bold" : "text-amber-500"}>✓</span>
-                                  <span>1. R2 Stored ({diag.cloudflare_r2.sizeBytes} B)</span>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <span className={diag.published ? "text-emerald-500 font-bold" : "text-amber-500"}>✓</span>
-                                  <span>2. Published ({diag.status})</span>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <span className="text-emerald-500 font-bold">✓</span>
-                                  <span>3. Placement: {diag.placement}</span>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <span className={diag.hasScript ? "text-emerald-500 font-bold" : "text-slate-400"}>✓</span>
-                                  <span>4. Script: {diag.hasScript ? "Detected" : "HTML only"}</span>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
+                              return (
+                                <tr key={block.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/25 transition-colors">
+                                  <td className="py-3.5 px-4">
+                                    <div className="space-y-1">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="font-extrabold text-slate-900 dark:text-white">{block.title || "Unnamed Ad"}</span>
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300">
+                                          {provider}
+                                        </span>
+                                      </div>
+                                      <span className="text-[10px] text-slate-400 font-mono block">{block.id}</span>
+                                    </div>
+                                  </td>
+                                  <td className="py-3.5 px-4">
+                                    <span className="block font-bold text-slate-800 dark:text-slate-200">
+                                      {getAdPlacementLabel(block.placement || (block as any).placementLocation)}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 uppercase font-mono">
+                                      Target: {deviceTarget}
+                                    </span>
+                                  </td>
+                                  <td className="py-3.5 px-4">
+                                    <span className={`px-2.5 py-0.5 text-[10px] rounded-full font-black ${statusColor}`}>
+                                      {statusLabel}
+                                    </span>
+                                  </td>
+                                  <td className="py-3.5 px-4 text-[11px] text-slate-500">
+                                    {block.start_date || block.expiry_date ? (
+                                      <div className="space-y-0.5">
+                                        {block.start_date && <div>Start: {new Date(block.start_date).toLocaleDateString()}</div>}
+                                        {block.expiry_date && <div>End: {new Date(block.expiry_date).toLocaleDateString()}</div>}
+                                      </div>
+                                    ) : (
+                                      <span>Always active</span>
+                                    )}
+                                  </td>
+                                  <td className="py-3.5 px-4 font-mono text-[11px]">
+                                    <span>{impCount.toLocaleString()}</span> /{" "}
+                                    <span className="text-indigo-600 dark:text-indigo-400 font-bold">{clkCount.toLocaleString()}</span>
+                                  </td>
+                                  <td className="py-3.5 px-4 text-right">
+                                    <div className="flex items-center justify-end gap-1.5">
+                                      {can("ads.manage") && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            try {
+                                              const nextStatus = block.status === "paused" || block.status === "inactive" ? "active" : "paused";
+                                              const titleVal = block.title || (block as any).name || "Unnamed Ad";
+                                              const canonPl = normalizeAdPlacement(block.placement || (block as any).placementLocation);
+                                              const nowIso = new Date().toISOString();
+                                              const updatedBlock = {
+                                                ...block,
+                                                title: titleVal,
+                                                placement: canonPl,
+                                                html_code: codeVal,
+                                                status: nextStatus,
+                                                published: block.published ?? true,
+                                                updated_at: nowIso,
+                                              };
+                                              await saveHtmlBlock(updatedBlock);
+                                              setHtmlBlocks((prev) => prev.map((b) => (b.id === block.id ? (updatedBlock as any) : b)));
+                                              setSuccessMsg(`"${titleVal}" ${nextStatus === "paused" ? "paused" : "resumed"}!`);
+                                            } catch (err: any) {
+                                              setErrorMsg("Failed to update status: " + err?.message);
+                                            }
+                                          }}
+                                          className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[10px] font-bold hover:bg-slate-200 cursor-pointer"
+                                        >
+                                          {block.status === "paused" || block.status === "inactive" ? "Resume" : "Pause"}
+                                        </button>
+                                      )}
+                                      {can("ads.manage") && (
+                                        <button
+                                          type="button"
+                                          onClick={() => startEditHtmlBlock(block)}
+                                          className="p-1.5 text-slate-500 hover:text-indigo-600 cursor-pointer"
+                                          title="Edit Ad"
+                                        >
+                                          <Edit2 className="h-4 w-4" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewModalBlock(block)}
+                                        className="p-1.5 text-slate-500 hover:text-blue-600 cursor-pointer"
+                                        title="Sandboxed Preview"
+                                      >
+                                        <Eye className="h-4 w-4" />
+                                      </button>
+                                      {can("ads.manage") && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setHtmlDeleteConfirmBlock(block)}
+                                          className="p-1.5 text-slate-500 hover:text-rose-600 cursor-pointer"
+                                          title="Delete Ad"
+                                        >
+                                          <Trash2 className="h-4 w-4" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
                       </div>
                     )}
                   </div>
+                )}
 
-                  {htmlBlocks.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-16 border border-dashed border-slate-200 dark:border-slate-850 rounded-3xl gap-4">
-                      <div className="p-4 rounded-full bg-slate-50 dark:bg-slate-800 text-slate-400">
-                        <Code className="h-10 w-10 stroke-[1.2]" />
-                      </div>
-                      <div className="text-center space-y-1">
-                        <h4 className="text-sm font-black text-slate-800 dark:text-white">No HTML Blocks Created Yet</h4>
-                        <p className="text-xs text-slate-400 max-w-sm">
-                          Add custom advertisements, marketing banners, static alerts, or footer links to your store dynamically without editing the frontend.
-                        </p>
-                      </div>
-                      {can("ads.manage") && (
-                        <button
-                          onClick={() => {
-                            setEditingHtmlBlock({
-                              id: `html_${Date.now()}`,
-                              title: "",
-                              placement: "homepage",
-                              html_code: "",
-                              status: "active",
-                              published: false,
-                              created_by: userEmail,
-                              created_at: new Date().toISOString(),
-                              updated_at: new Date().toISOString(),
-                              audit_logs: []
-                            });
-                            setHtmlFormName("");
-                            setHtmlFormPlacement("homepage");
-                            setHtmlFormCode("");
-                            setHtmlFormStatus("active");
-                            setHtmlFormPublished(false);
-                            setHtmlPreviewActive(false);
-                          }}
-                          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-800 dark:text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1 shadow-sm cursor-pointer"
-                        >
-                          <Plus className="h-4 w-4" /> Add Your First Block
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto rounded-2xl border border-slate-100 dark:border-slate-800/80">
-                      <table className="w-full border-collapse text-left">
-                        <thead>
-                          <tr className="bg-slate-50 dark:bg-slate-800/50 text-[10px] font-black uppercase tracking-wider text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                            <th className="py-3 px-4">Name / ID</th>
-                            <th className="py-3 px-4">Placement Location</th>
-                            <th className="py-3 px-4">Status</th>
-                            <th className="py-3 px-4">Visibility</th>
-                            <th className="py-3 px-4">Last Updated</th>
-                            <th className="py-3 px-4 text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-50 dark:divide-slate-800/60 text-xs font-semibold text-slate-850 dark:text-slate-200">
-                          {htmlBlocks.map((block) => (
-                            <tr key={block.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/25 transition-colors">
-                              <td className="py-3.5 px-4">
-                                <div className="space-y-1">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="font-extrabold text-slate-900 dark:text-white block">{block.title || "Unnamed Block"}</span>
-                                    {((block.html_code || "").includes("invoke.js") || (block.html_code || "").includes("atOptions")) && (
-                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400">
-                                        Adsterra
-                                      </span>
-                                    )}
-                                    {((block.html_code || "").includes("adsbygoogle") || (block.html_code || "").includes("ca-pub-")) && (
-                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-sky-50 dark:bg-sky-950/40 text-sky-600 dark:text-sky-400">
-                                        AdSense
-                                      </span>
-                                    )}
-                                  </div>
-                                  <span className="text-[10px] text-slate-400 font-mono block">ID: {block.id}</span>
-                                </div>
-                              </td>
-                              <td className="py-3.5 px-4">
-                                <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                                  {block.placement.replace("_", " ")}
-                                </span>
-                              </td>
-                              <td className="py-3.5 px-4">
-                                <button
-                                  disabled={!can("ads.manage")}
-                                  onClick={async () => {
-                                    if (!can("ads.manage")) {
-                                      setErrorMsg("Permission Denied: ads.manage privilege required.");
-                                      return;
-                                    }
-                                    try {
-                                      const nextStatus = block.status === "active" ? "inactive" : "active";
-                                      const codeVal = block.html_code || (block as any).htmlContent || "";
-                                      const titleVal = block.title || (block as any).name || "Unnamed Block";
-                                      const placementVal = block.placement || (block as any).placementLocation || "homepage";
-                                      const nowIso = new Date().toISOString();
-                                      const updatedBlock: HtmlBlock = {
-                                        ...block,
-                                        id: block.id,
-                                        title: titleVal,
-                                        name: titleVal,
-                                        placement: placementVal,
-                                        placementLocation: placementVal,
-                                        html_code: codeVal,
-                                        htmlContent: codeVal,
-                                        status: nextStatus,
-                                        published: block.published ?? ((block as any).visibility === "published" || false),
-                                        visibility: (block.published ?? ((block as any).visibility === "published")) ? "published" : "draft",
-                                        updated_at: nowIso,
-                                        updatedAt: nowIso,
-                                        audit_logs: [
-                                          ...(block.audit_logs || []),
-                                          {
-                                            timestamp: nowIso,
-                                            performed_by: userEmail,
-                                            action: "updated"
-                                          }
-                                        ]
-                                      } as any;
-                                      await saveHtmlBlock(updatedBlock);
-                                      setHtmlBlocks(prev => prev.map(b => b.id === block.id ? updatedBlock : b));
-                                      setSuccessMsg(`Status for "${titleVal}" set to ${nextStatus}!`);
-                                    } catch (err: any) {
-                                      setErrorMsg("Failed to toggle status: " + err?.message);
-                                    }
-                                  }}
-                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
-                                    block.status === "active" 
-                                      ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100" 
-                                      : "bg-slate-100 dark:bg-slate-800 text-slate-500 hover:bg-slate-200"
-                                  } ${can("ads.manage") ? "cursor-pointer" : ""}`}
-                                >
-                                  {block.status === "active" ? "● Active" : "◯ Inactive"}
-                                </button>
-                              </td>
-                              <td className="py-3.5 px-4">
-                                <button
-                                  disabled={!can("ads.manage")}
-                                  onClick={async () => {
-                                    if (!can("ads.manage")) {
-                                      setErrorMsg("Permission Denied: ads.manage privilege required.");
-                                      return;
-                                    }
-                                    try {
-                                      const nextPublished = !block.published;
-                                      const codeVal = block.html_code || (block as any).htmlContent || "";
-                                      const titleVal = block.title || (block as any).name || "Unnamed Block";
-                                      const placementVal = block.placement || (block as any).placementLocation || "homepage";
-                                      const nowIso = new Date().toISOString();
-                                      const updatedBlock: HtmlBlock = {
-                                        ...block,
-                                        id: block.id,
-                                        title: titleVal,
-                                        name: titleVal,
-                                        placement: placementVal,
-                                        placementLocation: placementVal,
-                                        html_code: codeVal,
-                                        htmlContent: codeVal,
-                                        status: block.status || "active",
-                                        published: nextPublished,
-                                        visibility: nextPublished ? "published" : "draft",
-                                        updated_at: nowIso,
-                                        updatedAt: nowIso,
-                                        audit_logs: [
-                                          ...(block.audit_logs || []),
-                                          {
-                                            timestamp: nowIso,
-                                            performed_by: userEmail,
-                                            action: "updated"
-                                          }
-                                        ]
-                                      } as any;
-                                      await saveHtmlBlock(updatedBlock);
-                                      setHtmlBlocks(prev => prev.map(b => b.id === block.id ? updatedBlock : b));
-                                      setSuccessMsg(`"${titleVal}" ${nextPublished ? "published" : "set to draft"}!`);
-                                    } catch (err: any) {
-                                      setErrorMsg("Failed to toggle visibility: " + err?.message);
-                                    }
-                                  }}
-                                  className={`px-2 py-0.5 text-[10px] rounded-full font-black transition-all disabled:opacity-60 disabled:cursor-not-allowed ${
-                                    block.published 
-                                      ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100" 
-                                      : "bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 hover:bg-amber-100"
-                                  } ${can("ads.manage") ? "cursor-pointer" : ""}`}
-                                >
-                                  {block.published ? "● Published" : "◯ Draft"}
-                                </button>
-                              </td>
-                              <td className="py-3.5 px-4 text-slate-500 font-medium text-[11px]">
-                                {block.updated_at ? new Date(block.updated_at).toLocaleString() : "Never"}
-                              </td>
-                              <td className="py-3.5 px-4 text-right">
-                                <div className="flex items-center justify-end gap-2">
-                                  {can("ads.manage") && (
-                                    <button
-                                      onClick={() => {
-                                        const blockCode = block.html_code || (block as any).htmlContent || "";
-                                        const blockTitle = block.title || (block as any).name || "";
-                                        const blockPlacement = block.placement || (block as any).placementLocation || "homepage";
-                                        setEditingHtmlBlock(block);
-                                        setHtmlFormName(blockTitle);
-                                        setHtmlFormPlacement(blockPlacement);
-                                        setHtmlFormCode(blockCode);
-                                        setHtmlFormStatus(block.status === "active" ? "active" : "inactive");
-                                        setHtmlFormPublished(block.published ?? ((block as any).visibility === "published" || false));
-                                        setHtmlPreviewActive(false);
-                                      }}
-                                      className="p-1 text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                                      title="Edit HTML"
-                                    >
-                                      <Edit2 className="h-4 w-4" />
-                                    </button>
-                                  )}
-                                  <button
-                                    onClick={() => {
-                                      setPreviewModalBlock(block);
-                                    }}
-                                    className="p-1 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
-                                    title="Quick Preview HTML"
-                                  >
-                                    <Eye className="h-4 w-4" />
-                                  </button>
-                                  {can("ads.manage") && (
-                                    <button
-                                      onClick={async () => {
-                                        const blockTitle = block.title || (block as any).name || "Unnamed Block";
-                                        if (confirm(`Are you sure you want to permanently delete the HTML Block "${blockTitle}"?`)) {
-                                          setIsLoadingHtml(true);
-                                          try {
-                                            await deleteHtmlBlock(block.id);
-                                            setHtmlBlocks(prev => prev.filter(b => b.id !== block.id));
-                                            setSuccessMsg(`Successfully deleted HTML block "${blockTitle}".`);
-                                          } catch (err: any) {
-                                            setErrorMsg("Delete failed: " + err?.message);
-                                          } finally {
-                                            setIsLoadingHtml(false);
-                                          }
-                                        }
-                                      }}
-                                      className="p-1 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
-                                      title="Delete Block"
-                                    >
-                                      <Trash2 className="h-4 w-4" />
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Quick Preview Modal */}
-              {previewModalBlock && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in">
-                  <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full p-6 shadow-2xl border border-slate-100 dark:border-slate-800 space-y-4 max-h-[90vh] flex flex-col">
-                    <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-                      <div>
-                        <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                          <Code className="h-5 w-5 text-indigo-500" />
-                          {previewModalBlock.title || (previewModalBlock as any).name || "HTML Block Preview"}
-                        </h3>
-                        <p className="text-xs text-slate-500 font-mono">
-                          ID: {previewModalBlock.id} • Placement: {previewModalBlock.placement || (previewModalBlock as any).placementLocation}
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => setPreviewModalBlock(null)}
-                        className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        <X className="h-5 w-5" />
-                      </button>
-                    </div>
-
-                    <div className="flex-1 overflow-auto space-y-3">
-                      <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center justify-between">
-                        <span className="flex items-center gap-1.5">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                          Live Rendered Output (Sandboxed)
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${previewModalBlock.status === "active" ? "bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400" : "bg-slate-100 text-slate-600"}`}>
-                            {previewModalBlock.status}
-                          </span>
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${previewModalBlock.published ? "bg-indigo-100 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-400" : "bg-amber-100 text-amber-700"}`}>
-                            {previewModalBlock.published ? "Published" : "Draft"}
-                          </span>
+                {/* Quick Preview Modal (Strictly Sandboxed without allow-same-origin) */}
+                {previewModalBlock && (
+                  <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in">
+                    <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full p-6 shadow-2xl border border-slate-100 dark:border-slate-800 space-y-4 max-h-[90vh] flex flex-col">
+                      <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+                        <div>
+                          <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                            <Code className="h-5 w-5 text-indigo-500" />
+                            {previewModalBlock.title || "HTML Advertisement Preview"}
+                          </h3>
+                          <p className="text-xs text-slate-500 font-mono">
+                            ID: {previewModalBlock.id} • Slot: {getAdPlacementLabel(previewModalBlock.placement)}
+                          </p>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewModalBlock(null)}
+                          className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <X className="h-5 w-5" />
+                        </button>
                       </div>
-                      <iframe
-                        title="HTML Block Modal Preview"
-                        sandbox="allow-scripts allow-same-origin allow-popups"
-                        srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><script src="https://cdn.tailwindcss.com"></script><style>body{margin:0;padding:12px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1e293b;background:transparent;}img{max-width:100%;height:auto;}</style></head><body>${previewModalBlock.html_code || (previewModalBlock as any).htmlContent || ""}</body></html>`}
-                        className="w-full h-56 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800"
-                      />
 
-                      <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider pt-2 flex items-center justify-between">
-                        <span>Stored Raw HTML Code</span>
-                        <span className="font-mono text-[10px] text-slate-400">{((previewModalBlock.html_code || (previewModalBlock as any).htmlContent || "").length)} bytes</span>
+                      <div className="flex-1 overflow-auto space-y-3">
+                        <SandboxedHtmlAd isPreview block={previewModalBlock} />
+                        <pre className="p-3 bg-slate-950 text-emerald-400 rounded-xl text-xs font-mono overflow-auto max-h-40 border border-slate-800 select-all">
+                          {previewModalBlock.html_code || (previewModalBlock as any).htmlContent || "<!-- No HTML code saved -->"}
+                        </pre>
                       </div>
-                      <pre className="p-3 bg-slate-950 text-emerald-400 rounded-xl text-xs font-mono overflow-auto max-h-40 border border-slate-800 select-all">
-                        {previewModalBlock.html_code || (previewModalBlock as any).htmlContent || "<!-- No HTML code saved -->"}
-                      </pre>
-                    </div>
 
-                    <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                      <button
-                        onClick={() => {
-                          const block = previewModalBlock;
-                          setPreviewModalBlock(null);
-                          setEditingHtmlBlock(block);
-                          setHtmlFormName(block.title || (block as any).name || "");
-                          setHtmlFormPlacement(block.placement || (block as any).placementLocation || "homepage");
-                          setHtmlFormCode(block.html_code || (block as any).htmlContent || "");
-                          setHtmlFormStatus(block.status === "active" ? "active" : "inactive");
-                          setHtmlFormPublished(block.published ?? ((block as any).visibility === "published" || false));
-                          setHtmlPreviewActive(false);
-                        }}
-                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Edit2 className="h-4 w-4" /> Edit Code
-                      </button>
-                      <button
-                        onClick={() => setPreviewModalBlock(null)}
-                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
-                      >
-                        Close
-                      </button>
+                      <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const blk = previewModalBlock;
+                            setPreviewModalBlock(null);
+                            startEditHtmlBlock(blk);
+                          }}
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Edit2 className="h-4 w-4" /> Edit Ad
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewModalBlock(null)}
+                          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+
+                {/* Delete Confirmation Modal */}
+                {htmlDeleteConfirmBlock && (
+                  <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+                    <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4">
+                      <h4 className="text-sm font-black text-slate-900 dark:text-white">
+                        Delete HTML Advertisement?
+                      </h4>
+                      <p className="text-xs text-slate-600 dark:text-slate-300">
+                        Are you sure you want to permanently remove <strong>{htmlDeleteConfirmBlock.title || htmlDeleteConfirmBlock.id}</strong>? It will immediately disappear from the storefront.
+                      </p>
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setHtmlDeleteConfirmBlock(null)}
+                          className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const blk = htmlDeleteConfirmBlock;
+                            setIsLoadingHtml(true);
+                            try {
+                              await deleteHtmlBlock(blk.id);
+                              setHtmlBlocks((prev) => prev.filter((b) => b.id !== blk.id));
+                              setSuccessMsg(`Deleted "${blk.title || blk.id}".`);
+                              setHtmlDeleteConfirmBlock(null);
+                            } catch (err: any) {
+                              setErrorMsg("Delete failed: " + err?.message);
+                            } finally {
+                              setIsLoadingHtml(false);
+                            }
+                          }}
+                          disabled={isLoadingHtml}
+                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Confirm Delete
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* SMART COUNTDOWN MANAGER TAB */}
           {activeTab === "countdowns" && tabVisibility["countdowns"] && (

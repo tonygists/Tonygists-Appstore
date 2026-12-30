@@ -287,7 +287,8 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs",
+                "download_email_notifications", "html_ad_events"
               ].map((name) => ({ name })),
             };
           }
@@ -580,7 +581,8 @@ async function runTests() {
                 "analytics_events", "analytics_daily_aggregates", "analytics_download_events",
                 "publishing_audit_logs", "fraud_reports", "fraud_report_emails", "kv_documents",
                 "email_logs", "auth_tokens", "r2_cleanup_queue", "r2_cleanup_audit_logs",
-                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs"
+                "user_two_factor", "mfa_challenges", "countdown_events", "website_popups", "reviewer_names", "review_generation_jobs",
+                "download_email_notifications", "html_ad_events"
               ].map((name) => ({ name })),
             };
           }
@@ -2869,7 +2871,7 @@ async function runTests() {
   console.log("\n[Test 25] Dynamic Website Popup Management End-to-End Verification:");
   {
     const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
-    assert.equal(SCHEMA_VERSION, 17, "D1 SCHEMA_VERSION must be 17 after adding robotic review cleanup migration");
+    assert.equal(SCHEMA_VERSION, 18, "D1 SCHEMA_VERSION must be 18 after adding download monitoring & ad tracking migration");
     assert(REQUIRED_TABLES.includes("website_popups"), "REQUIRED_TABLES must include website_popups");
 
     // Verify website_popups table exists in realSqlite
@@ -3150,7 +3152,7 @@ async function runTests() {
   console.log("\n[Test 26] Advanced Auto Review Generator & SQL Aggregation Verification:");
   {
     const { SCHEMA_VERSION, REQUIRED_TABLES } = await import("./d1SchemaInitializer");
-    assert.equal(SCHEMA_VERSION, 17);
+    assert.equal(SCHEMA_VERSION, 18);
     assert(REQUIRED_TABLES.includes("reviewer_names"), "REQUIRED_TABLES must include reviewer_names");
     assert(REQUIRED_TABLES.includes("review_generation_jobs"), "REQUIRED_TABLES must include review_generation_jobs");
 
@@ -3986,6 +3988,293 @@ async function runTests() {
     realSqlite.prepare("DELETE FROM apps WHERE id IN ('t29_cb', 't29_lt', 't29_new')").run();
   }
   console.log("  ✓ Global robotic/metadata review cleanup, natural sample generator, RBAC & customer preservation verified.");
+
+  // Test 30: Download Monitoring, Email Alerts, RBAC/CSV Security & HTML Ad Sandboxing
+  console.log("\n[Test 30] Download Monitoring, Email Alerts & Sandboxed HTML Ads Verification:");
+  {
+    const {
+      DEFAULT_DOWNLOAD_ALERT_RECIPIENT,
+      DOWNLOAD_ALERT_SUBJECT,
+      extractTrustedRequestMetadata,
+      formatDownloadAlertEmail,
+      escapeCsvCell,
+      maskIpAddress,
+    } = await import("./src/lib/downloadTracking");
+    const {
+      normalizeAdPlacement,
+      isAdActiveForVisitor,
+      sanitizeStaticAdHtml,
+      buildSandboxedAdSrcDoc,
+    } = await import("./src/lib/htmlAdSecurity");
+
+    assert.equal(DEFAULT_DOWNLOAD_ALERT_RECIPIENT, "tonygiststv@tonygistsmail.name.ng");
+    assert.equal(DOWNLOAD_ALERT_SUBJECT, "Tonygists App Store – New App Download Activity");
+
+    // 30a. Ensure trusted CF headers override spoofed client IP headers and parse Android & iPhone honestly
+    const spoofCheck = extractTrustedRequestMetadata({
+      headers: {
+        "x-client-ip": "9.9.9.9",
+        "x-originating-ip": "8.8.8.8",
+        "cf-connecting-ip": "102.89.45.12",
+        "cf-ipcountry": "NG",
+        "cf-region": "Lagos",
+        "cf-ipcity": "Ikeja",
+        "referer": "https://appstore.tonygists.name.ng/app/tonygists-call-blocker",
+        "user-agent": "Mozilla/5.0 (Linux; Android 14; TECNO CK6 Build/UP1A.231005.007) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+      },
+      socketRemoteAddress: "127.0.0.1",
+    });
+    assert.equal(spoofCheck.ipAddress, "102.89.45.12", "Must use trusted CF-Connecting-IP rather than spoofed X-Client-IP");
+    assert.equal(spoofCheck.countryCode, "NG");
+    assert.equal(spoofCheck.country, "Nigeria");
+    assert.equal(spoofCheck.region, "Lagos");
+    assert.equal(spoofCheck.city, "Ikeja");
+    assert.equal(spoofCheck.device.deviceType, "Android");
+    assert.equal(spoofCheck.device.deviceBrand, "TECNO");
+    assert.equal(spoofCheck.device.os, "Android");
+    assert.equal(spoofCheck.device.osVersion, "14");
+    assert.equal(spoofCheck.device.browser, "Chrome");
+
+    // 30b. Email alert template formatting + CSV formula-injection neutralization + IP masking
+    const sampleEmail = formatDownloadAlertEmail({
+      id: "dl_act_test_01",
+      appId: "tonygists-call-blocker",
+      appName: "Tonygists Call Blocker",
+      appCategory: "Security and Privacy",
+      visitorType: "guest",
+      ipAddress: "102.89.45.12",
+      countryCode: "NG",
+      country: "Nigeria",
+      region: "Lagos",
+      city: "Ikeja",
+      deviceType: "Android",
+      deviceBrand: "TECNO",
+      deviceModel: "TECNO CK6",
+      os: "Android",
+      osVersion: "14",
+      browser: "Chrome",
+      browserVersion: "126.0.0.0",
+      userAgent: "Mozilla/5.0",
+      referrer: "https://appstore.tonygists.name.ng/",
+      downloadType: "internal_r2",
+      status: "clicked",
+      eventStage: "clicked",
+      activityDate: "29 Dec 2026",
+      activityTime: "10:15:00 AM WAT",
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(sampleEmail.subject, "Tonygists App Store – New App Download Activity");
+    assert(sampleEmail.text.includes("TONYGISTS APP STORE ADMINISTRATION"));
+    assert(sampleEmail.text.includes("App Name: Tonygists Call Blocker"));
+    assert(sampleEmail.text.includes("App ID: tonygists-call-blocker"));
+    assert(sampleEmail.text.includes("Activity ID: dl_act_test_01"));
+    assert(sampleEmail.text.includes("approximate and not an exact physical address"));
+
+    assert.equal(escapeCsvCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0", "CSV export must neutralize leading formula characters");
+    assert.equal(maskIpAddress("102.89.45.12"), "102.89.45.xxx");
+
+    // 30c. Seed Test 30 users & app, then verify guest POST /api/apps/:id/track-download records clicked (never completed), logs email status
+    const t30NowIso = new Date().toISOString();
+    realSqlite
+      .prepare(
+        `INSERT OR REPLACE INTO users (id, email, role, display_name, permissions, admin_privileges, account_status, email_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
+      )
+      .run("user_t30_reg", "t30-user@example.com", "user", "T30 User", "{}", "{}", t30NowIso, t30NowIso);
+    realSqlite
+      .prepare(
+        `INSERT OR REPLACE INTO users (id, email, role, display_name, permissions, admin_privileges, account_status, email_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
+      )
+      .run(
+        "user_t30_admin",
+        "t30-admin@example.com",
+        "admin",
+        "T30 Admin",
+        JSON.stringify({ "analytics.view_all": true, "ads.manage": true }),
+        "{}",
+        t30NowIso,
+        t30NowIso
+      );
+    realSqlite
+      .prepare(
+        `INSERT OR REPLACE INTO users (id, email, role, display_name, permissions, admin_privileges, account_status, email_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`
+      )
+      .run(
+        "user_t30_super",
+        "tonygiststv@gmail.com",
+        "super_admin",
+        "T30 Super Admin",
+        JSON.stringify({ "analytics.view_all": true, "settings.manage": true, "ads.manage": true }),
+        "{}",
+        t30NowIso,
+        t30NowIso
+      );
+
+    realSqlite
+      .prepare(
+        `INSERT OR REPLACE INTO apps (id, name, developer, category, version, published, status, visibility, apk_url, downloads_count, download_requests_count, failed_downloads_count)
+         VALUES ('t30_cb', 'Tonygists Call Blocker', 'Tonygists', 'Security and Privacy', '2.0.0', 1, 'published', 'published', 'https://example.com/t30_cb.apk', 0, 0, 0)`
+      )
+      .run();
+
+    const dlTrackRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps/t30_cb/track-download", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "102.89.45.77",
+          "CF-IPCountry": "NG",
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1",
+        },
+        body: JSON.stringify({ eventStage: "clicked", referrer: "https://appstore.tonygists.name.ng/" }),
+      }),
+      mfaEnv
+    );
+    assert.equal(dlTrackRes.status, 200);
+    const dlTrackJson: any = await dlTrackRes.json();
+    assert.equal(dlTrackJson.status, "clicked", "Button click must stay honestly 'clicked', not fake 'completed'");
+    assert(dlTrackJson.activityId, "Track endpoint must return unique activityId");
+
+    // Verify activity & notification rows exist in SQLite
+    const actRow: any = realSqlite
+      .prepare("SELECT * FROM downloads WHERE id = ?")
+      .get(dlTrackJson.activityId);
+    assert(actRow, "downloads row must persist in DB");
+    assert.equal(actRow.device_type, "iPhone");
+    assert.equal(actRow.country, "Nigeria");
+
+    const emailLogRow: any = realSqlite
+      .prepare("SELECT * FROM download_email_notifications WHERE activity_id = ?")
+      .get(dlTrackJson.activityId);
+    assert(emailLogRow, "download_email_notifications audit row must be created");
+    assert.equal(emailLogRow.recipient_email, "tonygiststv@tonygistsmail.name.ng");
+    assert.equal(emailLogRow.subject, "Tonygists App Store – New App Download Activity");
+
+    // 30d. Strict RBAC on monitoring & settings endpoints
+    const anonMonRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/downloads/monitoring"),
+      mfaEnv
+    );
+    assert.equal(anonMonRes.status, 401, "Anonymous caller must receive 401 on /api/admin/downloads/monitoring");
+
+    const regMonRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/downloads/monitoring", {
+        headers: { Authorization: "Bearer user_t30_reg" },
+      }),
+      mfaEnv
+    );
+    assert.equal(regMonRes.status, 403, "Non-admin user must receive 403 on /api/admin/downloads/monitoring");
+
+    const adminMonRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/downloads/monitoring", {
+        headers: { Authorization: "Bearer user_t30_admin" },
+      }),
+      mfaEnv
+    );
+    assert.equal(adminMonRes.status, 200);
+    const adminMonJson: any = await adminMonRes.json();
+    assert(adminMonJson.summary.totalClicks >= 1);
+
+    // Settings PUT must require super_admin (regular admin must be rejected with 403)
+    const regAdminSetRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/downloads/settings", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t30_admin",
+        },
+        body: JSON.stringify({ recipientEmail: "attacker@example.com" }),
+      }),
+      mfaEnv
+    );
+    assert.equal(regAdminSetRes.status, 403, "Non-super-admin must receive 403 on settings PUT");
+
+    // 30e. HTML Ad Placement Normalization, Lifecycle Filtering, Sanitization, Sandbox & Event Counting
+    assert.equal(normalizeAdPlacement("homepage"), "below_welcome");
+    assert.equal(normalizeAdPlacement("header"), "top_of_dashboard");
+    assert.equal(normalizeAdPlacement("between_content"), "between_listings");
+    assert.equal(normalizeAdPlacement("custom_page"), "dedicated_section");
+
+    assert.equal(isAdActiveForVisitor({ status: "paused", published: true }).eligible, false);
+    assert.equal(isAdActiveForVisitor({ status: "active", published: false }).eligible, false);
+    assert.equal(
+      isAdActiveForVisitor({ status: "active", published: true, expiry_date: "2020-01-01T00:00:00Z" }).eligible,
+      false
+    );
+    assert.equal(
+      isAdActiveForVisitor(
+        { status: "active", published: true, device_target: "desktop" },
+        { isMobileViewport: true }
+      ).eligible,
+      false
+    );
+
+    const sanitizedBanner = sanitizeStaticAdHtml(`<div onclick="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">Ad</a></div>`);
+    assert(!sanitizedBanner.includes("<script"), "Static HTML sanitizer must remove script tags");
+    assert(!sanitizedBanner.includes("onclick"), "Static HTML sanitizer must strip inline event handlers");
+    assert(!sanitizedBanner.includes("javascript:"), "Static HTML sanitizer must strip javascript: URLs");
+
+    const srcDoc = buildSandboxedAdSrcDoc({
+      blockId: "t30_ad",
+      rawCode: `<div>Safe Ad</div>`,
+      channelId: "ch_t30",
+    });
+    assert(srcDoc.includes("Content-Security-Policy"), "Sandboxed ad srcDoc must include CSP meta tag");
+
+    // Seed HTML ad block & test public /api/html-blocks R2/D1 visibility + event tracking
+    const createAdRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/html-blocks", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t30_super",
+        },
+        body: JSON.stringify({
+          id: "t30_ad_live",
+          title: "Test 30 Banner",
+          placement: "below_welcome",
+          html_code: "<div>Sponsored Banner</div>",
+          status: "active",
+          published: true,
+        }),
+      }),
+      mfaEnv
+    );
+    assert.equal(createAdRes.status, 200);
+
+    const pubAdsRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/html-blocks"),
+      mfaEnv
+    );
+    assert.equal(pubAdsRes.status, 200);
+    const pubAdsJson: any = await pubAdsRes.json();
+    assert((pubAdsJson.data || []).some((b: any) => b.id === "t30_ad_live"), "Public GET /api/html-blocks must return published active ad");
+
+    const impRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/html-blocks/t30_ad_live/event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ eventType: "impression" }),
+      }),
+      mfaEnv
+    );
+    assert.equal(impRes.status, 200);
+    const adDbRow: any = realSqlite
+      .prepare("SELECT impressions_count FROM html_blocks WHERE id = 't30_ad_live'")
+      .get();
+    assert.equal(Number(adDbRow?.impressions_count || 0), 1, "Impression event must increment impressions_count");
+
+    // Cleanup Test 30 rows
+    realSqlite.prepare("DELETE FROM download_email_notifications WHERE app_id = 't30_cb'").run();
+    realSqlite.prepare("DELETE FROM downloads WHERE app_id = 't30_cb'").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id = 't30_cb'").run();
+    realSqlite.prepare("DELETE FROM html_ad_events WHERE ad_id = 't30_ad_live'").run();
+    realSqlite.prepare("DELETE FROM html_blocks WHERE id = 't30_ad_live'").run();
+    realSqlite.prepare("DELETE FROM users WHERE id IN ('user_t30_reg', 'user_t30_admin', 'user_t30_super')").run();
+  }
+  console.log("  ✓ Download monitoring, email alert template, RBAC/CSV security & sandboxed HTML ads verified.");
 
   realSqlite.close();
 

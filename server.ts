@@ -152,6 +152,32 @@ import {
   type PopupDbRow,
   type PopupStorageAdapter,
 } from "./src/lib/popupService";
+import {
+  extractTrustedRequestMetadata,
+  checkSlidingRateLimit,
+  type DownloadEventStage,
+} from "./src/lib/downloadTracking";
+import {
+  createSqliteMonitoringAdapter,
+  ensureDownloadMonitoringTables,
+  getDownloadNotificationSettings,
+  saveDownloadNotificationSettings,
+  recordDownloadActivity,
+  dispatchDownloadAlertEmail,
+  queryDownloadMonitoringData,
+  exportDownloadActivitiesCsv,
+  recordHtmlAdEvent,
+  mapDownloadRowToActivity,
+  mapNotificationLogRow,
+} from "./src/lib/downloadMonitoringService";
+import {
+  normalizeAdPlacement,
+  normalizeAdDeviceTarget,
+  isAdActiveForVisitor,
+  validateAdHtmlCode,
+  detectAdProvider,
+  containsScriptTags,
+} from "./src/lib/htmlAdSecurity";
 
 const KNOWN_PERMISSION_INPUT_KEYS = new Set<string>(
   ALL_PERMISSIONS.flatMap((p) => [
@@ -802,6 +828,104 @@ try {
 } catch (e) {
   console.warn("Failed to ensure MFA/review tables in local SQLite:", e);
 }
+
+const monitoringSqliteAdapter = createSqliteMonitoringAdapter(localSqliteDb);
+(async () => {
+  try {
+    localSqliteDb.exec(`
+      CREATE TABLE IF NOT EXISTS email_logs (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        reference_id TEXT,
+        recipient_email TEXT NOT NULL,
+        sender_email TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        status TEXT NOT NULL,
+        resend_email_id TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        actor_id TEXT,
+        actor_email TEXT,
+        metadata TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS html_blocks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        name TEXT,
+        html_code TEXT NOT NULL,
+        html_content TEXT,
+        placement TEXT NOT NULL,
+        placement_location TEXT,
+        custom_page_id TEXT,
+        status TEXT DEFAULT 'active',
+        published INTEGER DEFAULT 0,
+        visibility TEXT DEFAULT 'draft',
+        device_target TEXT DEFAULT 'all',
+        start_date TEXT,
+        expiry_date TEXT,
+        impressions_count INTEGER DEFAULT 0,
+        clicks_count INTEGER DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        published_at TEXT,
+        version INTEGER DEFAULT 1,
+        audit_logs TEXT,
+        r2_key TEXT
+      );
+    `);
+    await ensureDownloadMonitoringTables(monitoringSqliteAdapter);
+
+    // Backfill existing HTML blocks from data/db_html_blocks.json into SQLite so stored ads always appear
+    const existingHtmlBlocks = loadLocalCollection("html_blocks");
+    const insertHtmlStmt = localSqliteDb.prepare(`
+      INSERT OR IGNORE INTO html_blocks (
+        id, title, name, html_code, html_content, placement, placement_location,
+        custom_page_id, status, published, visibility, device_target, start_date, expiry_date,
+        impressions_count, clicks_count, created_by, created_at, updated_at, published_at,
+        version, audit_logs, r2_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const [k, raw] of Object.entries(existingHtmlBlocks) as Array<[string, any]>) {
+      if (!raw || !raw.id) continue;
+      const bId = String(raw.id || k);
+      const bTitle = String(raw.title || raw.name || "HTML Block");
+      const bCode = String(raw.html_code ?? raw.htmlContent ?? raw.code ?? "");
+      const bPlace = String(raw.placement || raw.placementLocation || "below_welcome");
+      const bStatus = raw.status === "inactive" || raw.status === "paused" ? raw.status : "active";
+      const bPub = raw.published === true || raw.published === 1 || raw.visibility === "published" ? 1 : 0;
+      const nowIso = new Date().toISOString();
+      insertHtmlStmt.run(
+        bId,
+        bTitle,
+        bTitle,
+        bCode,
+        bCode,
+        bPlace,
+        bPlace,
+        raw.custom_page_id || raw.customPageId || null,
+        bStatus,
+        bPub,
+        bPub ? "published" : "draft",
+        normalizeAdDeviceTarget(raw.device_target || raw.deviceTarget),
+        raw.start_date || raw.startDate || null,
+        raw.expiry_date || raw.expiryDate || null,
+        Number(raw.impressions_count || raw.impressionsCount || 0),
+        Number(raw.clicks_count || raw.clicksCount || 0),
+        String(raw.created_by || raw.createdBy || "admin"),
+        String(raw.created_at || raw.createdAt || nowIso),
+        String(raw.updated_at || raw.updatedAt || nowIso),
+        raw.published_at || raw.publishedAt || null,
+        Number(raw.version || 1),
+        JSON.stringify(Array.isArray(raw.audit_logs || raw.auditLogs) ? (raw.audit_logs || raw.auditLogs) : []),
+        String(raw.r2_key || raw.r2Key || `app-store/html-blocks/${bId}.json`)
+      );
+    }
+  } catch (monInitErr) {
+    console.warn("[Download Monitoring / HTML Ads SQLite Init Warning]:", monInitErr);
+  }
+})();
 
 // Seed apps table from local db_apps.json if apps table is empty
 try {
@@ -6463,15 +6587,26 @@ async function startServer() {
     }
   }
 
-  // --- HTML CODE MANAGER: CLOUDFLARE R2 & LOCAL STORE HELPERS & ROUTES ---
+  // --- HTML CODE MANAGER: CLOUDFLARE R2, SQLITE & LOCAL STORE HELPERS & ROUTES ---
   function normalizeHtmlBlock(row: any): any {
     if (!row) return null;
     const code = row.html_code !== undefined ? row.html_code : (row.htmlContent !== undefined ? row.htmlContent : (row.html_content || row.code || ""));
     const name = row.title || row.name || "HTML Block";
-    const placement = row.placement || row.placement_location || row.placementLocation || "homepage";
-    const status = row.status === "inactive" ? "inactive" : "active";
+    const placement = row.placement || row.placement_location || row.placementLocation || "below_welcome";
+    const status = row.status === "paused" ? "paused" : (row.status === "inactive" ? "inactive" : "active");
     const published = row.published === 1 || row.published === true || row.visibility === "published";
+    const deviceTarget = normalizeAdDeviceTarget(row.device_target || row.deviceTarget);
+    const startDate = row.start_date || row.startDate || null;
+    const expiryDate = row.expiry_date || row.expiryDate || null;
+    const impressionsCount = Number(row.impressions_count ?? row.impressionsCount ?? 0);
+    const clicksCount = Number(row.clicks_count ?? row.clicksCount ?? 0);
     const now = new Date().toISOString();
+    let parsedAudit: any[] = [];
+    if (Array.isArray(row.audit_logs || row.auditLogs)) {
+      parsedAudit = row.audit_logs || row.auditLogs;
+    } else if (typeof row.audit_logs === "string" && row.audit_logs.trim()) {
+      try { parsedAudit = JSON.parse(row.audit_logs); } catch {}
+    }
     return {
       id: row.id,
       title: name,
@@ -6487,6 +6622,16 @@ async function startServer() {
       status: status,
       published: published,
       visibility: published ? "published" : "draft",
+      device_target: deviceTarget,
+      deviceTarget: deviceTarget,
+      start_date: startDate,
+      startDate: startDate,
+      expiry_date: expiryDate,
+      expiryDate: expiryDate,
+      impressions_count: impressionsCount,
+      impressionsCount: impressionsCount,
+      clicks_count: clicksCount,
+      clicksCount: clicksCount,
       created_by: row.created_by || row.createdBy || "admin",
       createdBy: row.created_by || row.createdBy || "admin",
       created_at: row.created_at || row.createdAt || now,
@@ -6496,10 +6641,85 @@ async function startServer() {
       published_at: row.published_at || row.publishedAt || (published ? (row.updated_at || now) : null),
       publishedAt: row.published_at || row.publishedAt || (published ? (row.updated_at || now) : null),
       version: Number(row.version || 1),
-      audit_logs: Array.isArray(row.audit_logs || row.auditLogs) ? (row.audit_logs || row.auditLogs) : [],
-      auditLogs: Array.isArray(row.audit_logs || row.auditLogs) ? (row.audit_logs || row.auditLogs) : [],
-      r2_key: row.r2_key || `app-store/html-blocks/${row.id}.json`
+      audit_logs: parsedAudit,
+      auditLogs: parsedAudit,
+      r2_key: row.r2_key || row.r2Key || `app-store/html-blocks/${row.id}.json`
     };
+  }
+
+  function readAllHtmlBlocksFromStore(): any[] {
+    const byId = new Map<string, any>();
+    try {
+      const sqlRows = localSqliteDb.prepare("SELECT * FROM html_blocks ORDER BY updated_at DESC, created_at DESC").all() as any[];
+      for (const r of sqlRows) {
+        const norm = normalizeHtmlBlock(r);
+        if (norm) byId.set(norm.id, norm);
+      }
+    } catch {}
+    const col = loadLocalCollection("html_blocks");
+    for (const raw of Object.values(col)) {
+      const norm = normalizeHtmlBlock(raw);
+      if (norm && !byId.has(norm.id)) byId.set(norm.id, norm);
+    }
+    return Array.from(byId.values());
+  }
+
+  function upsertHtmlBlockToSqlite(record: any) {
+    try {
+      localSqliteDb.prepare(`
+        INSERT INTO html_blocks (
+          id, title, name, html_code, html_content, placement, placement_location,
+          custom_page_id, status, published, visibility, device_target, start_date, expiry_date,
+          impressions_count, clicks_count, created_by, created_at, updated_at, published_at,
+          version, audit_logs, r2_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          name = excluded.name,
+          html_code = excluded.html_code,
+          html_content = excluded.html_content,
+          placement = excluded.placement,
+          placement_location = excluded.placement_location,
+          custom_page_id = excluded.custom_page_id,
+          status = excluded.status,
+          published = excluded.published,
+          visibility = excluded.visibility,
+          device_target = excluded.device_target,
+          start_date = excluded.start_date,
+          expiry_date = excluded.expiry_date,
+          updated_at = excluded.updated_at,
+          published_at = excluded.published_at,
+          version = excluded.version,
+          audit_logs = excluded.audit_logs,
+          r2_key = excluded.r2_key
+      `).run(
+        record.id,
+        record.title,
+        record.title,
+        record.html_code,
+        record.html_code,
+        record.placement,
+        record.placement,
+        record.custom_page_id || null,
+        record.status,
+        record.published ? 1 : 0,
+        record.visibility,
+        record.device_target || "all",
+        record.start_date || null,
+        record.expiry_date || null,
+        Number(record.impressions_count || 0),
+        Number(record.clicks_count || 0),
+        record.created_by || "admin",
+        record.created_at,
+        record.updated_at,
+        record.published_at || null,
+        Number(record.version || 1),
+        JSON.stringify(record.audit_logs || []),
+        record.r2_key
+      );
+    } catch (sqlErr) {
+      console.warn("[HTML Block SQLite Save Warning]:", sqlErr);
+    }
   }
 
   async function saveHtmlBlockToR2(block: any): Promise<{ success: boolean; r2Key: string; verified: boolean }> {
@@ -6580,17 +6800,20 @@ async function startServer() {
       res.setHeader("Pragma", "no-cache");
 
       const col = loadLocalCollection("html_blocks");
-      let blocks = Object.values(col).map(normalizeHtmlBlock);
+      let blocks = readAllHtmlBlocksFromStore();
 
       if (blocks.length === 0 && r2Client) {
         try {
           const r2List = await listHtmlBlocksFromR2();
           for (const b of r2List) {
             const norm = normalizeHtmlBlock(b);
-            col[norm.id] = norm;
+            if (norm) {
+              col[norm.id] = norm;
+              upsertHtmlBlockToSqlite(norm);
+            }
           }
           if (r2List.length > 0) saveLocalCollection("html_blocks");
-          blocks = Object.values(col).map(normalizeHtmlBlock);
+          blocks = readAllHtmlBlocksFromStore();
         } catch (_) {}
       }
 
@@ -6610,15 +6833,12 @@ async function startServer() {
           }
 
           const code = block.html_code || "";
-          const hasScript = /<script\b/i.test(code);
+          const hasScript = containsScriptTags(code);
           const isAdsterra = /invoke\.js/i.test(code) || /highperformanceformat\.com/i.test(code) || /atOptions/i.test(code);
           const isAdSense = /adsbygoogle/i.test(code) || /ca-pub-/i.test(code);
           const hasIframe = /<iframe\b/i.test(code);
-
-          let provider = "Static HTML";
-          if (isAdsterra) provider = "Adsterra Network";
-          else if (isAdSense) provider = "Google AdSense";
-          else if (hasScript) provider = "Custom JavaScript";
+          const provider = detectAdProvider(code);
+          const eligibility = isAdActiveForVisitor(block);
 
           return {
             id: block.id,
@@ -6626,6 +6846,11 @@ async function startServer() {
             placement: block.placement,
             status: block.status,
             published: block.published,
+            deviceTarget: block.deviceTarget || "all",
+            startDate: block.startDate || null,
+            expiryDate: block.expiryDate || null,
+            impressionsCount: Number(block.impressionsCount || 0),
+            clicksCount: Number(block.clicksCount || 0),
             version: block.version,
             updated_at: block.updated_at,
             codeLength: code.length,
@@ -6638,13 +6863,13 @@ async function startServer() {
               objectKey: `app-store/html-blocks/${block.id}.json`
             },
             sandboxRequirements: {
-              allowScripts: hasScript,
-              allowSameOrigin: true,
-              allowPopups: isAdsterra || isAdSense,
+              allowScripts: true,
+              allowSameOrigin: false,
+              allowPopups: isAdsterra || isAdSense || hasScript,
               allowForms: true,
-              allowTopNavigation: isAdsterra || isAdSense
+              allowTopNavigation: false
             },
-            deliveryHealth: block.status === "active" && block.published ? "healthy" : "inactive_or_draft"
+            deliveryHealth: eligibility.eligible ? "healthy" : eligibility.reason
           };
         })
       );
@@ -6681,19 +6906,22 @@ async function startServer() {
       const placement = req.query.placement as string;
 
       const col = loadLocalCollection("html_blocks");
-      let list = Object.values(col).map(normalizeHtmlBlock);
+      let list = readAllHtmlBlocksFromStore();
 
-      // If local is empty, try hydrating from R2
+      // If local SQLite & JSON are empty, hydrate from R2 for all callers
       if (list.length === 0 && r2Client) {
         try {
           const r2List = await listHtmlBlocksFromR2();
           if (r2List.length > 0) {
             for (const b of r2List) {
               const norm = normalizeHtmlBlock(b);
-              col[norm.id] = norm;
+              if (norm) {
+                col[norm.id] = norm;
+                upsertHtmlBlockToSqlite(norm);
+              }
             }
             saveLocalCollection("html_blocks");
-            list = r2List.map(normalizeHtmlBlock);
+            list = readAllHtmlBlocksFromStore();
           }
         } catch (_) {}
       }
@@ -6704,8 +6932,15 @@ async function startServer() {
       if (onlyActive) {
         list = list.filter(b => b.status === "active");
       }
+      if (!canViewDrafts) {
+        list = list.filter(b => isAdActiveForVisitor(b).eligible);
+      }
       if (placement) {
-        list = list.filter(b => b.placement?.toLowerCase() === placement.toLowerCase() || b.placementLocation?.toLowerCase() === placement.toLowerCase());
+        const targetCanonical = normalizeAdPlacement(placement);
+        list = list.filter(b =>
+          normalizeAdPlacement(b.placement || b.placementLocation) === targetCanonical ||
+          b.placement?.toLowerCase() === placement.toLowerCase()
+        );
       }
 
       list.sort((a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime());
@@ -6724,12 +6959,17 @@ async function startServer() {
 
       const blockId = req.params.id;
       const col = loadLocalCollection("html_blocks");
-      let block = col[blockId];
+      let block: any = null;
+      try {
+        block = localSqliteDb.prepare("SELECT * FROM html_blocks WHERE id = ? LIMIT 1").get(blockId);
+      } catch {}
+      if (!block) block = col[blockId];
 
       if (!block && r2Client) {
         block = await getHtmlBlockFromR2(blockId);
         if (block) {
           col[blockId] = block;
+          upsertHtmlBlockToSqlite(normalizeHtmlBlock(block));
           saveLocalCollection("html_blocks");
         }
       }
@@ -6744,7 +6984,7 @@ async function startServer() {
         auth.role === "super_admin" ||
         hasAnyServerPermission(auth.user, ["ads.view", "ads.manage"])
       );
-      if (!canViewDrafts && (!formatted.published || formatted.status !== "active")) {
+      if (!canViewDrafts && !isAdActiveForVisitor(formatted).eligible) {
         return res.status(404).json({ success: false, message: "HTML block not found." });
       }
       return res.json({ success: true, data: formatted, block: formatted });
@@ -6764,28 +7004,46 @@ async function startServer() {
       const htmlCode = String(
         body.html_code !== undefined ? body.html_code : (body.htmlContent !== undefined ? body.htmlContent : (body.html_content || body.code || ""))
       );
-      const placement = String(body.placement || body.placement_location || body.placementLocation || "homepage").trim();
-      const status = body.status === "inactive" ? "inactive" : "active";
+      const placement = String(body.placement || body.placement_location || body.placementLocation || "below_welcome").trim();
+      const status = body.status === "paused" ? "paused" : (body.status === "inactive" ? "inactive" : "active");
       const published = body.published === true || body.published === 1 || body.visibility === "published";
       const visibility = published ? "published" : "draft";
+      const deviceTarget = normalizeAdDeviceTarget(body.device_target || body.deviceTarget);
+      const startDate = body.start_date || body.startDate ? String(body.start_date || body.startDate).trim() : null;
+      const expiryDate = body.expiry_date || body.expiryDate ? String(body.expiry_date || body.expiryDate).trim() : null;
       const customPageId = body.custom_page_id || body.customPageId || null;
-      const createdBy = body.created_by || body.createdBy || "admin";
+      const createdBy = body.created_by || body.createdBy || (req as any).email || "admin";
       const nowIso = new Date().toISOString();
       const r2Key = `app-store/html-blocks/${id}.json`;
 
       if (!title) {
-        return res.status(400).json({ success: false, message: "Block Name is required." });
+        return res.status(400).json({ success: false, message: "Advertisement Name is required." });
+      }
+      const validation = validateAdHtmlCode(htmlCode);
+      if (!validation.ok) {
+        return res.status(400).json({ success: false, message: validation.error || "Invalid HTML code." });
       }
 
       const col = loadLocalCollection("html_blocks");
-      const existing = col[id] || {};
+      let sqlExisting: any = null;
+      try {
+        sqlExisting = localSqliteDb.prepare("SELECT * FROM html_blocks WHERE id = ? LIMIT 1").get(id);
+      } catch {}
+      const existing = sqlExisting || col[id] || {};
       const createdAt = existing.created_at || existing.createdAt || body.created_at || body.createdAt || nowIso;
       const currentVersion = Number(existing.version || body.version || 0);
       const newVersion = currentVersion + 1;
-      const publishedAt = published ? (existing.published_at || body.published_at || nowIso) : null;
+      const publishedAt = published ? (existing.published_at || existing.publishedAt || body.published_at || nowIso) : null;
+      const impressionsCount = Number(existing.impressions_count ?? existing.impressionsCount ?? 0);
+      const clicksCount = Number(existing.clicks_count ?? existing.clicksCount ?? 0);
 
       const incomingAuditLogs = Array.isArray(body.audit_logs || body.auditLogs) ? (body.audit_logs || body.auditLogs) : [];
-      const existingAuditLogs = Array.isArray(existing.audit_logs || existing.auditLogs) ? (existing.audit_logs || existing.auditLogs) : [];
+      let existingAuditLogs: any[] = [];
+      if (Array.isArray(existing.audit_logs || existing.auditLogs)) {
+        existingAuditLogs = existing.audit_logs || existing.auditLogs;
+      } else if (typeof existing.audit_logs === "string" && existing.audit_logs.trim()) {
+        try { existingAuditLogs = JSON.parse(existing.audit_logs); } catch {}
+      }
       const mergedAuditLogs = [
         ...existingAuditLogs,
         ...incomingAuditLogs.filter((l: any) => !existingAuditLogs.some((e: any) => e.timestamp === l.timestamp && e.action === l.action)),
@@ -6811,6 +7069,16 @@ async function startServer() {
         status,
         published,
         visibility,
+        device_target: deviceTarget,
+        deviceTarget,
+        start_date: startDate,
+        startDate,
+        expiry_date: expiryDate,
+        expiryDate,
+        impressions_count: impressionsCount,
+        impressionsCount,
+        clicks_count: clicksCount,
+        clicksCount,
         createdBy,
         created_by: createdBy,
         createdAt,
@@ -6826,7 +7094,7 @@ async function startServer() {
         r2_key: r2Key
       };
 
-      // 1. Write and verify in Cloudflare R2
+      // 1. Write and verify in Cloudflare R2 if configured
       let r2Verified = false;
       if (r2Client) {
         try {
@@ -6841,14 +7109,15 @@ async function startServer() {
         }
       }
 
-      // 2. Save to local collection and disk mirror
+      // 2. Save to SQLite, local collection, and disk mirror
+      upsertHtmlBlockToSqlite(canonicalRecord);
       col[id] = canonicalRecord;
       saveLocalCollection("html_blocks");
 
       const formatted = normalizeHtmlBlock(canonicalRecord);
       return res.status(200).json({
         success: true,
-        message: `HTML Block "${title}" saved and verified in Cloudflare R2 permanent store.`,
+        message: `HTML Block "${title}" saved and synced.`,
         r2Key,
         r2Verified,
         data: formatted,
@@ -6860,12 +7129,48 @@ async function startServer() {
     }
   });
 
+  // POST /api/html-blocks/:id/event - Track ad impressions and clicks safely
+  app.post("/api/html-blocks/:id/event", express.json(), async (req, res) => {
+    try {
+      const adId = String(req.params.id || "").trim();
+      if (!adId) return res.status(400).json({ success: false, message: "Missing ad ID." });
+      const visitor = extractTrustedRequestMetadata({
+        headers: req.headers,
+        socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+      });
+      if (!checkSlidingRateLimit(`ad_ev_${visitor.ipAddress}_${adId}`, 60, 60_000)) {
+        return res.status(429).json({ success: false, message: "Rate limit exceeded." });
+      }
+      const eventType = req.body?.eventType === "click" ? "click" : "impression";
+      const result = await recordHtmlAdEvent({
+        db: monitoringSqliteAdapter,
+        adId,
+        eventType,
+        visitor,
+        visitorId: String(req.body?.visitorId || ""),
+      });
+      // Mirror updated counts to local JSON mirror
+      const col = loadLocalCollection("html_blocks");
+      if (col[adId]) {
+        if (eventType === "impression") col[adId].impressions_count = result.impressionsCount;
+        else col[adId].clicks_count = result.clicksCount;
+        saveLocalCollection("html_blocks");
+      }
+      return res.json({ success: true, ...result });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to record ad event." });
+    }
+  });
+
   // DELETE /api/html-blocks/:id & /api/db/html_blocks/:id
   app.delete(["/api/html-blocks/:id", "/api/db/html_blocks/:id"], requirePermission("ads.manage"), async (req, res) => {
     try {
       const blockId = req.params.id;
       if (!blockId) return res.status(400).json({ success: false, message: "Missing block ID." });
 
+      try {
+        localSqliteDb.prepare("DELETE FROM html_blocks WHERE id = ?").run(blockId);
+      } catch {}
       const col = loadLocalCollection("html_blocks");
       delete col[blockId];
       saveLocalCollection("html_blocks");
@@ -6874,7 +7179,7 @@ async function startServer() {
         await deleteHtmlBlockFromR2(blockId);
       }
 
-      return res.json({ success: true, message: `HTML block "${blockId}" deleted permanently from R2 and database.` });
+      return res.json({ success: true, message: `HTML block "${blockId}" deleted permanently.` });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || "Failed to delete HTML block." });
     }
@@ -9376,16 +9681,12 @@ async function startServer() {
         console.warn("[Download Tracker] Failed to save download record locally:", dlErr.message);
       }
 
-      // 6. Asynchronously update Cloudflare D1 database and analytics telemetry
+      // 6. Asynchronously update Cloudflare D1 / SQLite app counters using parameterized SQL
       try {
-        const dlEventId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const safeAppName = (col[foundId]?.name || foundId).replace(/'/g, "''");
-        const safePkg = (options?.packageName || col[foundId]?.packageName || "").replace(/'/g, "''");
-        const safeVer = (options?.version || col[foundId]?.version || "1.0.0").replace(/'/g, "''");
-        const safeUa = (options?.userAgent || "").replace(/'/g, "''").slice(0, 250);
-        const nowIso = new Date().toISOString();
-        const d1Sql = `UPDATE apps SET downloads_count = ${currentCount}, download_requests_count = ${currentRequests} WHERE id = '${foundId}' OR slug = '${foundId}'; INSERT INTO downloads (id, app_id, app_name, package_name, version, ip_address, user_agent, status, created_at) VALUES ('${dlEventId}', '${foundId}', '${safeAppName}', '${safePkg}', '${safeVer}', '${ip}', '${safeUa}', 'completed', '${nowIso}');`;
-        executeD1Sql(d1Sql).catch(() => {});
+        executeD1Sql(
+          "UPDATE apps SET downloads_count = ?, download_requests_count = ? WHERE id = ? OR slug = ?",
+          [currentCount, currentRequests, foundId, foundId]
+        ).catch(() => {});
 
         recordDownloadDelivery({
           appId: foundId,
@@ -9394,7 +9695,7 @@ async function startServer() {
           version: options?.version || col[foundId]?.version || "1.0.0",
           visitorId: options?.visitorId || "anon",
           ipAddress: ip,
-          status: "completed",
+          status: (options?.status === "failed" ? "failed" : "completed") as any,
           bytesTransferred: options?.bytesTransferred || 0,
           fileSizeBytes: col[foundId]?.fileSizeBytes || 0
         });
@@ -9417,7 +9718,8 @@ async function startServer() {
       downloadsCount: currentCount,
       downloadRequestsCount: currentRequests,
       completedDownloadsCount: currentCompleted,
-      status: "completed"
+      status: options?.status || "clicked",
+      deduplicated: Boolean(isDuplicate)
     };
   }
 
@@ -9742,14 +10044,36 @@ async function startServer() {
             }
 
             if (req.method === "GET") {
-              const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
+              const visitor = extractTrustedRequestMetadata({
+                headers: req.headers,
+                socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+                fallbackReferrer: `/app/${targetApp.id || appId}`,
+              });
+              const ip = visitor.ipAddress;
               const incRes = incrementAppDownloadCount(targetApp.id || appId, ip, {
                 sessionId: sessionIdParam || undefined,
                 version: requestedVersion || targetApp.version,
                 packageName: targetApp.packageName,
-                userAgent: (req.headers["user-agent"] as string) || "",
-                status: "completed",
+                userAgent: visitor.userAgent,
+                status: "requested",
               });
+              recordDownloadActivity({
+                db: monitoringSqliteAdapter,
+                env: process.env as any,
+                app: {
+                  id: targetApp.id || appId,
+                  name: targetApp.name || appId,
+                  category: targetApp.category || "",
+                  packageName: targetApp.packageName || "",
+                  version: requestedVersion || targetApp.version || "1.0.0",
+                },
+                visitor,
+                stage: "started",
+                downloadType: "internal_r2",
+                sessionId: sessionIdParam || undefined,
+                fileSizeBytes: Number(meta.ContentLength || targetApp.fileSizeBytes || 0),
+                sendEmail: true,
+              }).catch(() => {});
               if (!incRes?.deduplicated) {
                 try {
                   recordServerAnalyticsEvent({
@@ -9760,7 +10084,7 @@ async function startServer() {
                     pageTitle: `Download ${targetApp.name || targetApp.id || appId}`,
                     ipAddress: ip,
                     sessionId: sessionIdParam || undefined,
-                    referrer: (req.headers["referer"] as string) || `/app/${targetApp.id || appId}`,
+                    referrer: visitor.referrer,
                   }, req, r2Client, R2_BUCKET_NAME);
                 } catch {}
               }
@@ -9782,8 +10106,28 @@ async function startServer() {
           return res.status(404).json({ error: "APK download link is unavailable or invalid." });
         }
         if (req.method === "GET") {
-          const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-          incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+          const visitor = extractTrustedRequestMetadata({
+            headers: req.headers,
+            socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+            fallbackReferrer: `/app/${targetApp.id || appId}`,
+          });
+          incrementAppDownloadCount(targetApp.id || appId, visitor.ipAddress, { sessionId: sessionIdParam || undefined, status: "requested" });
+          recordDownloadActivity({
+            db: monitoringSqliteAdapter,
+            env: process.env as any,
+            app: {
+              id: targetApp.id || appId,
+              name: targetApp.name || appId,
+              category: targetApp.category || "",
+              packageName: targetApp.packageName || "",
+              version: requestedVersion || targetApp.version || "1.0.0",
+            },
+            visitor,
+            stage: "link_opened",
+            downloadType: "external_link",
+            sessionId: sessionIdParam || undefined,
+            sendEmail: true,
+          }).catch(() => {});
         }
         return res.redirect(302, formattedUrl);
       }
@@ -9795,8 +10139,28 @@ async function startServer() {
         !rawApkUrl.includes(`/api/apps/${appId}/download`)
       ) {
         if (req.method === "GET") {
-          const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-          incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+          const visitor = extractTrustedRequestMetadata({
+            headers: req.headers,
+            socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+            fallbackReferrer: `/app/${targetApp.id || appId}`,
+          });
+          incrementAppDownloadCount(targetApp.id || appId, visitor.ipAddress, { sessionId: sessionIdParam || undefined, status: "requested" });
+          recordDownloadActivity({
+            db: monitoringSqliteAdapter,
+            env: process.env as any,
+            app: {
+              id: targetApp.id || appId,
+              name: targetApp.name || appId,
+              category: targetApp.category || "",
+              packageName: targetApp.packageName || "",
+              version: requestedVersion || targetApp.version || "1.0.0",
+            },
+            visitor,
+            stage: "link_opened",
+            downloadType: "external_link",
+            sessionId: sessionIdParam || undefined,
+            sendEmail: true,
+          }).catch(() => {});
         }
         return res.redirect(rawApkUrl);
       }
@@ -9810,8 +10174,29 @@ async function startServer() {
             const meta = await getR2FileMetadata(tk);
             if (meta && (meta.ContentLength || 0) > 0) {
               if (req.method === "GET") {
-                const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-                incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+                const visitor = extractTrustedRequestMetadata({
+                  headers: req.headers,
+                  socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+                  fallbackReferrer: `/app/${targetApp.id || appId}`,
+                });
+                incrementAppDownloadCount(targetApp.id || appId, visitor.ipAddress, { sessionId: sessionIdParam || undefined, status: "requested" });
+                recordDownloadActivity({
+                  db: monitoringSqliteAdapter,
+                  env: process.env as any,
+                  app: {
+                    id: targetApp.id || appId,
+                    name: targetApp.name || appId,
+                    category: targetApp.category || "",
+                    packageName: targetApp.packageName || "",
+                    version: requestedVersion || targetApp.version || "1.0.0",
+                  },
+                  visitor,
+                  stage: "started",
+                  downloadType: "internal_r2",
+                  sessionId: sessionIdParam || undefined,
+                  fileSizeBytes: Number(meta.ContentLength || 0),
+                  sendEmail: true,
+                }).catch(() => {});
               }
               return res.redirect(302, `${publicBase}/${tk}`);
             }
@@ -9832,8 +10217,28 @@ async function startServer() {
         for (const p of candidatePaths) {
           if (p && fs.existsSync(p) && fs.statSync(p).isFile()) {
             if (req.method === "GET") {
-              const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-              incrementAppDownloadCount(targetApp.id || appId, ip, { sessionId: sessionIdParam || undefined });
+              const visitor = extractTrustedRequestMetadata({
+                headers: req.headers,
+                socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+                fallbackReferrer: `/app/${targetApp.id || appId}`,
+              });
+              incrementAppDownloadCount(targetApp.id || appId, visitor.ipAddress, { sessionId: sessionIdParam || undefined, status: "requested" });
+              recordDownloadActivity({
+                db: monitoringSqliteAdapter,
+                env: process.env as any,
+                app: {
+                  id: targetApp.id || appId,
+                  name: targetApp.name || appId,
+                  category: targetApp.category || "",
+                  packageName: targetApp.packageName || "",
+                  version: requestedVersion || targetApp.version || "1.0.0",
+                },
+                visitor,
+                stage: "started",
+                downloadType: "local",
+                sessionId: sessionIdParam || undefined,
+                sendEmail: true,
+              }).catch(() => {});
             }
             res.setHeader("Content-Type", "application/vnd.android.package-archive");
             res.setHeader("Content-Disposition", `attachment; filename="${baseFilename}"`);
@@ -9968,7 +10373,7 @@ async function startServer() {
     }
   });
 
-  // Authoritative Download Count Tracker
+  // Authoritative Download Activity Tracker & Instant Email Alert Dispatcher
   app.post("/api/apps/:id/track-download", express.json(), async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
@@ -9976,22 +10381,248 @@ async function startServer() {
       res.setHeader("Expires", "0");
 
       const appId = req.params.id;
-      const ip = (req.ip || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown-ip") as string;
-      const userAgent = (req.headers["user-agent"] as string) || "";
-      const sessionId = String((req.body as any)?.sessionId || req.query.sessionId || "").trim();
-      const result = incrementAppDownloadCount(appId, ip, {
-        userAgent,
-        status: "completed",
-        sessionId: sessionId || undefined,
+      const body = (req.body || {}) as Record<string, any>;
+      const visitor = extractTrustedRequestMetadata({
+        headers: req.headers,
+        socketRemoteAddress: req.socket?.remoteAddress || req.ip || null,
+        fallbackReferrer: typeof body.referrer === "string" ? body.referrer : `/app/${appId}`,
       });
-      if (!result) {
+
+      if (!checkSlidingRateLimit(`dl_track_${visitor.ipAddress}_${appId}`, 30, 60_000)) {
+        return res.status(429).json({ success: false, message: "Too many download tracking requests. Please wait a moment." });
+      }
+
+      // Resolve target app metadata
+      const appsCol = loadLocalCollection("apps");
+      let targetApp = appsCol[appId] || appsCol[appId.replace(/_/g, "-")] || appsCol[appId.replace(/-/g, "_")];
+      if (!targetApp) {
+        for (const [, v] of Object.entries(appsCol)) {
+          if ((v as any)?.slug === appId || (v as any)?.packageName === appId) {
+            targetApp = v;
+            break;
+          }
+        }
+      }
+      if (!targetApp && serverAppsCache) {
+        targetApp = serverAppsCache.find((a: any) => a.id === appId || a.slug === appId || a.packageName === appId);
+      }
+      if (!targetApp) {
+        targetApp = DEFAULT_APPS.find((a: any) => a.id === appId || a.slug === appId || a.packageName === appId);
+      }
+      if (!targetApp) {
         return res.status(404).json({ success: false, message: "Application not found." });
       }
 
-      return res.json(result);
+      // Optional authenticated user detection (never required for public downloads)
+      let actorUid = "";
+      let actorEmail = "";
+      if (req.headers.authorization) {
+        const authCheck = await verifyExpressRequestIdentity(req, { allowPendingMfa: true }).catch(() => null);
+        if (authCheck && authCheck.ok) {
+          actorUid = authCheck.uid;
+          actorEmail = authCheck.email;
+        }
+      }
+
+      const rawStage = String(body.eventStage || body.stage || "clicked").trim().toLowerCase();
+      let stage: DownloadEventStage = "clicked";
+      if (rawStage === "started") stage = "started";
+      else if (rawStage === "link_opened") stage = "link_opened";
+      else if (rawStage === "failed") stage = "failed";
+      else if (rawStage === "completed" && body.verifiedCompletion === true) stage = "completed";
+
+      const isExternal = Boolean(body.isExternal) || isExternalApk(targetApp);
+      const downloadType: "internal_r2" | "external_link" = isExternal ? "external_link" : "internal_r2";
+      const sessionId = String(body.sessionId || req.query.sessionId || "").trim();
+
+      const tracked = await recordDownloadActivity({
+        db: monitoringSqliteAdapter,
+        env: process.env as any,
+        app: {
+          id: targetApp.id || appId,
+          name: targetApp.name || appId,
+          category: targetApp.category || "",
+          packageName: targetApp.packageName || "",
+          version: String(body.version || targetApp.version || "1.0.0"),
+        },
+        visitor,
+        stage,
+        downloadType,
+        sessionId: sessionId || undefined,
+        userId: actorUid || undefined,
+        userEmail: actorEmail || undefined,
+        errorMessage: typeof body.errorMessage === "string" ? body.errorMessage : undefined,
+        fileSizeBytes: Number(targetApp.fileSizeBytes || 0),
+        sendEmail: true,
+      });
+
+      const countRes = stage !== "failed"
+        ? incrementAppDownloadCount(targetApp.id || appId, visitor.ipAddress, {
+            userAgent: visitor.userAgent,
+            status: "requested",
+            sessionId: sessionId || tracked.activity.id,
+            visitorId: actorUid || undefined,
+            version: String(body.version || targetApp.version || "1.0.0"),
+            packageName: targetApp.packageName,
+          })
+        : null;
+
+      return res.json({
+        success: true,
+        appId: targetApp.id || appId,
+        activityId: tracked.activity.id,
+        status: tracked.activity.eventStage,
+        deduplicated: tracked.deduplicated,
+        emailStatus: tracked.emailResult?.status || tracked.activity.emailStatus,
+        downloadsCount: countRes?.downloadsCount ?? Number(targetApp.downloadsCount || 0),
+        downloadRequestsCount: countRes?.downloadRequestsCount ?? Number(targetApp.downloadRequestsCount || 0),
+        completedDownloadsCount: countRes?.completedDownloadsCount ?? Number(targetApp.completedDownloadsCount || 0),
+      });
     } catch (err: any) {
       console.error("[track-download] Error:", err?.message || err);
       return res.status(500).json({ success: false, error: "Failed to record download count." });
+    }
+  });
+
+  // ADMIN APP DOWNLOAD MONITORING & EMAIL NOTIFICATION ENDPOINTS
+  app.get("/api/admin/downloads/monitoring", requirePermission(["analytics.view_all", "analytics.view_own"]), async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const offsetParam = req.query.offset;
+      const data = await queryDownloadMonitoringData(monitoringSqliteAdapter, {
+        search: String(req.query.search || ""),
+        appId: String(req.query.appId || "all"),
+        country: String(req.query.country || "all"),
+        device: String(req.query.deviceType || req.query.device || "all"),
+        status: String(req.query.stage || req.query.status || "all"),
+        dateFrom: String(req.query.dateFrom || ""),
+        dateTo: String(req.query.dateTo || ""),
+        suspiciousOnly: req.query.suspiciousOnly === "true",
+        page: Number(req.query.page || 1),
+        offset: offsetParam !== undefined && offsetParam !== "" ? Number(offsetParam) : undefined,
+        limit: Number(req.query.limit || 30),
+      });
+      return res.json(data);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to load download monitoring data." });
+    }
+  });
+
+  app.get("/api/admin/downloads/export", requirePermission(["analytics.view_all"]), async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const settings = await getDownloadNotificationSettings(monitoringSqliteAdapter, process.env as any);
+      const format = String(req.query.format || "csv").toLowerCase();
+      const csv = await exportDownloadActivitiesCsv(
+        monitoringSqliteAdapter,
+        {
+          search: String(req.query.search || ""),
+          appId: String(req.query.appId || "all"),
+          country: String(req.query.country || "all"),
+          device: String(req.query.deviceType || req.query.device || "all"),
+          status: String(req.query.stage || req.query.status || "all"),
+          dateFrom: String(req.query.dateFrom || ""),
+          dateTo: String(req.query.dateTo || ""),
+          suspiciousOnly: req.query.suspiciousOnly === "true",
+        },
+        { maskIp: settings.maskIpInExports, excelBom: format === "excel" || format === "xlsx" }
+      );
+      const filename = `tonygists-download-monitoring-${new Date().toISOString().slice(0, 10)}.csv`;
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      return res.status(200).send(csv);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to export download records." });
+    }
+  });
+
+  app.get("/api/admin/downloads/notifications", requirePermission(["analytics.view_all", "settings.manage"]), async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const rows = await monitoringSqliteAdapter.all(
+        "SELECT * FROM download_email_notifications ORDER BY created_at DESC LIMIT 100"
+      ).catch(() => []);
+      return res.json({ success: true, notifications: rows.map(mapNotificationLogRow) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to load notification logs." });
+    }
+  });
+
+  app.post("/api/admin/downloads/notifications/:id/retry", requirePermission(["settings.manage"]), async (req, res) => {
+    try {
+      const notifId = String(req.params.id || "").trim();
+      const notif = await monitoringSqliteAdapter.first("SELECT * FROM download_email_notifications WHERE id = ? LIMIT 1", [notifId]);
+      if (!notif) {
+        return res.status(404).json({ success: false, message: "Notification record not found." });
+      }
+      const dlRow = await monitoringSqliteAdapter.first("SELECT * FROM downloads WHERE id = ? LIMIT 1", [notif.activity_id]);
+      if (!dlRow) {
+        return res.status(404).json({ success: false, message: "Associated download activity not found." });
+      }
+      const result = await dispatchDownloadAlertEmail({
+        db: monitoringSqliteAdapter,
+        env: process.env as any,
+        activity: mapDownloadRowToActivity(dlRow),
+        recipientEmail: notif.recipient_email,
+        forceRetryNotificationId: notifId,
+      });
+      return res.json({
+        success: result.status === "sent",
+        message: result.errorMessage || (result.status === "sent" ? "Email alert sent." : "Email alert delivery failed."),
+        ...result,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to retry email alert." });
+    }
+  });
+
+  app.get("/api/admin/downloads/settings", requirePermission(["analytics.view_all", "settings.manage"]), async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const settings = await getDownloadNotificationSettings(monitoringSqliteAdapter, process.env as any);
+      return res.json({ success: true, settings });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to load settings." });
+    }
+  });
+
+  app.put("/api/admin/downloads/settings", express.json(), async (req, res) => {
+    try {
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+      if (auth.role !== "super_admin" && !isProtectedOwnerEmail(auth.email)) {
+        return res.status(403).json({ success: false, message: "Only the Super Administrator can change download email notification settings." });
+      }
+      const saved = await saveDownloadNotificationSettings(monitoringSqliteAdapter, req.body || {}, auth.email || auth.uid);
+      return res.json({ success: true, settings: saved });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to save settings." });
+    }
+  });
+
+  app.post("/api/admin/downloads/retention-purge", express.json(), async (req, res) => {
+    try {
+      const auth = await verifyExpressRequestIdentity(req);
+      if (!auth.ok && "status" in auth) {
+        return res.status(auth.status).json({ success: false, message: auth.message });
+      }
+      if (auth.role !== "super_admin" && !isProtectedOwnerEmail(auth.email)) {
+        return res.status(403).json({ success: false, message: "Only the Super Administrator can purge download records." });
+      }
+      const settings = await getDownloadNotificationSettings(monitoringSqliteAdapter, process.env as any);
+      const days = Math.min(365, Math.max(7, Math.round(Number(req.body?.retentionDays || settings.retentionDays || 90))));
+      const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+      const countRow = await monitoringSqliteAdapter.first("SELECT COUNT(*) as cnt FROM downloads WHERE created_at < ?", [cutoffIso]).catch(() => ({ cnt: 0 }));
+      const notifCountRow = await monitoringSqliteAdapter.first("SELECT COUNT(*) as cnt FROM download_email_notifications WHERE created_at < ?", [cutoffIso]).catch(() => ({ cnt: 0 }));
+      await monitoringSqliteAdapter.run("DELETE FROM downloads WHERE created_at < ?", [cutoffIso]);
+      await monitoringSqliteAdapter.run("DELETE FROM download_email_notifications WHERE created_at < ?", [cutoffIso]).catch(() => {});
+      const deletedActivities = Number(countRow?.cnt || 0);
+      const deletedNotifications = Number(notifCountRow?.cnt || 0);
+      return res.json({ success: true, purgedCount: deletedActivities, deletedActivities, deletedNotifications, retentionDays: days });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || "Failed to purge records." });
     }
   });
 

@@ -1712,20 +1712,44 @@ export async function getHtmlBlocks(forceRefresh = false): Promise<HtmlBlock[]> 
     if (res.ok) {
       const data = await res.json();
       const rawList = Array.isArray(data.data) ? data.data : (Array.isArray(data.blocks) ? data.blocks : (Array.isArray(data) ? data : []));
-      const normalized: HtmlBlock[] = rawList.map((b: any) => ({
-        id: b.id,
-        title: b.title || b.name || "HTML Block",
-        html_code: b.html_code !== undefined ? b.html_code : (b.htmlContent !== undefined ? b.htmlContent : (b.code || "")),
-        placement: b.placement || b.placementLocation || "homepage",
-        status: b.status === "inactive" ? "inactive" : "active",
-        published: Boolean(b.published || b.visibility === "published"),
-        created_by: b.created_by || b.createdBy || "admin",
-        created_at: b.created_at || b.createdAt || new Date().toISOString(),
-        updated_at: b.updated_at || b.updatedAt || new Date().toISOString(),
-        published_at: b.published_at || b.publishedAt,
-        audit_logs: Array.isArray(b.audit_logs || b.auditLogs) ? (b.audit_logs || b.auditLogs) : [],
-        ...(b.custom_page_id || b.customPageId ? { customPageId: b.custom_page_id || b.customPageId } : {})
-      }));
+      const normalized: HtmlBlock[] = rawList.map((b: any) => {
+        const rawStatus = String(b.status || "active").toLowerCase();
+        const status = rawStatus === "inactive" ? "inactive" : rawStatus === "paused" ? "paused" : "active";
+        const placement = b.placement || b.placementLocation || "below_welcome";
+        const deviceTarget = b.device_target || b.deviceTarget || "all";
+        const startDate = b.start_date ?? b.startDate ?? null;
+        const expiryDate = b.expiry_date ?? b.expiryDate ?? null;
+        const impressionsCount = Number(b.impressions_count ?? b.impressionsCount ?? 0) || 0;
+        const clicksCount = Number(b.clicks_count ?? b.clicksCount ?? 0) || 0;
+        return {
+          id: b.id,
+          title: b.title || b.name || "HTML Block",
+          name: b.title || b.name || "HTML Block",
+          html_code: b.html_code !== undefined ? b.html_code : (b.htmlContent !== undefined ? b.htmlContent : (b.code || "")),
+          htmlContent: b.html_code !== undefined ? b.html_code : (b.htmlContent !== undefined ? b.htmlContent : (b.code || "")),
+          placement,
+          placementLocation: placement,
+          status,
+          published: Boolean(b.published || b.visibility === "published"),
+          visibility: Boolean(b.published || b.visibility === "published") ? "published" : "draft",
+          device_target: deviceTarget,
+          deviceTarget,
+          start_date: startDate,
+          startDate,
+          expiry_date: expiryDate,
+          expiryDate,
+          impressions_count: impressionsCount,
+          impressionsCount,
+          clicks_count: clicksCount,
+          clicksCount,
+          created_by: b.created_by || b.createdBy || "admin",
+          created_at: b.created_at || b.createdAt || new Date().toISOString(),
+          updated_at: b.updated_at || b.updatedAt || new Date().toISOString(),
+          published_at: b.published_at || b.publishedAt,
+          audit_logs: Array.isArray(b.audit_logs || b.auditLogs) ? (b.audit_logs || b.auditLogs) : [],
+          ...(b.custom_page_id || b.customPageId ? { customPageId: b.custom_page_id || b.customPageId } : {})
+        };
+      });
       try {
         localStorage.setItem("html_blocks_cache", JSON.stringify(normalized));
       } catch (_) {}
@@ -1743,17 +1767,33 @@ export async function getHtmlBlocks(forceRefresh = false): Promise<HtmlBlock[]> 
 
 export async function saveHtmlBlock(block: any): Promise<HtmlBlock> {
   const id = block.id || `html_${Date.now()}`;
+  const rawStatus = String(block.status || "active").toLowerCase();
+  const status = rawStatus === "inactive" ? "inactive" : rawStatus === "paused" ? "paused" : "active";
+  const placement = block.placement || block.placementLocation || "below_welcome";
+  const htmlCode = block.html_code !== undefined ? block.html_code : (block.htmlContent !== undefined ? block.htmlContent : (block.code || ""));
+  const deviceTarget = block.device_target || block.deviceTarget || "all";
+  const startDate = block.start_date ?? block.startDate ?? null;
+  const expiryDate = block.expiry_date ?? block.expiryDate ?? null;
+  const isPublished = Boolean(block.published || block.visibility === "published");
+
   const payload = {
     ...block,
     id,
     title: block.title || block.name || "HTML Block",
     name: block.title || block.name || "HTML Block",
-    html_code: block.html_code !== undefined ? block.html_code : (block.htmlContent !== undefined ? block.htmlContent : (block.code || "")),
-    htmlContent: block.html_code !== undefined ? block.html_code : (block.htmlContent !== undefined ? block.htmlContent : (block.code || "")),
-    placement: block.placement || block.placementLocation || "homepage",
-    placementLocation: block.placement || block.placementLocation || "homepage",
-    status: block.status === "inactive" ? "inactive" : "active",
-    published: Boolean(block.published || block.visibility === "published")
+    html_code: htmlCode,
+    htmlContent: htmlCode,
+    placement,
+    placementLocation: placement,
+    status,
+    published: isPublished,
+    visibility: isPublished ? "published" : "draft",
+    device_target: deviceTarget,
+    deviceTarget,
+    start_date: startDate,
+    startDate,
+    expiry_date: expiryDate,
+    expiryDate,
   };
 
   const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
@@ -1777,6 +1817,10 @@ export async function saveHtmlBlock(block: any): Promise<HtmlBlock> {
     localStorage.setItem("html_blocks_cache", JSON.stringify(updatedList));
   } catch (_) {}
 
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("tonygists:html-blocks-changed", { detail: { id, action: "save" } }));
+  }
+
   return saved;
 }
 
@@ -1797,6 +1841,11 @@ export async function deleteHtmlBlock(blockId: string): Promise<boolean> {
       localStorage.setItem("html_blocks_cache", JSON.stringify(list));
     }
   } catch (_) {}
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("tonygists:html-blocks-changed", { detail: { id: blockId, action: "delete" } }));
+  }
+
   return true;
 }
 

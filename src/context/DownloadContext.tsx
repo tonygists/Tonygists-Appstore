@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from "react";
 import { AppDetails } from "../types";
-import { recordDownload, toPermanentHttpsUrl } from "../firebase";
+import { recordDownload, toPermanentHttpsUrl, getClientAuthHeaders } from "../firebase";
 import { trackR2Download } from "../lib/r2AnalyticsTracker";
 import {
   isExternalApk,
@@ -192,12 +192,30 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   };
 
-  const trackAndDispatchDownload = async (appId: string, sessionId?: string) => {
+  const trackAndDispatchDownload = async (
+    appId: string,
+    opts?: {
+      sessionId?: string;
+      stage?: "clicked" | "started" | "link_opened" | "failed";
+      isExternal?: boolean;
+      version?: string;
+      errorMessage?: string;
+    }
+  ) => {
     try {
-      const res = await fetch(`/api/apps/${appId}/track-download`, {
+      const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
+      const payload = {
+        sessionId: opts?.sessionId,
+        eventStage: opts?.stage || (opts?.isExternal ? "link_opened" : "clicked"),
+        isExternal: Boolean(opts?.isExternal),
+        version: opts?.version,
+        errorMessage: opts?.errorMessage,
+        referrer: typeof document !== "undefined" ? (document.referrer || window.location.pathname) : undefined,
+      };
+      const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/track-download`, {
         method: "POST",
-        headers: sessionId ? { "Content-Type": "application/json" } : undefined,
-        body: sessionId ? JSON.stringify({ sessionId }) : undefined,
+        headers,
+        body: JSON.stringify(payload),
         cache: "no-store"
       });
       if (res.ok) {
@@ -237,6 +255,13 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const isExt = isExternalApk(app);
     if (blockedReason && !isExt) {
+      trackAndDispatchDownload(appId, {
+        sessionId: downloadSessionId,
+        stage: "failed",
+        isExternal: false,
+        version: app.version,
+        errorMessage: blockedReason,
+      });
       updateStatus(appId, {
         status: "failed",
         progress: 0,
@@ -247,7 +272,12 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     // 2. Trigger server-side lightweight download event tracker with shared sessionId deduplication
-    trackAndDispatchDownload(appId, downloadSessionId);
+    trackAndDispatchDownload(appId, {
+      sessionId: downloadSessionId,
+      stage: isExt ? "link_opened" : "clicked",
+      isExternal: isExt,
+      version: app.version,
+    });
 
     // 3. Fire local download log record in Firebase
     try {
@@ -480,12 +510,25 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     } catch {}
 
-    if (blockedReason && !isExternalApk(app)) {
+    const isExt = isExternalApk(app);
+    if (blockedReason && !isExt) {
+      trackAndDispatchDownload(app.id, {
+        sessionId: downloadSessionId,
+        stage: "failed",
+        isExternal: false,
+        version: app.version,
+        errorMessage: blockedReason,
+      });
       return;
     }
 
     // 1. Trigger server-side lightweight download event tracker with shared sessionId deduplication
-    trackAndDispatchDownload(app.id, downloadSessionId);
+    trackAndDispatchDownload(app.id, {
+      sessionId: downloadSessionId,
+      stage: isExt ? "link_opened" : "clicked",
+      isExternal: isExt,
+      version: app.version,
+    });
 
     // 2. Local database/IDB counting and status
     try {

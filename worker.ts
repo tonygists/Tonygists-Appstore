@@ -42,6 +42,29 @@ import {
   slugifyAppName,
 } from "./src/lib/seoMeta";
 import { buildCountdownWidgetScript } from "./src/lib/countdownWidgetScript";
+import {
+  checkSlidingRateLimit,
+  extractTrustedRequestMetadata,
+  type DownloadEventStage,
+} from "./src/lib/downloadTracking";
+import {
+  createD1MonitoringAdapter,
+  dispatchDownloadAlertEmail,
+  exportDownloadActivitiesCsv,
+  getDownloadNotificationSettings,
+  mapDownloadRowToActivity,
+  mapNotificationLogRow,
+  queryDownloadMonitoringData,
+  recordDownloadActivity,
+  recordHtmlAdEvent,
+  saveDownloadNotificationSettings,
+} from "./src/lib/downloadMonitoringService";
+import {
+  isAdActiveForVisitor,
+  normalizeAdDeviceTarget,
+  normalizeAdPlacement,
+  validateAdHtmlCode,
+} from "./src/lib/htmlAdSecurity";
 
 export interface Env {
   DB: D1Database;
@@ -59,6 +82,7 @@ export interface Env {
   RESEND_SENDER_EMAIL?: string;
   EMAIL_API_KEY?: string;
   EMAIL_FROM?: string;
+  DOWNLOAD_ALERT_EMAIL?: string;
   MFA_ENCRYPTION_KEY?: string;
   TOTP_ENCRYPTION_SECRET?: string;
   AI?: any;
@@ -302,6 +326,16 @@ function formatHtmlBlockRow(row: any): any {
     status: status,
     published: published,
     visibility: published ? "published" : "draft",
+    device_target: normalizeAdDeviceTarget(row.device_target || row.deviceTarget),
+    deviceTarget: normalizeAdDeviceTarget(row.device_target || row.deviceTarget),
+    start_date: row.start_date || row.startDate || null,
+    startDate: row.start_date || row.startDate || null,
+    expiry_date: row.expiry_date || row.expiryDate || null,
+    expiryDate: row.expiry_date || row.expiryDate || null,
+    impressions_count: Number(row.impressions_count ?? row.impressionsCount ?? 0),
+    impressionsCount: Number(row.impressions_count ?? row.impressionsCount ?? 0),
+    clicks_count: Number(row.clicks_count ?? row.clicksCount ?? 0),
+    clicksCount: Number(row.clicks_count ?? row.clicksCount ?? 0),
     created_by: row.created_by || row.createdBy || "admin",
     createdBy: row.created_by || row.createdBy || "admin",
     created_at: row.created_at || row.createdAt || now,
@@ -2150,69 +2184,57 @@ export default {
           return new Response(`APK file (${objectKey}) is no longer present in R2 storage.`, { status: 404, headers: noStoreHeaders });
         }
 
-        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
-        const userAgent = request.headers.get("user-agent") || "";
-        const country = request.headers.get("CF-IPCountry") || "";
+        const visitor = extractTrustedRequestMetadata({
+          headers: request.headers,
+          cf: (request as any).cf || null,
+        });
         const sessionId = url.searchParams.get("sessionId") || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const dedupCutoffIso = new Date(nowMs - 25_000).toISOString();
 
-        // Increment download count and record event in D1 on GET requests (deduplicated per session/25s window)
+        // Record verified R2 binary redirect/delivery start on GET requests (honestly marked 'started', not fake 'completed')
         if (method === "GET") {
+          const isStreamCompleted = url.searchParams.get("stream") === "true";
           ctx.waitUntil((async () => {
             try {
-              const existingDup = await env.DB.prepare(`
-                SELECT id FROM downloads
-                WHERE LOWER(app_id) = LOWER(?)
-                  AND (session_id = ? OR (ip_address = ? AND created_at >= ?))
-                LIMIT 1
-              `).bind(row.id, sessionId, clientIp, dedupCutoffIso).first().catch(() => null);
-
-              if (existingDup) return;
-
-              await Promise.all([
-                env.DB.prepare(`
-                  INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
-                `).bind(
-                  sessionId,
-                  row.id,
-                  row.name || row.id,
-                  row.package_name || "",
-                  resolvedVersionName,
-                  "",
-                  clientIp,
-                  country,
-                  userAgent,
-                  sessionId,
-                  nowIso,
-                  nowIso
-                ).run().catch(() => {}),
-                env.DB.prepare(`
+              const adapter = createD1MonitoringAdapter(env.DB);
+              const { deduplicated } = await recordDownloadActivity({
+                db: adapter,
+                env: env as any,
+                app: {
+                  id: row.id,
+                  name: row.name || row.id,
+                  category: row.category || "Unavailable",
+                  packageName: row.package_name || "",
+                  version: resolvedVersionName,
+                },
+                visitor,
+                stage: isStreamCompleted ? "started" : "started",
+                downloadType: "internal_r2",
+                sessionId,
+                fileSizeBytes: Number(headObj.size || 0),
+                sendEmail: true,
+              });
+              if (!deduplicated) {
+                await env.DB.prepare(`
                   UPDATE apps
                   SET downloads_count = COALESCE(downloads_count, 0) + 1,
                       download_requests_count = COALESCE(download_requests_count, 0) + 1
                   WHERE id = ?
-                `).bind(row.id).run().catch(() => {}),
-                (async () => {
-                  try {
-                    const updatedDownloadsCount = Number(row.downloads_count || 0) + 1;
-                    const metaKey = `appstore/apps/${row.id}/metadata.json`;
-                    const existingMetaObj = await bucket.get(metaKey);
-                    let meta: any = {};
-                    if (existingMetaObj) {
-                      meta = await existingMetaObj.json().catch(() => ({}));
-                    }
-                    meta.downloadsCount = updatedDownloadsCount;
-                    meta.downloadRequestsCount = Number(row.download_requests_count || 0) + 1;
-                    meta.completedDownloadsCount = updatedDownloadsCount;
-                    await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
-                      httpMetadata: { contentType: "application/json" }
-                    });
-                  } catch (_) {}
-                })()
-              ]);
+                `).bind(row.id).run().catch(() => {});
+                try {
+                  const updatedDownloadsCount = Number(row.downloads_count || 0) + 1;
+                  const metaKey = `appstore/apps/${row.id}/metadata.json`;
+                  const existingMetaObj = await bucket.get(metaKey);
+                  let meta: any = {};
+                  if (existingMetaObj) {
+                    meta = await existingMetaObj.json().catch(() => ({}));
+                  }
+                  meta.downloadsCount = updatedDownloadsCount;
+                  meta.downloadRequestsCount = Number(row.download_requests_count || 0) + 1;
+                  await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
+                    httpMetadata: { contentType: "application/json" }
+                  });
+                } catch (_) {}
+              }
             } catch {}
           })());
         }
@@ -2341,71 +2363,89 @@ export default {
           body = await request.json();
         } catch {}
 
-        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip") || "unknown";
-        const userAgent = body.userAgent || request.headers.get("user-agent") || "";
-        const country = request.headers.get("CF-IPCountry") || "";
-        const sessionId = String(body.sessionId || "").trim() || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const dedupCutoffIso = new Date(nowMs - 25_000).toISOString();
+        const visitor = extractTrustedRequestMetadata({
+          headers: request.headers,
+          cf: (request as any).cf || null,
+          fallbackReferrer: body.referrer || "",
+        });
 
-        const existingDup = await env.DB.prepare(`
-          SELECT id FROM downloads
-          WHERE LOWER(app_id) = LOWER(?)
-            AND (session_id = ? OR (ip_address = ? AND created_at >= ?))
-          LIMIT 1
-        `).bind(row.id, sessionId, clientIp, dedupCutoffIso).first().catch(() => null);
-
-        if (!existingDup) {
-          await env.DB.prepare(`
-            UPDATE apps
-            SET downloads_count = COALESCE(downloads_count, 0) + 1,
-                download_requests_count = COALESCE(download_requests_count, 0) + 1
-            WHERE id = ?
-          `).bind(row.id).run();
-
-          await env.DB.prepare(`
-            INSERT INTO downloads (id, app_id, app_name, package_name, version, user_id, ip_address, country, user_agent, status, session_id, created_at, completed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
-          `).bind(
-            sessionId,
-            row.id,
-            row.name || row.id,
-            row.package_name || "",
-            row.version || "1.0",
-            body.userId || "",
-            clientIp,
-            country,
-            userAgent,
-            sessionId,
-            nowIso,
-            nowIso
-          ).run().catch(() => {});
+        // Spam/abuse rate limiting per IP
+        if (!checkSlidingRateLimit(`dl_track_${visitor.ipAddress}`, 40, 60_000)) {
+          return Response.json(
+            { success: false, message: "Too many download requests. Please wait a moment and try again." },
+            { status: 429, headers }
+          );
         }
 
-        const updated: any = await env.DB.prepare("SELECT downloads_count, download_requests_count FROM apps WHERE id = ?").bind(row.id).first();
+        // Resolve optional signed-in user identity securely if Authorization header is supplied
+        let authedUserId = "";
+        let authedUserEmail = "";
+        if ((request.headers.get("authorization") || "").trim()) {
+          const authRes = await verifyWorkerUser(request, env).catch(() => null);
+          if (authRes?.ok) {
+            authedUserId = authRes.uid || "";
+            authedUserEmail = authRes.email || "";
+          }
+        }
+
+        const rawStage = String(body.eventStage || body.stage || body.status || "clicked").trim().toLowerCase();
+        const isExternal = body.isExternal === true || body.downloadType === "external_link";
+        const stage: DownloadEventStage =
+          rawStage === "completed" && body.verifiedCompletion === true
+            ? "completed"
+            : rawStage === "failed"
+            ? "failed"
+            : rawStage === "started"
+            ? "started"
+            : rawStage === "link_opened" || isExternal
+            ? "link_opened"
+            : "clicked";
+
+        const downloadType: "internal_r2" | "external_link" | "local" = isExternal
+          ? "external_link"
+          : "internal_r2";
+
+        const sessionId = String(body.sessionId || "").trim() || `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const recResult = await recordDownloadActivity({
+          db: adapter,
+          env: env as any,
+          app: {
+            id: row.id,
+            name: row.name || row.id,
+            category: row.category || "Unavailable",
+            packageName: row.package_name || "",
+            version: body.version || row.version || "1.0",
+          },
+          visitor,
+          stage,
+          downloadType,
+          sessionId,
+          userId: authedUserId,
+          userEmail: authedUserEmail,
+          errorMessage: body.errorMessage ? String(body.errorMessage).slice(0, 300) : undefined,
+          sendEmail: true,
+        });
+
+        // Update app counters accurately: clicks increment download_requests_count; only verified completed increments completed
+        if (!recResult.deduplicated) {
+          if (stage === "failed") {
+            await env.DB.prepare(
+              "UPDATE apps SET failed_downloads_count = COALESCE(failed_downloads_count, 0) + 1 WHERE id = ?"
+            ).bind(row.id).run().catch(() => {});
+          } else {
+            await env.DB.prepare(`
+              UPDATE apps
+              SET downloads_count = COALESCE(downloads_count, 0) + 1,
+                  download_requests_count = COALESCE(download_requests_count, 0) + 1
+              WHERE id = ?
+            `).bind(row.id).run().catch(() => {});
+          }
+        }
+
+        const updated: any = await env.DB.prepare("SELECT downloads_count, download_requests_count, failed_downloads_count FROM apps WHERE id = ?").bind(row.id).first();
         const finalDownloadsCount = updated ? Number(updated.downloads_count) : Number(row.downloads_count || 0);
         const finalRequestsCount = updated ? Number(updated.download_requests_count) : Number(row.download_requests_count || 0);
-
-        if (!existingDup) {
-          ctx.waitUntil((async () => {
-            try {
-              const bucket = getR2Bucket(env);
-              const metaKey = `appstore/apps/${row.id}/metadata.json`;
-              const existingMetaObj = await bucket.get(metaKey);
-              let meta: any = {};
-              if (existingMetaObj) {
-                meta = await existingMetaObj.json().catch(() => ({}));
-              }
-              meta.downloadsCount = finalDownloadsCount;
-              meta.downloadRequestsCount = finalRequestsCount;
-              meta.completedDownloadsCount = finalDownloadsCount;
-              await bucket.put(metaKey, JSON.stringify(meta, null, 2), {
-                httpMetadata: { contentType: "application/json" }
-              });
-            } catch (_) {}
-          })());
-        }
 
         const resHeaders = new Headers(headers);
         resHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0");
@@ -2414,12 +2454,14 @@ export default {
 
         return Response.json({
           success: true,
-          deduplicated: Boolean(existingDup),
+          deduplicated: recResult.deduplicated,
+          activityId: recResult.activity.id,
           appId: row.id,
           downloadsCount: finalDownloadsCount,
           downloadRequestsCount: finalRequestsCount,
-          completedDownloadsCount: finalDownloadsCount,
-          status: "completed"
+          status: stage,
+          eventStage: stage,
+          emailStatus: recResult.emailResult?.status || recResult.activity.emailStatus,
         }, { headers: resHeaders });
       }
 
@@ -4401,8 +4443,8 @@ export default {
           console.warn("[Worker HTML Blocks D1 read error]", dbErr);
         }
 
-        // Secondary R2 fallback if D1 returned 0 results
-        if (blocks.length === 0 && !placement && canViewAllBlocks) {
+        // Secondary R2 fallback if D1 returned 0 results (now works for both public storefront and admins!)
+        if (blocks.length === 0) {
           try {
             const bucket = getR2Bucket(env);
             const listed = await bucket.list({ prefix: "app-store/html-blocks/" });
@@ -4411,10 +4453,20 @@ export default {
               if (obj) {
                 const text = await obj.text();
                 const parsed = JSON.parse(text);
-                blocks.push(formatHtmlBlockRow(parsed));
+                const formatted = formatHtmlBlockRow(parsed);
+                if (!formatted) continue;
+                if (onlyPublished && !formatted.published) continue;
+                if (onlyActive && formatted.status !== "active") continue;
+                if (placement && normalizeAdPlacement(formatted.placement) !== normalizeAdPlacement(placement)) continue;
+                blocks.push(formatted);
               }
             }
           } catch (_) {}
+        }
+
+        // For non-admin visitors, strictly filter out paused, draft, scheduled, or expired ads
+        if (!canViewAllBlocks) {
+          blocks = blocks.filter((b) => isAdActiveForVisitor(b).eligible);
         }
 
         const resHeaders = {
@@ -4524,17 +4576,24 @@ export default {
         const htmlCode = String(
           body.html_code !== undefined ? body.html_code : (body.htmlContent !== undefined ? body.htmlContent : (body.html_content || body.code || ""))
         );
-        const placement = String(body.placement || body.placement_location || body.placementLocation || "homepage").trim();
-        const status = body.status === "inactive" ? "inactive" : "active";
+        const placement = String(body.placement || body.placement_location || body.placementLocation || "below_welcome").trim();
+        const status = body.status === "inactive" || body.status === "paused" ? body.status : "active";
         const published = body.published === true || body.published === 1 || body.visibility === "published";
         const visibility = published ? "published" : "draft";
+        const deviceTarget = normalizeAdDeviceTarget(body.device_target || body.deviceTarget);
+        const startDate = body.start_date || body.startDate ? String(body.start_date || body.startDate).trim() : null;
+        const expiryDate = body.expiry_date || body.expiryDate ? String(body.expiry_date || body.expiryDate).trim() : null;
         const customPageId = body.custom_page_id || body.customPageId || null;
         const createdBy = permAuth.uid || body.created_by || body.createdBy || "admin";
         const nowIso = new Date().toISOString();
         const r2Key = `app-store/html-blocks/${id}.json`;
 
         if (!title) {
-          return Response.json({ success: false, message: "Block Name is required." }, { status: 400, headers });
+          return Response.json({ success: false, message: "Advertisement Name is required." }, { status: 400, headers });
+        }
+        const validation = validateAdHtmlCode(htmlCode);
+        if (!validation.ok) {
+          return Response.json({ success: false, message: validation.error || "Invalid HTML code." }, { status: 400, headers });
         }
 
         const existingRow: any = await env.DB.prepare("SELECT * FROM html_blocks WHERE id = ?").bind(id).first().catch(() => null);
@@ -4542,6 +4601,8 @@ export default {
         const currentVersion = Number(existingRow?.version || body.version || 0);
         const newVersion = currentVersion + 1;
         const publishedAt = published ? (existingRow?.published_at || body.published_at || nowIso) : null;
+        const impressionsCount = Number(existingRow?.impressions_count || 0);
+        const clicksCount = Number(existingRow?.clicks_count || 0);
 
         const incomingAuditLogs = parseJsonField<any[]>(body.audit_logs || body.auditLogs, []);
         const existingAuditLogs = parseJsonField<any[]>(existingRow?.audit_logs, []);
@@ -4550,7 +4611,7 @@ export default {
           ...incomingAuditLogs.filter(l => !existingAuditLogs.some(e => e.timestamp === l.timestamp && e.action === l.action)),
           {
             timestamp: nowIso,
-            performed_by: createdBy,
+            performed_by: permAuth.email || createdBy,
             action: existingRow ? "updated" : "created"
           }
         ];
@@ -4569,6 +4630,14 @@ export default {
           status,
           published,
           visibility,
+          device_target: deviceTarget,
+          deviceTarget,
+          start_date: startDate,
+          startDate,
+          expiry_date: expiryDate,
+          expiryDate,
+          impressions_count: impressionsCount,
+          clicks_count: clicksCount,
           createdBy,
           created_by: createdBy,
           createdAt,
@@ -4608,9 +4677,10 @@ export default {
           await env.DB.prepare(`
             INSERT INTO html_blocks (
               id, title, name, html_code, html_content, placement, placement_location,
-              custom_page_id, status, published, visibility, created_by, created_at,
+              custom_page_id, status, published, visibility, device_target, start_date, expiry_date,
+              impressions_count, clicks_count, created_by, created_at,
               updated_at, published_at, version, audit_logs, r2_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
               name = excluded.name,
@@ -4622,6 +4692,9 @@ export default {
               status = excluded.status,
               published = excluded.published,
               visibility = excluded.visibility,
+              device_target = excluded.device_target,
+              start_date = excluded.start_date,
+              expiry_date = excluded.expiry_date,
               updated_at = excluded.updated_at,
               published_at = excluded.published_at,
               version = excluded.version,
@@ -4639,6 +4712,11 @@ export default {
             status,
             published ? 1 : 0,
             visibility,
+            deviceTarget,
+            startDate,
+            expiryDate,
+            impressionsCount,
+            clicksCount,
             createdBy,
             createdAt,
             nowIso,
@@ -4692,6 +4770,185 @@ export default {
           success: true,
           message: `HTML block "${id}" deleted permanently from Cloudflare D1 and R2.`
         }, { headers });
+      }
+
+      // 28B. HTML AD IMPRESSION/CLICK TRACKING: POST /api/html-blocks/:id/event
+      if (method === "POST" && path.match(/^\/api\/html-blocks\/[^\/]+\/event$/)) {
+        const adId = decodeURIComponent(path.split("/")[3]);
+        const visitor = extractTrustedRequestMetadata({
+          headers: request.headers,
+          cf: (request as any).cf || null,
+        });
+        if (!checkSlidingRateLimit(`ad_ev_${visitor.ipAddress}_${adId}`, 60, 60_000)) {
+          return Response.json({ success: false, message: "Rate limit exceeded." }, { status: 429, headers });
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const eventType = body.eventType === "click" ? "click" : "impression";
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const result = await recordHtmlAdEvent({
+          db: adapter,
+          adId,
+          eventType,
+          visitor,
+          visitorId: body.visitorId || "",
+        });
+        return Response.json({ success: true, ...result }, { headers });
+      }
+
+      // 29. ADMIN DOWNLOAD MONITORING & EMAIL NOTIFICATION ENDPOINTS
+      if (method === "GET" && path === "/api/admin/downloads/monitoring") {
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "analytics.view_own"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const offsetParam = url.searchParams.get("offset");
+        const data = await queryDownloadMonitoringData(adapter, {
+          search: url.searchParams.get("search") || "",
+          appId: url.searchParams.get("appId") || "all",
+          country: url.searchParams.get("country") || "all",
+          device: url.searchParams.get("deviceType") || url.searchParams.get("device") || "all",
+          status: url.searchParams.get("stage") || url.searchParams.get("status") || "all",
+          dateFrom: url.searchParams.get("dateFrom") || "",
+          dateTo: url.searchParams.get("dateTo") || "",
+          suspiciousOnly: url.searchParams.get("suspiciousOnly") === "true",
+          page: Number(url.searchParams.get("page") || 1),
+          offset: offsetParam !== null && offsetParam !== "" ? Number(offsetParam) : undefined,
+          limit: Number(url.searchParams.get("limit") || 30),
+        });
+        return Response.json(data, { headers: { ...headers, "Cache-Control": "no-store" } });
+      }
+
+      if (method === "GET" && path === "/api/admin/downloads/export") {
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const settings = await getDownloadNotificationSettings(adapter, env as any);
+        const format = (url.searchParams.get("format") || "csv").toLowerCase();
+        const csv = await exportDownloadActivitiesCsv(
+          adapter,
+          {
+            search: url.searchParams.get("search") || "",
+            appId: url.searchParams.get("appId") || "all",
+            country: url.searchParams.get("country") || "all",
+            device: url.searchParams.get("deviceType") || url.searchParams.get("device") || "all",
+            status: url.searchParams.get("stage") || url.searchParams.get("status") || "all",
+            dateFrom: url.searchParams.get("dateFrom") || "",
+            dateTo: url.searchParams.get("dateTo") || "",
+            suspiciousOnly: url.searchParams.get("suspiciousOnly") === "true",
+          },
+          { maskIp: settings.maskIpInExports, excelBom: format === "excel" || format === "xlsx" }
+        );
+        const filename = `tonygists-download-monitoring-${new Date().toISOString().slice(0, 10)}.csv`;
+        return new Response(csv, {
+          status: 200,
+          headers: {
+            ...headers,
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${filename}"`,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      if (method === "GET" && path === "/api/admin/downloads/notifications") {
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "settings.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const rows = await adapter.all(
+          "SELECT * FROM download_email_notifications ORDER BY created_at DESC LIMIT 100"
+        ).catch(() => []);
+        return Response.json(
+          { success: true, notifications: rows.map(mapNotificationLogRow) },
+          { headers: { ...headers, "Cache-Control": "no-store" } }
+        );
+      }
+
+      if (method === "POST" && path.match(/^\/api\/admin\/downloads\/notifications\/[^\/]+\/retry$/)) {
+        const permAuth = await requireWorkerPermission(request, env, ["settings.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const notifId = decodeURIComponent(path.split("/")[5]);
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const notif = await adapter.first("SELECT * FROM download_email_notifications WHERE id = ? LIMIT 1", [notifId]);
+        if (!notif) {
+          return Response.json({ success: false, message: "Notification record not found." }, { status: 404, headers });
+        }
+        const dlRow = await adapter.first("SELECT * FROM downloads WHERE id = ? LIMIT 1", [notif.activity_id]);
+        if (!dlRow) {
+          return Response.json({ success: false, message: "Associated download activity not found." }, { status: 404, headers });
+        }
+        const result = await dispatchDownloadAlertEmail({
+          db: adapter,
+          env: env as any,
+          activity: mapDownloadRowToActivity(dlRow),
+          recipientEmail: notif.recipient_email,
+          forceRetryNotificationId: notifId,
+        });
+        return Response.json(
+          {
+            success: result.status === "sent",
+            message: result.errorMessage || (result.status === "sent" ? "Email alert sent." : "Email alert delivery failed."),
+            ...result,
+          },
+          { headers }
+        );
+      }
+
+      if (method === "GET" && path === "/api/admin/downloads/settings") {
+        const permAuth = await requireWorkerPermission(request, env, ["analytics.view_all", "settings.manage"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const settings = await getDownloadNotificationSettings(adapter, env as any);
+        return Response.json({ success: true, settings }, { headers: { ...headers, "Cache-Control": "no-store" } });
+      }
+
+      if (method === "PUT" && path === "/api/admin/downloads/settings") {
+        const authRes = await verifyWorkerUser(request, env);
+        if (!authRes.ok) {
+          const msg = "message" in authRes ? authRes.message : "Authentication required.";
+          return Response.json({ success: false, message: msg }, { status: 401, headers });
+        }
+        if (authRes.role !== "super_admin" && !isProtectedOwnerEmail(authRes.email)) {
+          return Response.json({ success: false, message: "Only the Super Administrator can change download email notification settings." }, { status: 403, headers });
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const saved = await saveDownloadNotificationSettings(adapter, body, authRes.email || authRes.uid);
+        return Response.json({ success: true, settings: saved }, { headers });
+      }
+
+      if (method === "POST" && path === "/api/admin/downloads/retention-purge") {
+        const authRes = await verifyWorkerUser(request, env);
+        if (!authRes.ok) {
+          const msg = "message" in authRes ? authRes.message : "Authentication required.";
+          return Response.json({ success: false, message: msg }, { status: 401, headers });
+        }
+        if (authRes.role !== "super_admin" && !isProtectedOwnerEmail(authRes.email)) {
+          return Response.json({ success: false, message: "Only the Super Administrator can purge download records." }, { status: 403, headers });
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const adapter = createD1MonitoringAdapter(env.DB);
+        const settings = await getDownloadNotificationSettings(adapter, env as any);
+        const days = Math.min(365, Math.max(7, Math.round(Number(body.retentionDays || settings.retentionDays || 90))));
+        const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+        const countRow = await adapter.first("SELECT COUNT(*) as cnt FROM downloads WHERE created_at < ?", [cutoffIso]).catch(() => ({ cnt: 0 }));
+        const notifCountRow = await adapter.first("SELECT COUNT(*) as cnt FROM download_email_notifications WHERE created_at < ?", [cutoffIso]).catch(() => ({ cnt: 0 }));
+        await adapter.run("DELETE FROM downloads WHERE created_at < ?", [cutoffIso]);
+        await adapter.run("DELETE FROM download_email_notifications WHERE created_at < ?", [cutoffIso]).catch(() => {});
+        const deletedActivities = Number(countRow?.cnt || 0);
+        const deletedNotifications = Number(notifCountRow?.cnt || 0);
+        return Response.json(
+          { success: true, purgedCount: deletedActivities, deletedActivities, deletedNotifications, retentionDays: days },
+          { headers }
+        );
       }
 
       // Extended Worker routes (reviews, analytics, R2 status/test/recovery, generic /api/db/*, APK extraction)

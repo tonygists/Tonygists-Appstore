@@ -223,12 +223,19 @@ export default function LandingPage({
     document.getElementById("catalog-listing-section")?.scrollIntoView({ behavior: "smooth" });
   };
 
+  const topDashboardAds = renderHtmlBlocks?.("top_of_dashboard");
+  const belowWelcomeAds = renderHtmlBlocks?.("below_welcome");
+  const betweenListingsAds = renderHtmlBlocks?.("between_listings");
+  const sidebarAds = renderHtmlBlocks?.("sidebar");
+  const dedicatedAds = renderHtmlBlocks?.("dedicated_section");
+
   return (
     <div className="space-y-6 sm:space-y-8 animate-fade-in" id="landing-page-root">
+      {topDashboardAds}
       {searchQuery === "" && selectedCategory === "All" && (
         <GreetingClockCard userProfile={userProfile} />
       )}
-      {renderHtmlBlocks?.("homepage")}
+      {belowWelcomeAds}
       {searchQuery === "" && selectedCategory === "All" && (
         <StoreHomepageCountdown disabled={hasCustomHomepageCountdown} />
       )}
@@ -399,7 +406,7 @@ export default function LandingPage({
             </div>
           </div>
 
-          {renderHtmlBlocks?.("between_content")}
+          {betweenListingsAds}
 
           {/* Application Catalog Grid */}
           <section className="space-y-4" id="catalog-listing-section">
@@ -645,7 +652,7 @@ export default function LandingPage({
 
         {/* Sidebar Column */}
         <aside className="col-span-1 space-y-6" id="landing-sidebar">
-          {renderHtmlBlocks?.("sidebar")}
+          {sidebarAds}
 
           {/* Activity Center */}
           <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-4" id="sidebar-quick-navigation">
@@ -899,6 +906,20 @@ export default function LandingPage({
             </div>
           </section>
         </div>
+      )}
+
+      {dedicatedAds && (
+        <section
+          aria-label="Sponsored Highlights"
+          className="bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800 rounded-3xl p-4 sm:p-6 space-y-3 shadow-xs"
+          id="dedicated-ads-section"
+        >
+          <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-slate-400">
+            <span>Sponsored Placements</span>
+            <span>Partner Content</span>
+          </div>
+          {dedicatedAds}
+        </section>
       )}
     </div>
   );

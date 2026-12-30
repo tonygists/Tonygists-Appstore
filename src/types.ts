@@ -589,14 +589,40 @@ export interface HtmlBlockAuditLog {
 export interface HtmlBlock {
   id: string;
   title: string;
+  name?: string;
   html_code: string;
-  placement: "header" | "top_of_page" | "homepage" | "between_content" | "sidebar" | "footer" | "custom_page" | string;
-  status: "active" | "inactive" | string;
+  htmlContent?: string;
+  placement:
+    | "top_of_dashboard"
+    | "below_welcome"
+    | "between_listings"
+    | "sidebar"
+    | "dedicated_section"
+    | "header"
+    | "top_of_page"
+    | "homepage"
+    | "between_content"
+    | "footer"
+    | "custom_page"
+    | string;
+  placementLocation?: string;
+  status: "active" | "inactive" | "paused" | string;
   published: boolean;
+  visibility?: "published" | "draft" | string;
+  device_target?: "all" | "desktop" | "mobile" | string;
+  deviceTarget?: "all" | "desktop" | "mobile" | string;
+  start_date?: string | null;
+  startDate?: string | null;
+  expiry_date?: string | null;
+  expiryDate?: string | null;
+  impressions_count?: number;
+  impressionsCount?: number;
+  clicks_count?: number;
+  clicksCount?: number;
   created_by: string;
   created_at: string;
   updated_at: string;
-  published_at?: string;
+  published_at?: string | null;
   audit_logs?: HtmlBlockAuditLog[];
 }
 
