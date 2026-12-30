@@ -228,6 +228,17 @@ export default function DownloadMonitoringPanel({
     }
   }, [subTab, loadNotificationLogs, loadSettings]);
 
+  useEffect(() => {
+    if (!selectedActivity) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedActivity(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedActivity]);
+
   const handleResetFilters = () => {
     setSearchQuery("");
     setAppIdFilter("");
@@ -1122,57 +1133,94 @@ export default function DownloadMonitoringPanel({
 
       {/* DETAIL MODAL */}
       {selectedActivity && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-xl w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-              <div>
-                <h4 className="text-sm font-black text-slate-900 dark:text-white">Download Activity Record</h4>
-                <p className="text-[11px] font-mono text-slate-400">{selectedActivity.id}</p>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dl-activity-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedActivity(null);
+          }}
+          className="fixed inset-0 z-[100] flex items-center justify-center p-2.5 sm:p-4 bg-slate-900/65 backdrop-blur-sm"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl max-w-xl w-full max-h-[calc(100dvh-1.25rem)] sm:max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden shadow-2xl">
+            {/* Sticky Header with Prominent Close Button */}
+            <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <div className="min-w-0">
+                <h4 id="dl-activity-modal-title" className="text-sm font-black text-slate-900 dark:text-white truncate">
+                  Download Activity Record
+                </h4>
+                <p className="text-[11px] font-mono text-slate-400 truncate">{selectedActivity.id}</p>
               </div>
               <button
                 type="button"
+                aria-label="Close activity details"
                 onClick={() => setSelectedActivity(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 cursor-pointer"
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
               >
                 <X className="h-4 w-4" />
+                <span>Close</span>
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              {[
-                ["App Name", selectedActivity.appName],
-                ["App ID", selectedActivity.appId],
-                ["Category", selectedActivity.appCategory],
-                ["Visitor", selectedActivity.visitorType === "registered" ? `Registered User (${selectedActivity.userEmail || selectedActivity.userId || ""})` : "Guest"],
-                ["Device", formatDeviceSummary(selectedActivity)],
-                ["Operating System", formatOsSummary(selectedActivity.os, selectedActivity.osVersion)],
-                ["Browser", formatBrowserSummary(selectedActivity.browser, selectedActivity.browserVersion)],
-                ["Country", selectedActivity.country],
-                ["Region / City", formatLocationSummary(selectedActivity.region, selectedActivity.city)],
-                ["IP Address", selectedActivity.ipAddress],
-                ["Activity Status", formatStageLabel(selectedActivity.eventStage || selectedActivity.status)],
-                ["Email Status", selectedActivity.emailStatus || "pending"],
-                ["Referring Page", selectedActivity.referrer || "Unavailable"],
-                ["Recorded At", `${selectedActivity.activityDate || ""} ${selectedActivity.activityTime || selectedActivity.createdAt}`],
-              ].map(([k, v]) => (
-                <div key={String(k)} className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50">
-                  <span className="text-[10px] font-black uppercase text-slate-400 block">{k}</span>
-                  <span className="font-bold text-slate-900 dark:text-white break-all">{v || "Unavailable"}</span>
+            {/* Scrollable Body Fitting Mobile & Desktop Screens */}
+            <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 sm:px-6 sm:py-4 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {[
+                  { label: "App Name", value: selectedActivity.appName, full: false },
+                  { label: "App ID", value: selectedActivity.appId, full: false },
+                  { label: "Category", value: selectedActivity.appCategory, full: false },
+                  {
+                    label: "Visitor",
+                    value:
+                      selectedActivity.visitorType === "registered"
+                        ? `Registered (${selectedActivity.userEmail || selectedActivity.userId || ""})`
+                        : "Guest",
+                    full: false,
+                  },
+                  { label: "Device", value: formatDeviceSummary(selectedActivity), full: false },
+                  { label: "Operating System", value: formatOsSummary(selectedActivity.os, selectedActivity.osVersion), full: false },
+                  { label: "Browser", value: formatBrowserSummary(selectedActivity.browser, selectedActivity.browserVersion), full: false },
+                  { label: "Country", value: selectedActivity.country, full: false },
+                  { label: "Region / City", value: formatLocationSummary(selectedActivity.region, selectedActivity.city), full: false },
+                  { label: "IP Address", value: selectedActivity.ipAddress, full: false },
+                  { label: "Activity Status", value: formatStageLabel(selectedActivity.eventStage || selectedActivity.status), full: false },
+                  { label: "Email Status", value: selectedActivity.emailStatus || "pending", full: false },
+                  { label: "Recorded At", value: `${selectedActivity.activityDate || ""} ${selectedActivity.activityTime || selectedActivity.createdAt}`.trim(), full: true },
+                  { label: "Referring Page", value: selectedActivity.referrer || "Unavailable", full: true },
+                ].map((item) => (
+                  <div
+                    key={item.label}
+                    className={`p-2 sm:p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 ${item.full ? "col-span-2" : ""}`}
+                  >
+                    <span className="text-[9px] sm:text-[10px] font-black uppercase tracking-wide text-slate-400 block leading-tight">
+                      {item.label}
+                    </span>
+                    <span className="text-[11px] sm:text-xs font-bold text-slate-900 dark:text-white break-words block mt-0.5 leading-snug">
+                      {item.value || "Unavailable"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {selectedActivity.isSuspicious && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 text-xs font-semibold">
+                  Suspicious Activity: {selectedActivity.suspiciousReason || "High-frequency repeated download activity detected"}
                 </div>
-              ))}
+              )}
+
+              {selectedActivity.errorMessage && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-xs font-semibold">
+                  Error: {selectedActivity.errorMessage}
+                </div>
+              )}
             </div>
 
-            {selectedActivity.errorMessage && (
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold">
-                Error: {selectedActivity.errorMessage}
-              </div>
-            )}
-
-            <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+            {/* Sticky Footer Close Action */}
+            <div className="shrink-0 flex justify-end px-4 py-3 sm:px-6 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
               <button
                 type="button"
                 onClick={() => setSelectedActivity(null)}
-                className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer"
+                className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-xs font-black cursor-pointer"
               >
                 Close
               </button>
