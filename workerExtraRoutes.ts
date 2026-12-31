@@ -43,6 +43,17 @@ import {
   classifyR2ApkObject,
   extractAppFolderIdFromKey,
 } from "./src/lib/r2KeyUtils";
+import {
+  isD1QuotaError,
+  recordD1QuotaError,
+  createD1QuotaExceededResponse,
+  buildPublicCacheKey,
+  readFromMultiLayerCache,
+  writeJsonToMultiLayerCache,
+  invalidateMultiLayerCache,
+  isLikelyBotUserAgent,
+  shouldThrottleKey,
+} from "./src/lib/d1Optimization";
 import bcryptjs from "bcryptjs";
 import {
   handleMfaApiRoute,
@@ -1386,7 +1397,7 @@ export async function requireWorkerPermission(
   request: Request,
   env: WorkerEnv,
   permissionOrList: string | string[],
-  options?: { appId?: string }
+  options?: { appId?: string; existingAppRow?: any }
 ): Promise<
   | { ok: true; uid: string; email: string; role: string; profile: any }
   | { ok: false; status: number; code?: string; message: string }
@@ -1406,7 +1417,13 @@ export async function requireWorkerPermission(
     }
     if (OWNERSHIP_SCOPED_PERMISSIONS.has(perm) && options?.appId) {
       const canCreate = hasUserPermission(authRes.profile, "apps.create");
-      const isOwner = await checkWorkerAppOwnership(env, authRes.uid, authRes.email, options.appId, canCreate);
+      const isOwner = options.existingAppRow
+        ? isAppOwnedByUser(options.existingAppRow, authRes.uid, authRes.email) ||
+          (canCreate &&
+            !options.existingAppRow.creator_id &&
+            !options.existingAppRow.owner_id &&
+            !options.existingAppRow.uploaded_by)
+        : await checkWorkerAppOwnership(env, authRes.uid, authRes.email, options.appId, canCreate);
       if (!isOwner) {
         continue;
       }
@@ -4054,7 +4071,10 @@ export async function handleExtendedWorkerRoutes(
   // 12. ANALYTICS ROUTES: track, error, overview, stats, live, events, visitors, visitor/:id, downloads, retention
   if (path === "/api/analytics/track" && method === "POST") {
     try {
-      await ensureAuxTables(env.DB);
+      const ua = request.headers.get("User-Agent") || "";
+      if (isLikelyBotUserAgent(ua)) {
+        return Response.json({ success: true, skipped: "bot" }, { headers });
+      }
       const payload: any = await request.json().catch(() => ({}));
       const timestampMs = Date.now();
       const tsIso = new Date(timestampMs).toISOString();
@@ -4066,22 +4086,32 @@ export async function handleExtendedWorkerRoutes(
       const ip = request.headers.get("CF-Connecting-IP") || "";
       const country = payload.country || request.headers.get("CF-IPCountry") || "Unknown";
 
-      // Deduplicate rapid duplicate download events within 25s
+      // Throttle visitor heartbeat pings (1 write per 3 min per visitor per isolate) to prevent D1 write storms
+      if (evType === "visitor_ping" || evType === "heartbeat" || evType === "ping") {
+        const throttleId = visitorId && visitorId !== "anon" ? visitorId : ip || "anon";
+        if (shouldThrottleKey(`analytics_ping:${throttleId}`, 180_000)) {
+          return Response.json({ success: true, throttled: true }, { headers });
+        }
+      }
+
+      await ensureAuxTables(env.DB);
+
+      // Deduplicate rapid duplicate download events within 25s (uses exact app_id index when possible)
       if ((evType === "app_download" || evType === "download" || evType === "download_served") && appId) {
         const dedupCutoff = timestampMs - 25_000;
         const existingDup: any = sessionId
           ? await env.DB.prepare(
               `SELECT id FROM analytics_events
-               WHERE LOWER(app_id) = LOWER(?) AND event_type IN ('app_download', 'download', 'download_served')
+               WHERE (app_id = ? OR LOWER(app_id) = LOWER(?)) AND event_type IN ('app_download', 'download', 'download_served')
                  AND (session_id = ? OR (visitor_id = ? AND timestamp_ms >= ?))
                LIMIT 1`
-            ).bind(appId, sessionId, visitorId, dedupCutoff).first().catch(() => null)
+            ).bind(appId, appId, sessionId, visitorId, dedupCutoff).first().catch(() => null)
           : await env.DB.prepare(
               `SELECT id FROM analytics_events
-               WHERE LOWER(app_id) = LOWER(?) AND event_type IN ('app_download', 'download', 'download_served')
+               WHERE (app_id = ? OR LOWER(app_id) = LOWER(?)) AND event_type IN ('app_download', 'download', 'download_served')
                  AND visitor_id = ? AND timestamp_ms >= ?
                LIMIT 1`
-            ).bind(appId, visitorId, dedupCutoff).first().catch(() => null);
+            ).bind(appId, appId, visitorId, dedupCutoff).first().catch(() => null);
         if (existingDup) {
           return Response.json({ success: true, deduplicated: true, id: existingDup.id }, { headers });
         }
@@ -4100,10 +4130,16 @@ export async function handleExtendedWorkerRoutes(
         String(country), String(payload.deviceType || payload.device || "Mobile"),
         String(payload.operatingSystem || payload.platform || "Android"), String(payload.browser || "Chrome"),
         String(payload.network || "Unknown"), ip, String(payload.referrer || ""), tsIso
-      ).run().catch(() => {});
+      ).run().catch((err: any) => {
+        if (isD1QuotaError(err)) recordD1QuotaError(err);
+      });
 
       return Response.json({ success: true, id }, { headers });
-    } catch {
+    } catch (err: any) {
+      if (isD1QuotaError(err)) {
+        recordD1QuotaError(err);
+        return createD1QuotaExceededResponse(headers, err);
+      }
       return Response.json({ success: false }, { headers });
     }
   }
@@ -4677,6 +4713,19 @@ export async function handleExtendedWorkerRoutes(
 
   // 12B. SMART COUNTDOWN MANAGER PUBLIC & ADMIN ROUTES
   if (path === "/api/countdowns/public" || path.startsWith("/api/countdowns/public/")) {
+    const countdownCacheKey = buildPublicCacheKey(url.origin, path, {
+      host: url.searchParams.get("host"),
+      category: url.searchParams.get("category"),
+    });
+    if (method === "GET") {
+      const cached = await readFromMultiLayerCache(
+        countdownCacheKey,
+        { ...headers, "Access-Control-Allow-Origin": "*" },
+        300
+      );
+      if (cached) return cached;
+    }
+
     await ensureAuxTables(env.DB);
     const pubRes = await handleCountdownPublicApi(createWorkerCountdownAdapter(env), {
       path,
@@ -4700,6 +4749,9 @@ export async function handleExtendedWorkerRoutes(
       };
       if (pubRes.notModified) {
         return new Response(null, { status: 304, headers: mergedHeaders });
+      }
+      if (method === "GET" && pubRes.status === 200) {
+        return writeJsonToMultiLayerCache(countdownCacheKey, pubRes.body, mergedHeaders, 300);
       }
       return Response.json(pubRes.body, { status: pubRes.status, headers: mergedHeaders });
     }
@@ -4798,6 +4850,9 @@ export async function handleExtendedWorkerRoutes(
       },
     });
     if (apiRes) {
+      if (method === "POST" || method === "PUT" || method === "DELETE") {
+        invalidateMultiLayerCache(url.origin, ["/api/countdowns/public"]);
+      }
       return Response.json(apiRes.body, {
         status: apiRes.status,
         headers: { ...headers, ...(apiRes.headers || {}) },
@@ -4807,12 +4862,29 @@ export async function handleExtendedWorkerRoutes(
 
   // 12C. DYNAMIC WEBSITE POPUP MANAGEMENT PUBLIC & ADMIN ROUTES
   if (path === "/api/popups/public" || path.startsWith("/api/popups/public/")) {
+    const popupCacheKey = buildPublicCacheKey(url.origin, path);
+    const popupClientCc = "no-store, no-cache, must-revalidate";
+    const ifNoneMatch = request.headers.get("If-None-Match") || undefined;
+    if (method === "GET") {
+      const cached = await readFromMultiLayerCache(
+        popupCacheKey,
+        {
+          ...headers,
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Expose-Headers": "ETag",
+        },
+        300,
+        { clientCacheControl: popupClientCc, ifNoneMatch }
+      );
+      if (cached) return cached;
+    }
+
     await ensureAuxTables(env.DB);
     const pubRes = await handlePopupPublicApi(createWorkerPopupAdapter(env), {
       path,
       method,
       headers: {
-        ifNoneMatch: request.headers.get("If-None-Match") || undefined,
+        ifNoneMatch,
       },
     });
     if (pubRes) {
@@ -4824,6 +4896,17 @@ export async function handleExtendedWorkerRoutes(
       };
       if (pubRes.notModified) {
         return new Response(null, { status: 304, headers: mergedHeaders });
+      }
+      if (method === "GET" && pubRes.status === 200) {
+        return writeJsonToMultiLayerCache(
+          popupCacheKey,
+          pubRes.body,
+          mergedHeaders,
+          300,
+          undefined,
+          200,
+          { clientCacheControl: popupClientCc }
+        );
       }
       return Response.json(pubRes.body, { status: pubRes.status, headers: mergedHeaders });
     }
@@ -4932,6 +5015,9 @@ export async function handleExtendedWorkerRoutes(
       },
     });
     if (apiRes) {
+      if (method === "POST" || method === "PUT" || method === "DELETE") {
+        invalidateMultiLayerCache(url.origin, ["/api/popups/public"]);
+      }
       return Response.json(apiRes.body, {
         status: apiRes.status,
         headers: { ...headers, ...(apiRes.headers || {}) },

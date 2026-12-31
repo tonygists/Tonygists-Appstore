@@ -431,6 +431,9 @@ export function initR2AnalyticsTracker(): () => void {
   if (typeof window === "undefined" || isInitialized) {
     return () => {};
   }
+  if (typeof navigator !== "undefined" && /bot|crawler|spider|headlesschrome|lighthouse|pagespeed/i.test(navigator.userAgent || "")) {
+    return () => {};
+  }
   isInitialized = true;
 
   // Session start
@@ -439,7 +442,7 @@ export function initR2AnalyticsTracker(): () => void {
   // Initial page view
   trackR2PageView();
 
-  // Heartbeat ping every 60 seconds while tab is active to support Live Visitors dashboard
+  // Heartbeat ping every 5 minutes while tab is active (reduces D1 writes by 80%)
   heartbeatTimer = setInterval(() => {
     if (typeof document !== "undefined" && document.visibilityState === "visible") {
       sendAnalyticsEvent({
@@ -448,7 +451,7 @@ export function initR2AnalyticsTracker(): () => void {
         pageTitle: document.title
       });
     }
-  }, 60 * 1000);
+  }, 5 * 60 * 1000);
 
   // Unhandled error listeners
   const errorHandler = (event: ErrorEvent) => {

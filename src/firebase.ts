@@ -125,7 +125,11 @@ async function fetchWithRetry(url: string, init?: RequestInit, maxRetries = 3): 
     try {
       const res = await fetch(url, init);
       if (res.ok) return res;
-      if (res.status === 429 || (res.status >= 502 && res.status <= 504)) {
+      // Never retry Cloudflare D1 quota exhaustion or explicit 503 circuit-breaker responses
+      if (res.status === 503 || res.headers.get("X-D1-Quota-Exhausted") === "true") {
+        return res;
+      }
+      if (res.status === 429 || res.status === 502 || res.status === 504) {
         if (attempt < maxRetries) {
           await new Promise(r => setTimeout(r, 1000 * attempt));
           continue;
@@ -267,7 +271,18 @@ export async function submitFraudReport(data: any): Promise<any> {
   }
   return json;
 }
+const reviewsMemoryCache = new Map<string, { expiresAt: number; reviews: any[] }>();
+const reviewsInflightMap = new Map<string, Promise<any[]>>();
+const REVIEWS_CACHE_TTL_MS = 60_000;
+
 export function notifyReviewsChanged(appIds?: string[]) {
+  if (Array.isArray(appIds) && appIds.length > 0) {
+    for (const id of appIds) {
+      reviewsMemoryCache.delete(id);
+    }
+  } else {
+    reviewsMemoryCache.clear();
+  }
   try {
     window.dispatchEvent(
       new CustomEvent("tonygists:reviews-changed", {
@@ -277,34 +292,59 @@ export function notifyReviewsChanged(appIds?: string[]) {
   } catch {}
 }
 
-export async function getReviews(appId: string) {
+export async function getReviews(appId: string, forceRefresh = false) {
   if (!appId) return [];
-  try {
-    const res = await fetchWithRetry(`/api/apps/${encodeURIComponent(appId)}/reviews`, {
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.reviews)) return json.reviews;
-    }
-  } catch (err) {
-    console.warn(`[getReviews] /api/apps/${appId}/reviews error, trying fallback:`, err);
+  const cached = reviewsMemoryCache.get(appId);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.reviews;
+  }
+  const existingInflight = reviewsInflightMap.get(appId);
+  if (!forceRefresh && existingInflight) {
+    return existingInflight;
   }
 
-  // Fallback to /api/db/reviews?appId=...
-  try {
-    const res = await fetchWithRetry(`/api/db/reviews?appId=${encodeURIComponent(appId)}`, {
-      cache: "no-store",
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.data)) return json.data;
+  const reqPromise = (async () => {
+    try {
+      const res = await fetchWithRetry(`/api/apps/${encodeURIComponent(appId)}/reviews`, {
+        cache: forceRefresh ? "no-store" : "default",
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json.reviews)) {
+          reviewsMemoryCache.set(appId, { expiresAt: Date.now() + REVIEWS_CACHE_TTL_MS, reviews: json.reviews });
+          return json.reviews;
+        }
+      }
+      if (res.status === 503 || res.headers.get("X-D1-Quota-Exhausted") === "true") {
+        return cached?.reviews || [];
+      }
+    } catch (err) {
+      console.warn(`[getReviews] /api/apps/${appId}/reviews error, trying fallback:`, err);
     }
-  } catch (err) {
-    console.warn(`[getReviews] /api/db/reviews fallback error:`, err);
-  }
 
-  return [];
+    // Fallback to /api/db/reviews?appId=...
+    try {
+      const res = await fetchWithRetry(`/api/db/reviews?appId=${encodeURIComponent(appId)}`, {
+        cache: forceRefresh ? "no-store" : "default",
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json.data)) {
+          reviewsMemoryCache.set(appId, { expiresAt: Date.now() + REVIEWS_CACHE_TTL_MS, reviews: json.data });
+          return json.data;
+        }
+      }
+    } catch (err) {
+      console.warn(`[getReviews] /api/db/reviews fallback error:`, err);
+    }
+
+    return cached?.reviews || [];
+  })().finally(() => {
+    reviewsInflightMap.delete(appId);
+  });
+
+  reviewsInflightMap.set(appId, reqPromise);
+  return reqPromise;
 }
 
 export async function addReview(appIdOrReview: string | any, maybeReview?: any) {
@@ -1160,8 +1200,7 @@ export async function grantUserPremium(uid: string) {
   return updateUserProfile(uid, { isPremium: true, premiumSince: new Date().toISOString() });
 }
 
-export async function getApps(forceRefresh = true, isAdmin?: boolean): Promise<AppDetails[]> {
-  void forceRefresh; // API responses are always fetched with no-store semantics.
+export async function getApps(forceRefresh = false, isAdmin?: boolean): Promise<AppDetails[]> {
   const isExplicitAdmin = isAdmin === true || (typeof window !== "undefined" && (
     window.location.pathname.startsWith("/admin") ||
     window.location.search.includes("admin=true") ||
@@ -1169,19 +1208,24 @@ export async function getApps(forceRefresh = true, isAdmin?: boolean): Promise<A
     localStorage.getItem("tonygists_admin") === "true" ||
     !!auth.currentUser
   ));
-  const adminParam = isExplicitAdmin ? "&admin=true" : "";
-  const baseHeaders: Record<string, string> = {
-    "Cache-Control": "no-cache, no-store, must-revalidate",
-    "Pragma": "no-cache"
-  };
+  const useNoStore = isExplicitAdmin || forceRefresh;
+  const adminParam = isExplicitAdmin ? "admin=true" : "";
+  const qsParts: string[] = [];
+  if (useNoStore) qsParts.push(`t=${Date.now()}`);
+  if (adminParam) qsParts.push(adminParam);
+  const qs = qsParts.length > 0 ? `?${qsParts.join("&")}` : "";
+
+  const baseHeaders: Record<string, string> = useNoStore
+    ? { "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache" }
+    : {};
   if (isExplicitAdmin) {
     baseHeaders["x-admin-request"] = "true";
   }
   const headers = await getClientAuthHeaders(baseHeaders);
 
   try {
-    const res = await fetch(`/api/apps?t=${Date.now()}${adminParam}`, {
-      cache: "no-store",
+    const res = await fetch(`/api/apps${qs}`, {
+      cache: useNoStore ? "no-store" : "default",
       headers
     });
     const ct = (res.headers.get("content-type") || "").toLowerCase();
@@ -1589,24 +1633,132 @@ export async function registerForPushNotifications(): Promise<{
   }
 }
 
-export async function addOrUpdateApp(app: any) {
+const inflightClientAppSaves = new Map<string, Promise<any>>();
+const LOCAL_PENDING_PUBLISHES_KEY = "tonygists_pending_publishes";
+
+function persistLocalPendingPublish(app: any, meta: { pendingPublishId?: string | null; reason?: string; idempotencyKey?: string }) {
+  try {
+    const raw = localStorage.getItem(LOCAL_PENDING_PUBLISHES_KEY);
+    const list: any[] = raw ? JSON.parse(raw) : [];
+    const safeList = Array.isArray(list) ? list : [];
+    const appId = String(app?.id || app?.appId || app?.packageName || "draft").trim().toLowerCase();
+    const entryId = meta.pendingPublishId || `local_${appId}_${Date.now()}`;
+    const filtered = safeList.filter((item) => item?.appId !== appId && item?.pendingPublishId !== entryId);
+    filtered.unshift({
+      pendingPublishId: entryId,
+      appId,
+      appName: String(app?.name || appId),
+      packageName: String(app?.packageName || app?.package_name || ""),
+      version: String(app?.version || "1.0.0"),
+      idempotencyKey: meta.idempotencyKey,
+      reason: meta.reason || "Cloudflare D1 daily quota reached",
+      savedAt: new Date().toISOString(),
+      status: "pending_quota_recovery",
+      appData: app,
+    });
+    localStorage.setItem(LOCAL_PENDING_PUBLISHES_KEY, JSON.stringify(filtered.slice(0, 20)));
+  } catch {}
+}
+
+export async function addOrUpdateApp(app: any, options?: { idempotencyKey?: string }) {
+  const rawId = String(app?.id || app?.appId || "").trim().toLowerCase();
+  const rawPkg = String(app?.packageName || app?.package_name || "").trim().toLowerCase();
+  if (!app || typeof app !== "object" || (!rawId && !rawPkg)) {
+    throw new Error("Missing app identifier: provide an app id or packageName before publishing.");
+  }
+
+  const dedupKey = options?.idempotencyKey || `${rawId}|${rawPkg}|${String(app?.version || "")}|${String(app?.versionCode || "")}|${String(app?.name || "")}`;
+  const existingInflight = inflightClientAppSaves.get(dedupKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
+
+  const idempotencyKey =
+    options?.idempotencyKey ||
+    `pub_${(rawId || rawPkg).replace(/[^a-z0-9_-]/g, "-")}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const reqPromise = (async () => {
+    const headers = await getClientAuthHeaders({
+      "Content-Type": "application/json",
+      "Idempotency-Key": idempotencyKey,
+    });
+    // Single request — never retry 503 / D1 quota exhaustion automatically
+    const res = await fetch("/api/apps", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(app),
+    });
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const rawText = await res.text().catch(() => "");
+    if (res.status === 405 || ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
+      throw new Error(`Cloudflare API endpoint /api/apps is not active (HTTP ${res.status}). Ensure Pages Functions / Worker is deployed with D1 binding DB.`);
+    }
+    let parsed: any = {};
+    try { parsed = rawText ? JSON.parse(rawText) : {}; } catch {}
+
+    if (res.status === 503 || parsed.code === "D1_QUOTA_EXHAUSTED" || parsed.quotaExhausted) {
+      persistLocalPendingPublish(app, {
+        pendingPublishId: parsed.pendingPublishId,
+        reason: parsed.message,
+        idempotencyKey,
+      });
+      const quotaErr: any = new Error(
+        parsed.message ||
+          "Cloudflare D1 daily limit has been reached. Your app was NOT published yet; your draft was safely saved to resume once quota resets."
+      );
+      quotaErr.code = "D1_QUOTA_EXHAUSTED";
+      quotaErr.quotaExhausted = true;
+      quotaErr.savedAsDraftInR2 = Boolean(parsed.savedAsDraftInR2);
+      quotaErr.pendingPublishId = parsed.pendingPublishId || null;
+      throw quotaErr;
+    }
+
+    if (!res.ok || parsed.success === false) {
+      throw new Error(parsed.message || parsed.error || `Failed to save application to Cloudflare D1 (HTTP ${res.status})`);
+    }
+    return Object.keys(parsed).length > 0 ? parsed : { success: true };
+  })().finally(() => {
+    inflightClientAppSaves.delete(dedupKey);
+  });
+
+  inflightClientAppSaves.set(dedupKey, reqPromise);
+  return reqPromise;
+}
+
+export async function getPendingPublishes() {
+  const headers = await getClientAuthHeaders();
+  const res = await fetch("/api/admin/apps/pending-publishes", { headers, cache: "no-store" });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to fetch pending publish drafts (HTTP ${res.status})`);
+  }
+  return json;
+}
+
+export async function resumePendingPublish(pendingPublishId: string) {
   const headers = await getClientAuthHeaders({ "Content-Type": "application/json" });
-  const res = await fetch("/api/apps", {
+  const res = await fetch(`/api/admin/apps/pending-publishes/${encodeURIComponent(pendingPublishId)}/resume`, {
     method: "POST",
     headers,
-    body: JSON.stringify(app)
   });
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const rawText = await res.text().catch(() => "");
-  if (res.status === 405 || ct.includes("text/html") || rawText.trim().startsWith("<!DOCTYPE") || rawText.trim().startsWith("<html")) {
-    throw new Error(`Cloudflare API endpoint /api/apps is not active (HTTP ${res.status}). Ensure Pages Functions / Worker is deployed with D1 binding DB.`);
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to resume pending publish (HTTP ${res.status})`);
   }
-  let parsed: any = {};
-  try { parsed = rawText ? JSON.parse(rawText) : {}; } catch {}
-  if (!res.ok || parsed.success === false) {
-    throw new Error(parsed.message || parsed.error || `Failed to save application to Cloudflare D1 (HTTP ${res.status})`);
+  return json;
+}
+
+export async function deletePendingPublish(pendingPublishId: string) {
+  const headers = await getClientAuthHeaders();
+  const res = await fetch(`/api/admin/apps/pending-publishes/${encodeURIComponent(pendingPublishId)}`, {
+    method: "DELETE",
+    headers,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.success === false) {
+    throw new Error(json.message || `Failed to delete pending publish draft (HTTP ${res.status})`);
   }
-  return Object.keys(parsed).length > 0 ? parsed : { success: true };
+  return json;
 }
 
 export async function deleteApp(appId: string, permanent: boolean = true) {
@@ -1704,9 +1856,9 @@ export async function deleteUserProfile(uid: string) {
 export async function getHtmlBlocks(forceRefresh = false): Promise<HtmlBlock[]> {
   try {
     const url = `/api/html-blocks${forceRefresh ? "?t=" + Date.now() : ""}`;
-    const headers = await getClientAuthHeaders({ "Cache-Control": "no-cache" });
+    const headers = await getClientAuthHeaders(forceRefresh ? { "Cache-Control": "no-cache" } : {});
     const res = await fetch(url, {
-      cache: "no-store",
+      cache: forceRefresh ? "no-store" : "default",
       headers
     });
     if (res.ok) {

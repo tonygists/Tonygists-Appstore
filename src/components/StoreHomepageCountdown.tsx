@@ -103,11 +103,20 @@ export default function StoreHomepageCountdown({
     }
     loadActiveCountdown();
 
-    const pollId = window.setInterval(loadActiveCountdown, 60000);
+    let lastCdFetchMs = Date.now();
+    const pollId = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      lastCdFetchMs = Date.now();
+      loadActiveCountdown();
+    }, 300000);
     const onVisibility = () => {
-      if (!document.hidden) loadActiveCountdown();
+      if (!document.hidden && Date.now() - lastCdFetchMs >= 120000) {
+        lastCdFetchMs = Date.now();
+        loadActiveCountdown();
+      }
     };
     const onUpdated = () => {
+      lastCdFetchMs = Date.now();
       loadActiveCountdown();
     };
 

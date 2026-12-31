@@ -10,6 +10,14 @@ import {
   pickFraudReportTimestamp,
 } from "./src/lib/dateFormat";
 import { isRoboticMetadataReview } from "./src/lib/autoReviewConfig";
+import {
+  isD1QuotaCooldownActive,
+  isD1QuotaError,
+  recordD1QuotaError,
+} from "./src/lib/d1Optimization";
+
+const verifiedD1Instances = new WeakMap<object, D1InitReport>();
+const inflightD1Init = new WeakMap<object, Promise<D1InitReport>>();
 
 export const EXPECTED_D1_DATABASE_ID = "cad68148-e8f4-414b-b8d8-4734bdd6def0";
 export const SCHEMA_VERSION = 18;
@@ -1061,6 +1069,31 @@ const CREATE_INDEX_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_reviewer_names_norm ON reviewer_names(normalized_name)",
   "CREATE INDEX IF NOT EXISTS idx_reviewer_names_app ON reviewer_names(app_id)",
   "CREATE INDEX IF NOT EXISTS idx_review_jobs_status ON review_generation_jobs(status, created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_status_pub_vis_upd ON apps(status, published, visibility, updated_at)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_owner_id ON apps(owner_id)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_creator_id ON apps(creator_id)",
+  "CREATE INDEX IF NOT EXISTS idx_apps_lower_id ON apps(LOWER(id))",
+  "CREATE INDEX IF NOT EXISTS idx_apps_lower_slug ON apps(LOWER(slug))",
+  "CREATE INDEX IF NOT EXISTS idx_apps_lower_pkg ON apps(LOWER(package_name))",
+  "CREATE INDEX IF NOT EXISTS idx_users_updated_created ON users(updated_at, created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
+  "CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(LOWER(email))",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_app_created ON reviews(app_id, created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_reviews_lower_app_status ON reviews(LOWER(app_id), status)",
+  "CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_notifications_target_app ON notifications(target_app)",
+  "CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_sales_app_id ON sales(app_id)",
+  "CREATE INDEX IF NOT EXISTS idx_app_backups_app_created ON app_backups(app_id, created_at)",
+  "CREATE INDEX IF NOT EXISTS idx_app_assets_app_type_hash ON app_assets(app_id, asset_type, sha256_hash)",
+  "CREATE INDEX IF NOT EXISTS idx_app_assets_sha256 ON app_assets(sha256_hash)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_app_type_ts ON analytics_events(app_id, event_type, timestamp_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_visitor_ts ON analytics_events(visitor_id, timestamp_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_analytics_events_type_ts ON analytics_events(event_type, timestamp_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_html_blocks_pub_status_upd ON html_blocks(published, status, updated_at)",
+  "CREATE INDEX IF NOT EXISTS idx_fcm_tokens_user_id ON fcm_tokens(user_id)",
+  "CREATE INDEX IF NOT EXISTS idx_pending_payments_user ON pending_payments(user_id)",
+  "CREATE INDEX IF NOT EXISTS idx_premium_requests_status ON premium_requests(status)",
 ];
 
 async function listExistingTables(db: D1Database): Promise<string[]> {
@@ -1237,15 +1270,39 @@ export async function ensureD1DatabaseInitialized(
     );
   }
 
+  // Zero-read fast path: reuse verified result per D1 binding instance within isolate
+  if (!forceFullCheck) {
+    const cached = verifiedD1Instances.get(db as unknown as object);
+    if (cached && cached.ready) {
+      return cached;
+    }
+    if (isD1QuotaCooldownActive()) {
+      throw new Error("D1_ERROR: Your account has exceeded D1's free tier daily row read limit (cooldown active).");
+    }
+    const existingPromise = inflightD1Init.get(db as unknown as object);
+    if (existingPromise) {
+      return existingPromise;
+    }
+  }
+
+  const runInit = async (): Promise<D1InitReport> => {
   // 1. Validate live D1 connection
-  const ping = await db.prepare("SELECT 1 as ok").first<{ ok: number }>();
+  let ping: { ok: number } | null = null;
+  try {
+    ping = await db.prepare("SELECT 1 as ok").first<{ ok: number }>();
+  } catch (err: any) {
+    if (isD1QuotaError(err)) {
+      recordD1QuotaError(err);
+    }
+    throw err;
+  }
   if (ping?.ok !== 1) {
     throw new Error("Cloudflare D1 connection validation failed (SELECT 1 did not return ok=1).");
   }
 
   const beforeStatus = await inspectD1SchemaStatus(db);
   if (beforeStatus.ready && !forceFullCheck) {
-    return {
+    const fastReport: D1InitReport = {
       ready: true,
       initializedNow: false,
       existingTables: beforeStatus.existingTables,
@@ -1255,6 +1312,8 @@ export async function ensureD1DatabaseInitialized(
       restoredFromR2Catalog: 0,
       logs: [`[D1 Init] All ${REQUIRED_TABLES.length} tables verified (schema v${beforeStatus.migrationVersion}).`],
     };
+    verifiedD1Instances.set(db as unknown as object, fastReport);
+    return fastReport;
   }
 
   const beforeSet = new Set(beforeStatus.existingTables);
@@ -1488,7 +1547,7 @@ export async function ensureD1DatabaseInitialized(
   );
   console.log(logs.join("\n"));
 
-  return {
+  const finalReport: D1InitReport = {
     ready: true,
     initializedNow: createdTables.length > 0 || addedColumns.length > 0 || beforeStatus.migrationVersion < SCHEMA_VERSION,
     existingTables: afterTables,
@@ -1498,4 +1557,25 @@ export async function ensureD1DatabaseInitialized(
     restoredFromR2Catalog,
     logs,
   };
+  verifiedD1Instances.set(db as unknown as object, finalReport);
+  return finalReport;
+  };
+
+  if (forceFullCheck) {
+    return runInit().catch((err) => {
+      if (isD1QuotaError(err)) recordD1QuotaError(err);
+      throw err;
+    });
+  }
+
+  const p = runInit()
+    .finally(() => {
+      inflightD1Init.delete(db as unknown as object);
+    })
+    .catch((err) => {
+      if (isD1QuotaError(err)) recordD1QuotaError(err);
+      throw err;
+    });
+  inflightD1Init.set(db as unknown as object, p);
+  return p;
 }

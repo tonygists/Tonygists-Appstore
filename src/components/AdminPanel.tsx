@@ -1638,10 +1638,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     } catch {}
     loadData();
     
-    // Auto refresh status every 30 seconds
+    // Auto refresh status every 5 minutes only while tab is visible
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       loadData(true);
-    }, 30000);
+    }, 300000);
     return () => clearInterval(interval);
   }, [userEmail, effectiveRole, isAdmin, currentUserProfile?.updatedAt]);
 
@@ -1649,7 +1650,7 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     let isFresh = false;
     try {
       const cacheTime = localStorage.getItem("admin_dashboard_cache_time");
-      if (cacheTime && Date.now() - parseInt(cacheTime) < 0) {
+      if (cacheTime && Date.now() - parseInt(cacheTime, 10) < 5 * 60 * 1000) {
         isFresh = true;
       }
     } catch {
@@ -1723,7 +1724,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         localStorage.setItem("html_blocks_cache", JSON.stringify(allHtmlBlocks));
       }
 
-      if (canFetchReviews) {
+      // Avoid N+1 D1 read storm on silent background refreshes; only load full review map on explicit loads
+      if (canFetchReviews && !silent) {
         const rMap: Record<string, Review[]> = {};
         await Promise.all(
           allApps.map(async (appItem) => {

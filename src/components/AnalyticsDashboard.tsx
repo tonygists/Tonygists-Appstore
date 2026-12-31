@@ -435,17 +435,19 @@ export default function AnalyticsDashboard({ userEmail = "", apps = [], initialS
     }
   }, [overviewTimeRange]);
 
-  // Live Visitors Heartbeat Auto-Refresh (every 5 seconds when live tab or auto-refresh enabled)
+  // Live Visitors Auto-Refresh (every 30 seconds while tab is visible)
   useEffect(() => {
     if (!liveAutoRefresh && currentSubTab !== "live") return;
     const interval = setInterval(() => {
-      fetchLiveVisitors();
-      if (currentSubTab === "overview") {
-        fetchOverview();
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (currentSubTab === "live") {
+        fetchLiveVisitors();
+      } else if (liveAutoRefresh) {
+        fetchLiveVisitors();
       }
-    }, 5000);
+    }, 30000);
     return () => clearInterval(interval);
-  }, [liveAutoRefresh, currentSubTab, overviewTimeRange, customStartDate, customEndDate]);
+  }, [liveAutoRefresh, currentSubTab]);
 
   // Handle Tab Change
   const handleSubTabChange = (tab: AnalyticsSubTab) => {

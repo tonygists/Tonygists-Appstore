@@ -111,19 +111,32 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
 
     fetchActivePopup();
 
-    const intervalId = window.setInterval(fetchActivePopup, 15000);
+    let lastPopupFetchMs = Date.now();
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      lastPopupFetchMs = Date.now();
+      fetchActivePopup();
+    }, 300000);
 
     const handlePopupSync = () => {
+      lastPopupFetchMs = Date.now();
       fetchActivePopup();
     };
     const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && Date.now() - lastPopupFetchMs >= 120000) {
+        lastPopupFetchMs = Date.now();
+        fetchActivePopup();
+      }
+    };
+    const handleFocus = () => {
+      if (Date.now() - lastPopupFetchMs >= 120000) {
+        lastPopupFetchMs = Date.now();
         fetchActivePopup();
       }
     };
 
     window.addEventListener("tonygists:popup-updated", handlePopupSync);
-    window.addEventListener("focus", handlePopupSync);
+    window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleVisibility);
 
     let channel: BroadcastChannel | null = null;
@@ -131,6 +144,7 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
       if (typeof BroadcastChannel !== "undefined") {
         channel = new BroadcastChannel("tonygists-popups");
         channel.onmessage = () => {
+          lastPopupFetchMs = Date.now();
           fetchActivePopup();
         };
       }
@@ -139,7 +153,7 @@ export const PublicWebsitePopup: React.FC<PublicWebsitePopupProps> = ({ disabled
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener("tonygists:popup-updated", handlePopupSync);
-      window.removeEventListener("focus", handlePopupSync);
+      window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
       if (channel) {
         try {

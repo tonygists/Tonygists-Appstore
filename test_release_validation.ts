@@ -41,6 +41,14 @@ import {
   classifyR2ApkObject,
 } from "./src/lib/r2KeyUtils";
 import { generateTotpCode } from "./src/lib/totp";
+import {
+  resetD1QuotaCooldown,
+  resetD1UsageTracker,
+  clearIdempotentPublishKey,
+  recordD1QuotaError,
+  diffAppColumnsForUpdate,
+  validateAppPublishPayload,
+} from "./src/lib/d1Optimization";
 import QRCode from "qrcode";
 import crypto from "crypto";
 
@@ -4275,6 +4283,312 @@ async function runTests() {
     realSqlite.prepare("DELETE FROM users WHERE id IN ('user_t30_reg', 'user_t30_admin', 'user_t30_super')").run();
   }
   console.log("  ✓ Download monitoring, email alert template, RBAC/CSV security & sandboxed HTML ads verified.");
+
+  // Test 31: Permanent App Publishing Protection (Minimal Queries, Pre-Validation, Idempotency, Diff Updates, No-Op Skip & R2 Quota Recovery)
+  console.log("\n[Test 31] Permanent App Publishing Protection & Minimal D1 Consumption:");
+  {
+    resetD1QuotaCooldown();
+    resetD1UsageTracker();
+    clearIdempotentPublishKey();
+
+    let queryCount = 0;
+    let batchCallCount = 0;
+    let lastUpdateSql = "";
+    const wrappedT31Db: any = {
+      prepare(sql: string) {
+        const makeStmt = (bound: any[] = []) => ({
+          bind(...args: any[]) {
+            return makeStmt(args);
+          },
+          async first() {
+            queryCount++;
+            const row = realSqlite.prepare(sql).get(...bound);
+            return row ?? null;
+          },
+          async all() {
+            queryCount++;
+            return { results: realSqlite.prepare(sql).all(...bound), success: true };
+          },
+          async run() {
+            queryCount++;
+            if (/^\s*UPDATE\s+apps\s+SET/i.test(sql)) {
+              lastUpdateSql = sql;
+            }
+            const info = realSqlite.prepare(sql).run(...bound);
+            return { success: true, meta: { changes: info.changes, rows_read: 0, rows_written: info.changes } };
+          },
+        });
+        return makeStmt();
+      },
+      async exec(sql: string) {
+        realSqlite.exec(sql);
+        return { count: 1, duration: 1 };
+      },
+      async batch(stmts: any[]) {
+        batchCallCount++;
+        const out: any[] = [];
+        for (const s of stmts) {
+          out.push(await s.run());
+        }
+        return out;
+      },
+    };
+
+    const t31R2 = new Map<string, string>();
+    const t31Env: any = {
+      DB: wrappedT31Db,
+      APPS_BUCKET: {
+        async put(key: string, val: any) {
+          t31R2.set(key, typeof val === "string" ? val : new TextDecoder().decode(val));
+        },
+        async get(key: string) {
+          const text = t31R2.get(key);
+          if (text === undefined) return null;
+          return { text: async () => text, json: async () => JSON.parse(text), size: text.length };
+        },
+        async list(opts?: { prefix?: string }) {
+          const p = opts?.prefix || "";
+          return {
+            objects: Array.from(t31R2.keys()).filter((k) => k.startsWith(p)).map((k) => ({ key: k })),
+            truncated: false,
+          };
+        },
+        async delete(key: string) {
+          t31R2.delete(key);
+        },
+      },
+    };
+
+    // Ensure super admin user exists for Test 31
+    realSqlite.prepare(
+      `INSERT OR REPLACE INTO users (id, email, password_hash, role, display_name, permissions, admin_privileges, account_status, email_verified, is_premium, created_at, updated_at)
+       VALUES ('user_t31_super', ?, 'hashed', 'super_admin', 'Owner', '{}', '{}', 'active', 1, 1, ?, ?)`
+    ).run(PRIMARY_OWNER_EMAIL, isoSample, isoSample);
+
+    // 1. Pre-validation rejects invalid payload with 0 D1 queries
+    assert.equal(validateAppPublishPayload({ id: "bad id!", name: "Bad" }).valid, false);
+    assert.equal(validateAppPublishPayload({ id: "ok-id", websiteLink: "javascript:alert(1)" }).valid, false);
+    queryCount = 0;
+    const badRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({ id: "bad id with spaces", price: -5 }),
+      }),
+      t31Env
+    );
+    assert.equal(badRes.status, 400);
+    assert.equal(queryCount, 0, "Invalid publish payload must consume 0 D1 queries");
+
+    // 2. Publish 3 new apps and verify minimal atomic batch queries
+    for (let i = 1; i <= 3; i++) {
+      batchCallCount = 0;
+      const res = await worker.fetch(
+        new Request("https://appstore.tonygists.name.ng/api/apps", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer user_t31_super",
+            "Idempotency-Key": `t31-create-${i}`,
+          },
+          body: JSON.stringify({
+            id: `t31-app-${i}`,
+            name: `T31 App ${i}`,
+            packageName: `com.tonygists.t31app${i}`,
+            version: "1.0.0",
+            versionCode: 1,
+            shortDescription: `Short ${i}`,
+            description: `Full description ${i}`,
+            category: "Utilities",
+          }),
+        }),
+        t31Env
+      );
+      assert.equal(res.status, 200);
+      const json: any = await res.json();
+      assert.equal(json.success, true);
+      assert.equal(json.verifiedInD1, true);
+      assert.equal(json.updateMode, "atomic_insert");
+      assert.equal(batchCallCount, 1, "New app publish must commit atomically in 1 D1 batch");
+    }
+
+    // 3. Duplicate click / retry with same Idempotency-Key consumes 0 D1 queries
+    queryCount = 0;
+    const dupRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-create-1",
+        },
+        body: JSON.stringify({
+          id: "t31-app-1",
+          name: "T31 App 1",
+          packageName: "com.tonygists.t31app1",
+          version: "1.0.0",
+          versionCode: 1,
+          shortDescription: "Short 1",
+          description: "Full description 1",
+          category: "Utilities",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(dupRes.status, 200);
+    const dupJson: any = await dupRes.json();
+    assert.equal(dupJson.deduplicated, true);
+    assert.equal(queryCount, 0, "Idempotent retry must consume 0 D1 queries");
+
+    // 4. Re-saving identical app with a NEW idempotency key skips D1 write completely (noOp)
+    clearIdempotentPublishKey("t31-create-1");
+    batchCallCount = 0;
+    const noOpRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-noop-check",
+        },
+        body: JSON.stringify({
+          id: "t31-app-1",
+          name: "T31 App 1",
+          packageName: "com.tonygists.t31app1",
+          version: "1.0.0",
+          versionCode: 1,
+          shortDescription: "Short 1",
+          description: "Full description 1",
+          category: "Utilities",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(noOpRes.status, 200);
+    const noOpJson: any = await noOpRes.json();
+    assert.equal(noOpJson.noOp, true);
+    assert.equal(noOpJson.skippedWrite, true);
+    assert.equal(batchCallCount, 0, "No-op save must execute 0 D1 write batches");
+
+    // 5. Partial edit updates ONLY changed fields (not full 56-column rewrite)
+    lastUpdateSql = "";
+    const diffRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-partial-edit",
+        },
+        body: JSON.stringify({
+          id: "t31-app-1",
+          packageName: "com.tonygists.t31app1",
+          shortDescription: "Short 1 Updated",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(diffRes.status, 200);
+    const diffJson: any = await diffRes.json();
+    assert.equal(diffJson.updateMode, "partial_diff_update");
+    assert(diffJson.changedFields.includes("short_description"), "Changed fields must include short_description");
+    assert(!diffJson.changedFields.includes("category"), "Unchanged column category must NOT be rewritten");
+    assert(lastUpdateSql.includes("short_description = ?"), "SQL UPDATE must target only changed columns");
+    assert(!lastUpdateSql.includes("category = ?"), "SQL UPDATE must omit unchanged columns");
+
+    // Confirm diffAppColumnsForUpdate ignores timestamp-only noise
+    const unitDiff = diffAppColumnsForUpdate({ name: "A", updated_at: "t1" }, { name: "A", updated_at: "t2" });
+    assert.equal(unitDiff.isNoOp, true);
+
+    // 6. Duplicate package_name maps to existing record (no duplicate app rows)
+    const countBefore = Number((realSqlite.prepare("SELECT COUNT(*) as c FROM apps WHERE package_name = 'com.tonygists.t31app2'").get() as any).c);
+    assert.equal(countBefore, 1);
+    const pkgDupRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-pkg-dup",
+        },
+        body: JSON.stringify({
+          id: "t31-app-2-duplicate-id",
+          packageName: "com.tonygists.t31app2",
+          shortDescription: "Updated via package match",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(pkgDupRes.status, 200);
+    const pkgDupJson: any = await pkgDupRes.json();
+    assert.equal(pkgDupJson.app?.id, "t31-app-2", "Duplicate packageName must update canonical app record");
+    const countAfter = Number((realSqlite.prepare("SELECT COUNT(*) as c FROM apps WHERE package_name = 'com.tonygists.t31app2'").get() as any).c);
+    assert.equal(countAfter, 1, "Must never create duplicate app row for same packageName");
+
+    // 7. Simulated D1 quota exhaustion preserves unpublished draft in R2, returns 503 (never falsely reports success)
+    recordD1QuotaError("D1_ERROR: Your account has exceeded D1's free tier daily row read limit.");
+    const quotaRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-quota-draft",
+        },
+        body: JSON.stringify({
+          id: "t31-quota-app",
+          name: "Quota Preserved App",
+          packageName: "com.tonygists.t31quota",
+          version: "1.0.0",
+          versionCode: 1,
+          shortDescription: "Must be saved in R2 until quota resets",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(quotaRes.status, 503, "Quota hit must return HTTP 503");
+    const quotaJson: any = await quotaRes.json();
+    assert.equal(quotaJson.success, false, "Must NEVER falsely report successful publish when quota is exceeded");
+    assert.equal(quotaJson.verifiedInD1, false);
+    assert.equal(quotaJson.code, "D1_QUOTA_EXHAUSTED");
+    assert.equal(quotaJson.savedAsDraftInR2, true, "Draft must be safely preserved in R2");
+    assert(quotaJson.pendingPublishId, "Response must include pendingPublishId");
+
+    // 8. After quota resets, admin lists & resumes queued R2 draft cleanly
+    resetD1QuotaCooldown();
+    const listPendingRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/apps/pending-publishes", {
+        headers: { Authorization: "Bearer user_t31_super" },
+      }),
+      t31Env
+    );
+    assert.equal(listPendingRes.status, 200);
+    const listPendingJson: any = await listPendingRes.json();
+    assert(listPendingJson.drafts.some((d: any) => d.pendingPublishId === quotaJson.pendingPublishId));
+
+    const resumeRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng/api/admin/apps/pending-publishes/${quotaJson.pendingPublishId}/resume`, {
+        method: "POST",
+        headers: { Authorization: "Bearer user_t31_super" },
+      }),
+      t31Env
+    );
+    assert.equal(resumeRes.status, 200);
+    const resumeJson: any = await resumeRes.json();
+    assert.equal(resumeJson.success, true);
+    assert.equal(resumeJson.verifiedInD1, true);
+    assert.equal(resumeJson.app?.id, "t31-quota-app");
+    assert.equal(t31R2.has(`appstore/pending-publishes/${quotaJson.pendingPublishId}.json`), false, "Resumed draft must be removed from R2 queue");
+
+    // Cleanup Test 31 rows & reset singleton states
+    realSqlite.prepare("DELETE FROM publishing_audit_logs WHERE app_id LIKE 't31-%'").run();
+    realSqlite.prepare("DELETE FROM apps WHERE id LIKE 't31-%'").run();
+    realSqlite.prepare("DELETE FROM users WHERE id = 'user_t31_super'").run();
+    resetD1QuotaCooldown();
+    resetD1UsageTracker();
+    clearIdempotentPublishKey();
+  }
+  console.log("  ✓ Pre-validation, minimal batch writes, idempotency, no-op skip, partial diff updates & R2 quota recovery verified.");
 
   realSqlite.close();
 

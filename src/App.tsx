@@ -723,26 +723,34 @@ function AppContent() {
     }
     syncUserDataAndNotifs();
 
-    const handleHtmlBlocksChanged = () => {
-      getHtmlBlocks(true)
+    let lastHtmlRefreshMs = Date.now();
+    const refreshHtmlBlocks = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastHtmlRefreshMs < 5 * 60 * 1000) return;
+      lastHtmlRefreshMs = now;
+      getHtmlBlocks(force)
         .then((blocks) => {
           if (Array.isArray(blocks)) setHtmlBlocks(blocks);
         })
         .catch(() => {});
     };
+    const handleHtmlBlocksChanged = () => refreshHtmlBlocks(true);
     const handleStorageChange = (ev: StorageEvent) => {
       if (ev.key === "html_blocks_cache") {
-        handleHtmlBlocksChanged();
+        refreshHtmlBlocks(true);
       }
     };
     const handleVisibilityRefresh = () => {
       if (document.visibilityState === "visible") {
-        handleHtmlBlocksChanged();
+        refreshHtmlBlocks(false);
       }
+    };
+    const handleFocusRefresh = () => {
+      refreshHtmlBlocks(false);
     };
     window.addEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
     window.addEventListener("storage", handleStorageChange);
-    window.addEventListener("focus", handleHtmlBlocksChanged);
+    window.addEventListener("focus", handleFocusRefresh);
     document.addEventListener("visibilitychange", handleVisibilityRefresh);
 
     return () => {
@@ -750,14 +758,14 @@ function AppContent() {
       window.removeEventListener("tonygists_download_updated", handleDownloadUpdated);
       window.removeEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
       window.removeEventListener("storage", handleStorageChange);
-      window.removeEventListener("focus", handleHtmlBlocksChanged);
+      window.removeEventListener("focus", handleFocusRefresh);
       document.removeEventListener("visibilitychange", handleVisibilityRefresh);
     };
   }, []);
 
   useEffect(() => {
     if (activeView === "landing") {
-      getHtmlBlocks(true)
+      getHtmlBlocks(false)
         .then((blocks) => {
           if (Array.isArray(blocks)) setHtmlBlocks(blocks);
         })

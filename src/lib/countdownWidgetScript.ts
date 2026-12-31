@@ -393,7 +393,10 @@ export function buildCountdownWidgetScript(): string {
 
     fetchConfig(true);
     state.tickTimer = win.setInterval(updateDigits, 1000);
-    state.pollTimer = win.setInterval(function() { fetchConfig(false); }, 60000);
+    state.pollTimer = win.setInterval(function() {
+      if (doc && doc.hidden) return;
+      fetchConfig(false);
+    }, 300000);
 
     var instance = {
       refresh: function() { fetchConfig(false); },

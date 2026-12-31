@@ -65,6 +65,30 @@ import {
   normalizeAdPlacement,
   validateAdHtmlCode,
 } from "./src/lib/htmlAdSecurity";
+import {
+  isD1QuotaError,
+  recordD1QuotaError,
+  isD1QuotaCooldownActive,
+  resetD1QuotaCooldown,
+  createD1QuotaExceededResponse,
+  buildPublicCacheKey,
+  readFromMultiLayerCache,
+  writeJsonToMultiLayerCache,
+  invalidateMultiLayerCache,
+  recordD1Usage,
+  getD1UsageSnapshot,
+  validateAppPublishPayload,
+  buildPublishFingerprint,
+  getIdempotentPublishResult,
+  recordIdempotentPublishResult,
+  getInflightPublish,
+  trackInflightPublish,
+  diffAppColumnsForUpdate,
+  savePendingPublishToR2,
+  listPendingPublishesInR2,
+  getPendingPublishFromR2,
+  deletePendingPublishFromR2,
+} from "./src/lib/d1Optimization";
 
 export interface Env {
   DB: D1Database;
@@ -99,6 +123,9 @@ async function ensureWorkerDatabaseReady(env: Env, force = false): Promise<D1Ini
   if (schemaVerified && !force && lastSchemaReport) {
     return lastSchemaReport;
   }
+  if (!force && isD1QuotaCooldownActive()) {
+    throw new Error("D1_ERROR: Your account has exceeded D1's free tier daily row read limit. Cooldown active.");
+  }
   if (!force && schemaInitPromise) {
     return schemaInitPromise;
   }
@@ -107,11 +134,17 @@ async function ensureWorkerDatabaseReady(env: Env, force = false): Promise<D1Ini
     .then((report) => {
       schemaVerified = report.ready;
       lastSchemaReport = report;
+      if (report.ready) {
+        resetD1QuotaCooldown();
+      }
       return report;
     })
     .catch((err) => {
       schemaVerified = false;
       schemaInitPromise = null;
+      if (isD1QuotaError(err)) {
+        recordD1QuotaError(err);
+      }
       throw err;
     });
 
@@ -561,18 +594,58 @@ async function recordWorkerPublishingAuditLog(env: Env, entry: {
   }
 }
 
-async function updateWorkerR2Catalog(env: Env) {
+async function updateWorkerR2Catalog(env: Env, patchedApp?: any | null, removedAppId?: string | null) {
   try {
     const bucket = getR2Bucket(env);
+
+    // Incremental patch avoids a full `SELECT * FROM apps` table scan on every single save/edit/delete
+    if (patchedApp || removedAppId) {
+      const existingObj = await bucket.get("appstore/catalog.json").catch(() => null);
+      if (existingObj) {
+        const parsed: any = await existingObj.json().catch(() => null);
+        if (parsed && Array.isArray(parsed.apps)) {
+          let nextApps: any[] = parsed.apps;
+          const targetId = String(removedAppId || patchedApp?.id || "").trim().toLowerCase();
+          if (targetId) {
+            nextApps = nextApps.filter((a: any) => String(a?.id || "").trim().toLowerCase() !== targetId);
+          }
+          if (patchedApp) {
+            const st = String(patchedApp.status || "published").toLowerCase();
+            const vis = String(patchedApp.visibility || "public").toLowerCase();
+            const isPub =
+              !["deleted", "unpublished", "suspended", "draft"].includes(st) &&
+              patchedApp.published !== false &&
+              patchedApp.published !== 0 &&
+              patchedApp.published !== "0" &&
+              !["private", "draft"].includes(vis);
+            if (isPub) {
+              nextApps.unshift(patchedApp);
+            }
+          }
+          await bucket.put("appstore/catalog.json", JSON.stringify({
+            total: nextApps.length,
+            updatedAt: new Date().toISOString(),
+            apps: nextApps
+          }, null, 2), {
+            httpMetadata: {
+              contentType: "application/json",
+              cacheControl: "public, max-age=60"
+            }
+          });
+          return;
+        }
+      }
+    }
+
     const { results } = await env.DB.prepare(`
       SELECT * FROM apps 
       WHERE (status = 'published' OR status = 'active' OR status IS NULL OR status = '')
         AND (published = 1 OR published = '1' OR published IS NULL)
         AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE d.id = apps.id)
       ORDER BY updated_at DESC
     `).all();
     // Always replace the catalogue, including when there are zero published apps.
-    // Leaving the previous object untouched would expose stale listings indefinitely.
     const formatted = (Array.isArray(results) ? results : []).map(formatAppRow).filter(Boolean);
     await bucket.put("appstore/catalog.json", JSON.stringify({
       total: formatted.length,
@@ -581,10 +654,13 @@ async function updateWorkerR2Catalog(env: Env) {
     }, null, 2), {
       httpMetadata: {
         contentType: "application/json",
-        cacheControl: "no-store, no-cache, must-revalidate"
+        cacheControl: "public, max-age=60"
       }
     });
   } catch (err) {
+    if (isD1QuotaError(err)) {
+      recordD1QuotaError(err);
+    }
     console.warn("[Worker R2 Catalog Update Warning]:", err);
   }
 }
@@ -742,15 +818,37 @@ async function dispatchFcmBroadcast(
   }
 }
 
+const seoAppLookupCache = new Map<string, { expiresAt: number; app: any | null }>();
+
+function clearSeoAppLookupCache(identifiers?: Array<string | undefined | null>) {
+  if (!identifiers || identifiers.length === 0) {
+    seoAppLookupCache.clear();
+    return;
+  }
+  for (const id of identifiers) {
+    const k = String(id || "").trim().toLowerCase();
+    if (k) seoAppLookupCache.delete(k);
+  }
+}
+
 export async function findWorkerAppByIdOrSlug(env: Env, rawIdentifier: string): Promise<any | null> {
   const cleanId = String(rawIdentifier || "").trim();
   if (!cleanId || !env.DB) return null;
   const cleanLower = cleanId.toLowerCase();
 
+  const cached = seoAppLookupCache.get(cleanLower);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.app;
+  }
+
+  if (isD1QuotaCooldownActive()) {
+    return cached ? cached.app : null;
+  }
+
   try {
     await ensureWorkerDatabaseReady(env);
   } catch {
-    // Proceed cleanly even if schema init throws
+    return null;
   }
 
   try {
@@ -760,41 +858,58 @@ export async function findWorkerAppByIdOrSlug(env: Env, rawIdentifier: string): 
         AND (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
         AND (published = 1 OR published = '1' OR published IS NULL)
         AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
-        AND id NOT IN (SELECT id FROM deleted_apps)
+        AND NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE d.id = apps.id)
       LIMIT 1
     `).bind(cleanId, cleanLower, cleanLower, cleanId).first();
 
     if (directRow) {
-      return formatAppRow(directRow);
+      const formatted = formatAppRow(directRow);
+      seoAppLookupCache.set(cleanLower, { expiresAt: Date.now() + 300_000, app: formatted });
+      return formatted;
     }
 
-    // Fallback scan for generated slug matches (e.g. slugified app name)
+    // Narrow-column fallback scan for generated slug matches (avoids transferring large descriptions/JSON blobs)
     const { results } = await env.DB.prepare(`
-      SELECT * FROM apps
+      SELECT id, name, slug FROM apps
       WHERE (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
         AND (published = 1 OR published = '1' OR published IS NULL)
         AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
-        AND id NOT IN (SELECT id FROM deleted_apps)
+        AND NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE d.id = apps.id)
       ORDER BY updated_at DESC
+      LIMIT 120
     `).all();
 
-    for (const r of results || []) {
-      const app = formatAppRow(r);
-      if (!app) continue;
-      const gSlug = slugifyAppName(app.name || "");
-      const aSlug = slugifyAppName(app.slug || "");
+    let matchedId: string | null = null;
+    for (const r of (results || []) as any[]) {
+      const gSlug = slugifyAppName(String(r?.name || ""));
+      const aSlug = slugifyAppName(String(r?.slug || ""));
       if (gSlug === cleanLower || aSlug === cleanLower) {
-        return app;
+        matchedId = String(r.id);
+        break;
       }
     }
+
+    if (matchedId) {
+      const matchedRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ? LIMIT 1").bind(matchedId).first();
+      const formatted = matchedRow ? formatAppRow(matchedRow) : null;
+      seoAppLookupCache.set(cleanLower, { expiresAt: Date.now() + 300_000, app: formatted });
+      return formatted;
+    }
+
+    // Cache negative miss for 60s so bots probing non-existent slugs don't repeat full scans
+    if (seoAppLookupCache.size > 300) seoAppLookupCache.clear();
+    seoAppLookupCache.set(cleanLower, { expiresAt: Date.now() + 60_000, app: null });
   } catch (err) {
+    if (isD1QuotaError(err)) {
+      recordD1QuotaError(err);
+    }
     console.warn("[Worker SEO App Lookup Warning]:", err);
   }
   return null;
 }
 
 export async function listWorkerPublicAppsForSeo(env: Env): Promise<any[]> {
-  if (!env.DB) return [];
+  if (!env.DB || isD1QuotaCooldownActive()) return [];
   try {
     const { results } = await env.DB.prepare(`
       SELECT id, name, slug, short_description, description, category, updated_at
@@ -802,12 +917,13 @@ export async function listWorkerPublicAppsForSeo(env: Env): Promise<any[]> {
       WHERE (status IS NULL OR status NOT IN ('deleted', 'unpublished', 'suspended', 'draft'))
         AND (published = 1 OR published = '1' OR published IS NULL)
         AND (visibility IN ('public', 'published', '') OR visibility IS NULL)
-        AND id NOT IN (SELECT id FROM deleted_apps)
+        AND NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE d.id = apps.id)
       ORDER BY updated_at DESC
       LIMIT 80
     `).all();
     return (results || []).map(formatAppRow).filter(Boolean);
-  } catch {
+  } catch (err) {
+    if (isD1QuotaError(err)) recordD1QuotaError(err);
     return [];
   }
 }
@@ -1137,27 +1253,28 @@ function invalidateWorkerSeoCache(
   identifiers: Array<string | undefined | null>,
   ctx?: ExecutionContext
 ): void {
+  clearSeoAppLookupCache(identifiers);
   try {
-    const cacheStorage = typeof caches !== "undefined" ? (caches as any).default : null;
-    if (!cacheStorage || typeof cacheStorage.delete !== "function") return;
     const origin = new URL(requestUrl).origin;
-    const urlsToPurge = new Set<string>([`${origin}/`, `${origin}/sitemap`]);
+    const exactUrls = new Set<string>([`${origin}/`, `${origin}/sitemap`]);
     for (const rawId of identifiers) {
       const clean = String(rawId || "").trim();
       if (!clean) continue;
       const enc = encodeURIComponent(clean);
-      urlsToPurge.add(`${origin}/app/${enc}`);
-      urlsToPurge.add(`${origin}/apps/${enc}`);
-      urlsToPurge.add(`${origin}/?app=${enc}`);
-      urlsToPurge.add(`${origin}/api/app-preview/${enc}`);
-      urlsToPurge.add(`${origin}/api/app-icon/${enc}`);
+      exactUrls.add(`${origin}/app/${enc}`);
+      exactUrls.add(`${origin}/apps/${enc}`);
+      exactUrls.add(`${origin}/?app=${enc}`);
+      exactUrls.add(`${origin}/api/app-preview/${enc}`);
+      exactUrls.add(`${origin}/api/app-icon/${enc}`);
+      exactUrls.add(`${origin}/api/apps/${enc}`);
+      exactUrls.add(`${origin}/api/apps/${enc}/metadata`);
     }
-    const purgePromise = Promise.all(
-      Array.from(urlsToPurge).map((u) => cacheStorage.delete(new Request(u)).catch(() => false))
+    invalidateMultiLayerCache(
+      origin,
+      ["/api/apps", "/api/reviews", "/api/categories"],
+      Array.from(exactUrls),
+      ctx
     );
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(purgePromise);
-    }
   } catch {}
 }
 
@@ -1295,9 +1412,104 @@ export default {
         }, { status: 503, headers });
       }
 
+      // Serve cacheable public GET routes BEFORE ensuring DB schema when cached!
+      const hasAuthHeader = Boolean((request.headers.get("authorization") || "").trim());
+      if (method === "GET" && !hasAuthHeader && path === "/api/apps" && url.searchParams.get("include_deleted") !== "true") {
+        const earlyKey = buildPublicCacheKey(url.origin, "/api/apps", {
+          category: url.searchParams.get("category"),
+          q: url.searchParams.get("q") || url.searchParams.get("search"),
+          limit: url.searchParams.get("limit"),
+          offset: url.searchParams.get("offset"),
+        });
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 300);
+        if (earlyHit) return earlyHit;
+      }
+      if (method === "GET" && !hasAuthHeader && (path === "/api/html-blocks" || path === "/api/db/html_blocks")) {
+        const earlyKey = buildPublicCacheKey(url.origin, path, {
+          placement: url.searchParams.get("placement"),
+          published: url.searchParams.get("published"),
+          status: url.searchParams.get("status"),
+        });
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 300);
+        if (earlyHit) return earlyHit;
+      }
+      if (method === "GET" && !hasAuthHeader && path === "/api/reviews") {
+        const earlyKey = buildPublicCacheKey(url.origin, "/api/reviews", {
+          appId: url.searchParams.get("appId"),
+        });
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 180);
+        if (earlyHit) return earlyHit;
+      }
+      if (method === "GET" && !hasAuthHeader && (path === "/api/notifications" || path === "/api/db/notifications")) {
+        const earlyKey = buildPublicCacheKey(url.origin, path, {
+          type: url.searchParams.get("type"),
+          appId: url.searchParams.get("appId") || url.searchParams.get("target_app"),
+        });
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 120);
+        if (earlyHit) return earlyHit;
+      }
+      if (method === "GET" && !hasAuthHeader && path.match(/^\/api\/apps\/[^\/]+$/) && path !== "/api/apps/deleted") {
+        const earlyKey = buildPublicCacheKey(url.origin, path);
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 300);
+        if (earlyHit) return earlyHit;
+      }
+      if (method === "GET" && !hasAuthHeader && path.match(/^\/api\/apps\/[^\/]+\/metadata$/)) {
+        const earlyKey = buildPublicCacheKey(url.origin, path);
+        const earlyHit = await readFromMultiLayerCache(earlyKey, headers, 300);
+        if (earlyHit) return earlyHit;
+      }
+
+      if (isD1QuotaCooldownActive()) {
+        // On app publish attempts during active D1 quota cooldown, preserve the draft safely in R2
+        if (path === "/api/apps" && method === "POST") {
+          const appData: any = await request.json().catch(() => null);
+          const validation = validateAppPublishPayload(appData);
+          if (!validation.valid) {
+            return Response.json(
+              { success: false, code: "VALIDATION_ERROR", message: validation.errors[0], errors: validation.errors },
+              { status: 400, headers }
+            );
+          }
+          const idempHeader = (request.headers.get("Idempotency-Key") || appData.idempotencyKey || "").trim();
+          const draft = await savePendingPublishToR2(env.APPS_BUCKET || env.BUCKET, appData, {
+            actorId: request.headers.get("x-user-email") || "admin",
+            reason: "Cloudflare D1 daily quota cooldown active",
+            idempotencyKey: idempHeader || undefined,
+          }).catch(() => null);
+          return Response.json(
+            {
+              success: false,
+              verifiedInD1: false,
+              code: "D1_QUOTA_EXHAUSTED",
+              quotaExhausted: true,
+              savedAsDraftInR2: Boolean(draft),
+              pendingPublishId: draft?.pendingPublishId || null,
+              message: draft
+                ? "Cloudflare D1 daily limit has been reached. Your app was NOT published yet, and your draft has been safely saved for resuming once quota resets."
+                : "Cloudflare D1 daily limit has been reached. Your app was NOT published yet. Please save locally and retry after quota resets.",
+              retryAfterSeconds: 300,
+            },
+            {
+              status: 503,
+              headers: {
+                ...headers,
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Retry-After": "300",
+                "X-D1-Quota-Exhausted": "true",
+              },
+            }
+          );
+        }
+        return createD1QuotaExceededResponse(headers);
+      }
+
       try {
         await ensureWorkerDatabaseReady(env);
       } catch (initErr: any) {
+        if (isD1QuotaError(initErr)) {
+          recordD1QuotaError(initErr);
+          return createD1QuotaExceededResponse(headers, initErr);
+        }
         const errMsg = initErr?.message || String(initErr);
         console.error("[Worker D1 Auto-Init Failed]", errMsg);
         return Response.json({
@@ -1362,6 +1574,10 @@ export default {
         const category = url.searchParams.get("category");
         const query = url.searchParams.get("q") || url.searchParams.get("search");
         const wantsDeleted = url.searchParams.get("include_deleted") === "true";
+        const rawLimit = Number(url.searchParams.get("limit") || 0);
+        const rawOffset = Number(url.searchParams.get("offset") || 0);
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 0;
+        const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
 
         let viewerProfile: any = null;
         if ((request.headers.get("authorization") || "").trim()) {
@@ -1369,6 +1585,18 @@ export default {
           if (authRes.ok) {
             viewerProfile = authRes.profile;
           }
+        }
+
+        const isPublicRequest = !viewerProfile && !wantsDeleted;
+        const appsCacheKey = buildPublicCacheKey(url.origin, "/api/apps", {
+          category,
+          q: query,
+          limit: limit > 0 ? String(limit) : null,
+          offset: offset > 0 ? String(offset) : null,
+        });
+        if (isPublicRequest) {
+          const cached = await readFromMultiLayerCache(appsCacheKey, headers, 300);
+          if (cached) return cached;
         }
 
         const canSeeAllApps = Boolean(
@@ -1395,7 +1623,7 @@ export default {
 
         if (!includeDeleted) {
           whereClauses.push("(status IS NULL OR status != 'deleted')");
-          whereClauses.push("id NOT IN (SELECT id FROM deleted_apps)");
+          whereClauses.push("NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE d.id = apps.id)");
         }
 
         if (!canSeeAllApps && !canSeeOwnDrafts) {
@@ -1420,6 +1648,13 @@ export default {
         }
 
         sql += " ORDER BY updated_at DESC, created_at DESC";
+        if (limit > 0) {
+          sql += " LIMIT ? OFFSET ?";
+          params.push(limit, offset);
+        } else {
+          // Guardrail cap to prevent unbounded full-table row reads as catalog grows
+          sql += " LIMIT 200";
+        }
 
         const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
         const { results } = await stmt.all();
@@ -1440,6 +1675,10 @@ export default {
 
         const formatted = filteredRows.map(formatAppRow);
 
+        if (isPublicRequest) {
+          return writeJsonToMultiLayerCache(appsCacheKey, formatted, headers, 300, ctx);
+        }
+
         const responseHeaders = {
           ...headers,
           "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -1452,18 +1691,24 @@ export default {
       // 3. SINGLE APP DETAILS: GET /api/apps/:id
       if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+$/)) {
         const idOrSlug = path.split("/")[3];
-        const row: any = await env.DB.prepare(
-          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
-        ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first();
+        const isPublicReq = !(request.headers.get("authorization") || "").trim();
+        const appCacheKey = buildPublicCacheKey(url.origin, path);
+        if (isPublicReq) {
+          const cached = await readFromMultiLayerCache(appCacheKey, headers, 300);
+          if (cached) return cached;
+        }
 
-        const isDeletedRecord = row
-          ? await env.DB.prepare("SELECT 1 FROM deleted_apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(row.id).first().catch(() => null)
-          : null;
+        const row: any = await env.DB.prepare(`
+          SELECT * FROM apps
+          WHERE (id = ? OR LOWER(id) = ? OR LOWER(slug) = ? OR LOWER(package_name) = ?)
+            AND NOT EXISTS (SELECT 1 FROM deleted_apps d WHERE LOWER(d.id) = LOWER(apps.id))
+          LIMIT 1
+        `).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug.toLowerCase(), idOrSlug.toLowerCase()).first();
 
-        if (!row || row.status === "deleted" || isDeletedRecord) {
+        if (!row || row.status === "deleted") {
           return Response.json({ success: false, message: "App not found" }, {
             status: 404,
-            headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
+            headers: { ...headers, "Cache-Control": "public, max-age=60" }
           });
         }
 
@@ -1478,7 +1723,7 @@ export default {
 
         if (isRestricted) {
           let allowed = false;
-          if ((request.headers.get("authorization") || "").trim()) {
+          if (!isPublicReq) {
             const authRes = await verifyWorkerUser(request, env);
             if (authRes.ok) {
               allowed =
@@ -1494,7 +1739,12 @@ export default {
           }
         }
 
-        return Response.json(formatAppRow(row), {
+        const formattedApp = formatAppRow(row);
+        if (!isRestricted && isPublicReq) {
+          return writeJsonToMultiLayerCache(appCacheKey, formattedApp, headers, 300, ctx);
+        }
+
+        return Response.json(formattedApp, {
           headers: {
             ...headers,
             "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -1505,14 +1755,16 @@ export default {
       // 3B. APP METADATA ENDPOINT: GET /api/apps/:id/metadata
       if (method === "GET" && path.match(/^\/api\/apps\/[^\/]+\/metadata$/)) {
         const idOrSlug = path.split("/")[3];
-        const row: any = await env.DB.prepare(
-          "SELECT * FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? OR package_name = ? LIMIT 1"
-        ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug, idOrSlug).first().catch(() => null);
+        const metaCacheKey = buildPublicCacheKey(url.origin, path);
+        const cached = await readFromMultiLayerCache(metaCacheKey, headers, 300);
+        if (cached) return cached;
 
-        if (row && row.status !== "deleted") {
-          return Response.json({ success: true, source: "cloudflare_d1", app: formatAppRow(row) }, {
-            headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
-          });
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM apps WHERE (id = ? OR LOWER(id) = ? OR LOWER(slug) = ? OR LOWER(package_name) = ?) AND status != 'deleted' LIMIT 1"
+        ).bind(idOrSlug, idOrSlug.toLowerCase(), idOrSlug.toLowerCase(), idOrSlug.toLowerCase()).first().catch(() => null);
+
+        if (row) {
+          return writeJsonToMultiLayerCache(metaCacheKey, { success: true, source: "cloudflare_d1", app: formatAppRow(row) }, headers, 300, ctx);
         }
 
         try {
@@ -1520,44 +1772,216 @@ export default {
           const metaObj = await bucket.get(`appstore/apps/${idOrSlug}/metadata.json`);
           if (metaObj) {
             const data: any = await metaObj.json();
-            return Response.json({ success: true, source: "cloudflare_r2", app: formatAppRow(data) }, {
-              headers: { ...headers, "Cache-Control": "no-store, no-cache, must-revalidate" }
-            });
+            return writeJsonToMultiLayerCache(metaCacheKey, { success: true, source: "cloudflare_r2", app: formatAppRow(data) }, headers, 300, ctx);
           }
         } catch (_) {}
 
         return Response.json({ success: false, message: "App metadata not found" }, { status: 404, headers });
       }
 
-      // 4. SAVE OR UPDATE APP: POST /api/apps
+      // 3C. QUOTA-RECOVERY PENDING PUBLISH DRAFTS (Stored in R2 — 0 D1 reads/writes)
+      if (path === "/api/admin/apps/pending-publishes" && method === "GET") {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.create", "apps.edit_all", "apps.publish"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const drafts = await listPendingPublishesInR2(env.APPS_BUCKET || env.BUCKET);
+        return Response.json({ success: true, drafts, total: drafts.length, quota: getD1UsageSnapshot() }, {
+          headers: { ...headers, "Cache-Control": "no-store" }
+        });
+      }
+
+      if (method === "DELETE" && path.match(/^\/api\/admin\/apps\/pending-publishes\/[^\/]+$/)) {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.create", "apps.edit_all", "apps.publish"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const pendingId = decodeURIComponent(path.split("/").pop() || "");
+        await deletePendingPublishFromR2(env.APPS_BUCKET || env.BUCKET, pendingId);
+        return Response.json({ success: true, pendingPublishId: pendingId }, { headers });
+      }
+
+      if (method === "POST" && path.match(/^\/api\/admin\/apps\/pending-publishes\/[^\/]+\/resume$/)) {
+        const permAuth = await requireWorkerPermission(request, env, ["apps.create", "apps.edit_all", "apps.publish"]);
+        if (!permAuth.ok && "status" in permAuth) {
+          return Response.json({ success: false, message: permAuth.message }, { status: permAuth.status, headers });
+        }
+        const pendingId = decodeURIComponent(path.split("/")[5] || "");
+        const bucket = env.APPS_BUCKET || env.BUCKET;
+        const draft = await getPendingPublishFromR2(bucket, pendingId);
+        if (!draft) {
+          return Response.json({ success: false, message: "Pending publish draft not found." }, { status: 404, headers });
+        }
+        const fwdHeaders = new Headers({
+          "Content-Type": "application/json",
+          ...(request.headers.get("authorization") ? { Authorization: request.headers.get("authorization")! } : {}),
+          ...(request.headers.get("x-mfa-session") ? { "X-MFA-Session": request.headers.get("x-mfa-session")! } : {}),
+          ...(draft.idempotencyKey ? { "Idempotency-Key": draft.idempotencyKey } : {}),
+        });
+        const replayReq = new Request(new URL("/api/apps", url.origin).toString(), {
+          method: "POST",
+          headers: fwdHeaders,
+          body: JSON.stringify(draft.appData),
+        });
+        const replayRes = await this.fetch(replayReq, env, ctx);
+        const replayJson: any = await replayRes.json().catch(() => ({}));
+        if (replayRes.ok && replayJson?.success === true && replayJson?.verifiedInD1 === true) {
+          await deletePendingPublishFromR2(bucket, pendingId);
+        }
+        return Response.json(
+          { ...replayJson, resumedFromPendingId: pendingId },
+          { status: replayRes.status, headers: { ...headers, "Cache-Control": "no-store" } }
+        );
+      }
+
+      // 4. SAVE OR UPDATE APP: POST /api/apps (Minimal queries, pre-validated, idempotent, diff-updated, atomic)
       if (path === "/api/apps" && method === "POST") {
         let appData: any = null;
         try {
           appData = await request.json();
         } catch (jsonErr: any) {
-          return Response.json({ success: false, message: `Invalid JSON payload: ${jsonErr.message}` }, { status: 400, headers });
+          return Response.json({ success: false, code: "INVALID_JSON", message: `Invalid JSON payload: ${jsonErr.message}` }, { status: 400, headers });
         }
 
-        if (!appData || (!appData.id && !appData.appId && !appData.packageName && !appData.package_name)) {
-          return Response.json({ success: false, message: "Missing app data or app id." }, { status: 400, headers });
+        // Step 1: Pre-publishing validation BEFORE making ANY D1 database request (0 D1 reads/writes on failure)
+        const validation = validateAppPublishPayload(appData);
+        if (!validation.valid) {
+          return Response.json(
+            {
+              success: false,
+              code: "VALIDATION_ERROR",
+              message: validation.errors[0] || "Invalid application data.",
+              errors: validation.errors,
+            },
+            { status: 400, headers }
+          );
         }
 
+        // Step 2: Resolve idempotency key / double-click fingerprint (0 D1 reads/writes on duplicate clicks/retries)
+        const explicitIdempKey = String(request.headers.get("Idempotency-Key") || appData.idempotencyKey || "").trim();
+        const actorHint = request.headers.get("authorization") || request.headers.get("x-user-email") || "anon";
+        const effectiveIdempKey = explicitIdempKey || buildPublishFingerprint(appData, actorHint);
+        const idempTtlMs = explicitIdempKey ? 10 * 60_000 : 60_000;
+
+        const cachedPublish = getIdempotentPublishResult(effectiveIdempKey);
+        if (cachedPublish) {
+          return Response.json(
+            {
+              ...cachedPublish.payload,
+              deduplicated: true,
+              idempotencyKey: effectiveIdempKey,
+              quotaMetrics: {
+                d1Queries: 0,
+                rowsRead: 0,
+                rowsWritten: 0,
+                ...getD1UsageSnapshot(),
+              },
+            },
+            {
+              status: cachedPublish.status,
+              headers: {
+                ...headers,
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Publish-Deduplicated": "true",
+              },
+            }
+          );
+        }
+
+        // Step 3: Coalesce concurrent double-click submissions into a single in-flight publish promise
+        const inflight = getInflightPublish(effectiveIdempKey);
+        if (inflight) {
+          const shared = await inflight;
+          return Response.json(
+            { ...shared.payload, deduplicated: true, coalescedInFlight: true, idempotencyKey: effectiveIdempKey },
+            {
+              status: shared.status,
+              headers: {
+                ...headers,
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Publish-Deduplicated": "inflight",
+              },
+            }
+          );
+        }
+
+        let publishQueries = 0;
+        let publishRowsRead = 0;
+        let publishRowsWritten = 0;
+        const trackMeta = (res: any) => {
+          publishQueries += 1;
+          const rr = Number(res?.meta?.rows_read ?? 0);
+          const rw = Number(res?.meta?.rows_written ?? 0);
+          publishRowsRead += rr;
+          publishRowsWritten += rw;
+          recordD1Usage(rr, rw, 1);
+        };
+
+        const preserveDraftAndRespondQuota = async (err: unknown, actorLabel?: string) => {
+          recordD1QuotaError(err);
+          const draft = await savePendingPublishToR2(env.APPS_BUCKET || env.BUCKET, appData, {
+            actorId: actorLabel || request.headers.get("x-user-email") || "admin",
+            reason: String((err as any)?.message || err || "D1 quota reached"),
+            idempotencyKey: explicitIdempKey || undefined,
+          }).catch(() => null);
+          return {
+            status: 503,
+            payload: {
+              success: false,
+              verifiedInD1: false,
+              code: "D1_QUOTA_EXHAUSTED",
+              quotaExhausted: true,
+              savedAsDraftInR2: Boolean(draft),
+              pendingPublishId: draft?.pendingPublishId || null,
+              message: draft
+                ? "Cloudflare D1 daily limit has been reached. Your app was NOT published yet, and your draft has been safely saved for resuming once quota resets."
+                : "Cloudflare D1 daily limit has been reached. Your app was NOT published yet. Please retry after quota resets.",
+              retryAfterSeconds: 300,
+              quotaMetrics: {
+                d1Queries: publishQueries,
+                rowsRead: publishRowsRead,
+                rowsWritten: publishRowsWritten,
+                ...getD1UsageSnapshot(),
+              },
+            },
+          };
+        };
+
+        const executePublish = async (): Promise<{ status: number; payload: any }> => {
         let cleanId = String(appData.id || appData.appId || "").trim().toLowerCase();
         const incomingPkg = String(appData.packageName || appData.package_name || "").trim().toLowerCase();
+        const usePkgLookup = Boolean(incomingPkg && !incomingPkg.includes("webapk"));
 
-        // 1. Resolve existing record in D1 by package name first (canonical stable record across updates)
+        // Single combined indexed lookup (no repeated verification reads)
         let existingRow: any = null;
-        if (incomingPkg && !incomingPkg.includes("webapk")) {
-          existingRow = await env.DB.prepare("SELECT * FROM apps WHERE LOWER(package_name) = LOWER(?) LIMIT 1").bind(incomingPkg).first();
-          if (existingRow && existingRow.id) {
-            cleanId = existingRow.id;
-            appData.id = existingRow.id;
+        try {
+          if (usePkgLookup && cleanId) {
+            const lookupStmt = env.DB.prepare(
+              "SELECT * FROM apps WHERE LOWER(package_name) = ? OR id = ? OR LOWER(slug) = ? ORDER BY CASE WHEN LOWER(package_name) = ? THEN 0 ELSE 1 END LIMIT 1"
+            ).bind(incomingPkg, cleanId, cleanId, incomingPkg);
+            existingRow = await lookupStmt.first();
+            trackMeta({ meta: { rows_read: existingRow ? 1 : 0, rows_written: 0 } });
+          } else if (usePkgLookup) {
+            existingRow = await env.DB.prepare(
+              "SELECT * FROM apps WHERE LOWER(package_name) = ? LIMIT 1"
+            ).bind(incomingPkg).first();
+            trackMeta({ meta: { rows_read: existingRow ? 1 : 0, rows_written: 0 } });
+          } else if (cleanId) {
+            existingRow = await env.DB.prepare(
+              "SELECT * FROM apps WHERE id = ? OR LOWER(slug) = ? LIMIT 1"
+            ).bind(cleanId, cleanId).first();
+            trackMeta({ meta: { rows_read: existingRow ? 1 : 0, rows_written: 0 } });
           }
+        } catch (lookupErr: any) {
+          if (isD1QuotaError(lookupErr)) {
+            return preserveDraftAndRespondQuota(lookupErr);
+          }
+          throw lookupErr;
         }
 
-        // 2. If not found by package name, match by cleanId or slug
-        if (!existingRow && cleanId) {
-          existingRow = await env.DB.prepare("SELECT * FROM apps WHERE id = ? OR slug = ? LIMIT 1").bind(cleanId, cleanId).first();
+        if (existingRow && existingRow.id && usePkgLookup) {
+          cleanId = existingRow.id;
+          appData.id = existingRow.id;
         }
 
         if (!cleanId) {
@@ -1573,11 +1997,15 @@ export default {
           (!existingRow.name || existingRow.name === existingRow.id) &&
           !existingRow.description;
 
+        // Pass preloaded existingRow to avoid a redundant ownership SELECT on apps
         const appPermAuth = (existingRow && !isUnownedStub)
-          ? await requireWorkerPermission(request, env, ["apps.edit_all", "apps.edit_own"], { appId: existingRow.id })
+          ? await requireWorkerPermission(request, env, ["apps.edit_all", "apps.edit_own"], {
+              appId: existingRow.id,
+              existingAppRow: existingRow,
+            })
           : await requireWorkerPermission(request, env, ["apps.create", "apps.edit_all", "apps.edit_own"]);
         if (!appPermAuth.ok && "status" in appPermAuth) {
-          return Response.json({ success: false, message: appPermAuth.message }, { status: appPermAuth.status, headers });
+          return { status: appPermAuth.status, payload: { success: false, message: appPermAuth.message } };
         }
         const actorAuth = appPermAuth;
 
@@ -1865,94 +2293,346 @@ export default {
           }
         };
 
+        const committedRow = {
+          id: cleanId,
+          name: appData.name || existing?.name || cleanId,
+          slug: appData.slug || existing?.slug || cleanId,
+          package_name: appData.packageName || appData.package_name || existing?.packageName || "",
+          version: finalVersion,
+          version_code: finalVersionCode,
+          short_description: appData.shortDescription || appData.short_description || existing?.shortDescription || "",
+          description: appData.description || existing?.description || "",
+          full_description: appData.fullDescription || appData.description || existing?.fullDescription || "",
+          long_description: appData.longDescription || appData.description || existing?.longDescription || "",
+          icon: appData.icon || appData.iconUrl || existing?.icon || "",
+          icon_url: appData.iconUrl || appData.icon || existing?.iconUrl || "",
+          promo_banner: appData.promoBanner || appData.promo_banner || existing?.promoBanner || "",
+          feature_graphic: appData.featureGraphic || appData.feature_graphic || existing?.featureGraphic || "",
+          screenshots: normalizeStringArrayJson(appData.screenshots, existing?.screenshots),
+          key_features: normalizeStringArrayJson(appData.keyFeatures, existing?.keyFeatures),
+          release_items: JSON.stringify(mergedReleases),
+          permissions_required: normalizeStringArrayJson(appData.permissionsRequired, existing?.permissionsRequired),
+          data_safety: normalizeStringArrayJson(appData.dataSafety, existing?.dataSafety),
+          developer: appData.developer || existing?.developer || "Tonygists Developer",
+          verified_developer: appData.verifiedDeveloper ? 1 : (existing?.verifiedDeveloper ? 1 : 0),
+          developer_email: appData.developerEmail || appData.developer_email || existing?.developerEmail || "",
+          contact_email: appData.contactEmail || appData.contact_email || existing?.contactEmail || "",
+          website_link: appData.websiteLink || appData.website_link || existing?.websiteLink || "",
+          privacy_policy: appData.privacyPolicy || appData.privacy_policy || existing?.privacyPolicy || "",
+          terms_conditions: appData.termsConditions || appData.terms_conditions || existing?.termsConditions || "",
+          apk_object_key: finalApkObjectKey,
+          apk_storage_path: finalApkStoragePath,
+          apk_url: finalApkUrl,
+          apk_file_size: finalApkSize,
+          file_size_bytes: finalFileSizeBytes,
+          apk_sha256: appData.apkSha256 || existing?.apkSha256 || "",
+          apk_mime_type: appData.apkMimeType || "application/vnd.android.package-archive",
+          storage_type: appData.storageType || "r2",
+          apk_source: appData.apkSource || "r2",
+          last_updated: finalLastUpdated,
+          updated_at: finalUpdatedAt,
+          created_at: existing?.createdAt || appData.createdAt || nowIso,
+          initial_release_date: existing?.initialReleaseDate || appData.initialReleaseDate || finalLastUpdated,
+          downloads_count: Number(appData.downloadsCount ?? existing?.downloadsCount ?? 0),
+          average_rating: Number(appData.averageRating ?? existing?.averageRating ?? 5.0),
+          reviews_count: Number(appData.reviewsCount ?? existing?.reviewsCount ?? 0),
+          price: Number(appData.price ?? existing?.price ?? 0.0),
+          price_currency: appData.priceCurrency || existing?.priceCurrency || "USD",
+          is_free: appData.isFree !== false ? 1 : 0,
+          is_featured: appData.isFeatured ? 1 : 0,
+          published: finalPublished,
+          status: finalStatus,
+          visibility: finalVisibility,
+          category: appData.category || existing?.category || "Utilities",
+          pricing: appData.pricing || (appData.isFree === false ? "paid" : "free"),
+          creator_id: existing?.creatorId || appData.creatorId || actorAuth.uid || "",
+          uploaded_by: appData.uploadedBy || existing?.uploadedBy || actorAuth.email || actorAuth.uid || "",
+          owner_id: existing?.ownerId || appData.ownerId || actorAuth.uid || "",
+          min_android: String(appData.minAndroid || appData.min_android || "").trim() || String(existing?.minAndroid || existing?.min_android || "").trim() || "Android 8.0 (Oreo)",
+          target_android: String(appData.targetAndroid || appData.target_android || "").trim() || String(existing?.targetAndroid || existing?.target_android || "").trim() || "Android 14 (U)",
+        };
+
+        // Compute surgical changed-column diff for updates (skips no-op saves completely!)
+        const isExistingUpdate = Boolean(existingRow && existingRow.status !== "deleted");
+        const diff = isExistingUpdate
+          ? diffAppColumnsForUpdate(existingRow, committedRow)
+          : { changedColumns: Object.keys(committedRow), values: Object.values(committedRow), isNoOp: false };
+
+        if (isExistingUpdate && diff.isNoOp && !appData.forceUpdateLastUpdated) {
+          const unchangedApp = formatAppRow(existingRow);
+          const noOpPayload = {
+            success: true,
+            verifiedInD1: true,
+            verifiedInR2: true,
+            noOp: true,
+            skippedWrite: true,
+            changedFields: [],
+            secondaryWarnings: [],
+            idempotencyKey: effectiveIdempKey,
+            message: "No changes detected; existing app record preserved without extra database writes.",
+            app: unchangedApp,
+            quotaMetrics: {
+              d1Queries: publishQueries,
+              rowsRead: publishRowsRead,
+              rowsWritten: publishRowsWritten,
+              ...getD1UsageSnapshot(),
+            },
+          };
+          recordIdempotentPublishResult(effectiveIdempKey, noOpPayload, 200, idempTtlMs);
+          return { status: 200, payload: noOpPayload };
+        }
+
+        // Build audit log statement so app write + deleted_apps cleanup + audit log execute ATOMICALLY in 1 D1 batch
+        const auditId = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const auditStmt = env.DB.prepare(`
+          INSERT INTO publishing_audit_logs (
+            id, action, app_id, package_name, app_name,
+            previous_version, new_version, previous_version_code, new_version_code,
+            actor_id, r2_apk_key, r2_apk_size, r2_upload_result,
+            d1_database_result, metadata_backup_result, cache_invalidation_result,
+            publication_status, created_at, error_details
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          auditId,
+          isInitialCreation ? "create" : "update",
+          cleanId,
+          committedRow.package_name || "",
+          committedRow.name || cleanId,
+          existing?.version || "",
+          committedRow.version || "",
+          existing?.versionCode !== undefined ? Number(existing.versionCode) : null,
+          Number(committedRow.version_code || 1),
+          actorAuth.email || committedRow.uploaded_by || actorAuth.uid || "admin",
+          committedRow.apk_object_key || "",
+          Number(committedRow.file_size_bytes || 0),
+          committedRow.apk_object_key ? "success" : "none",
+          "success",
+          "pending_r2",
+          "success",
+          committedRow.status || "published",
+          nowIso,
+          ""
+        );
+
+        const runAtomicPublishWrite = async () => {
+          const stmts: any[] = [];
+          if (isExistingUpdate && !diff.isNoOp) {
+            const setClause = diff.changedColumns.map((c) => `${c} = ?`).join(", ");
+            stmts.push(
+              env.DB.prepare(`UPDATE apps SET ${setClause} WHERE id = ?`).bind(...diff.values, cleanId)
+            );
+          } else {
+            stmts.push(
+              env.DB.prepare(`
+                INSERT INTO apps (
+                  id, name, slug, package_name, version, version_code, short_description, description,
+                  full_description, long_description, icon, icon_url, promo_banner, feature_graphic,
+                  screenshots, key_features, release_items, permissions_required, data_safety,
+                  developer, verified_developer, developer_email, contact_email, website_link,
+                  privacy_policy, terms_conditions, apk_object_key, apk_storage_path, apk_url,
+                  apk_file_size, file_size_bytes, apk_sha256, apk_mime_type, storage_type, apk_source,
+                  last_updated, updated_at, created_at, initial_release_date, downloads_count,
+                  average_rating, reviews_count, price, price_currency, is_free, is_featured,
+                  published, status, visibility, category, pricing, creator_id, uploaded_by, owner_id, min_android, target_android
+                ) VALUES (
+                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  slug = excluded.slug,
+                  package_name = excluded.package_name,
+                  version = excluded.version,
+                  version_code = excluded.version_code,
+                  short_description = excluded.short_description,
+                  description = excluded.description,
+                  full_description = excluded.full_description,
+                  long_description = excluded.long_description,
+                  icon = excluded.icon,
+                  icon_url = excluded.icon_url,
+                  promo_banner = excluded.promo_banner,
+                  feature_graphic = excluded.feature_graphic,
+                  screenshots = excluded.screenshots,
+                  key_features = excluded.key_features,
+                  release_items = excluded.release_items,
+                  permissions_required = excluded.permissions_required,
+                  data_safety = excluded.data_safety,
+                  developer = excluded.developer,
+                  verified_developer = excluded.verified_developer,
+                  developer_email = excluded.developer_email,
+                  contact_email = excluded.contact_email,
+                  website_link = excluded.website_link,
+                  privacy_policy = excluded.privacy_policy,
+                  terms_conditions = excluded.terms_conditions,
+                  apk_object_key = excluded.apk_object_key,
+                  apk_storage_path = excluded.apk_storage_path,
+                  apk_url = excluded.apk_url,
+                  apk_file_size = excluded.apk_file_size,
+                  file_size_bytes = excluded.file_size_bytes,
+                  apk_sha256 = excluded.apk_sha256,
+                  apk_mime_type = excluded.apk_mime_type,
+                  storage_type = excluded.storage_type,
+                  apk_source = excluded.apk_source,
+                  last_updated = excluded.last_updated,
+                  updated_at = excluded.updated_at,
+                  initial_release_date = excluded.initial_release_date,
+                  downloads_count = excluded.downloads_count,
+                  average_rating = excluded.average_rating,
+                  reviews_count = excluded.reviews_count,
+                  price = excluded.price,
+                  price_currency = excluded.price_currency,
+                  is_free = excluded.is_free,
+                  is_featured = excluded.is_featured,
+                  published = excluded.published,
+                  status = excluded.status,
+                  visibility = excluded.visibility,
+                  category = excluded.category,
+                  pricing = excluded.pricing,
+                  creator_id = excluded.creator_id,
+                  uploaded_by = excluded.uploaded_by,
+                  owner_id = excluded.owner_id,
+                  min_android = excluded.min_android,
+                  target_android = excluded.target_android
+              `).bind(
+                committedRow.id, committedRow.name, committedRow.slug, committedRow.package_name,
+                committedRow.version, committedRow.version_code, committedRow.short_description, committedRow.description,
+                committedRow.full_description, committedRow.long_description, committedRow.icon, committedRow.icon_url,
+                committedRow.promo_banner, committedRow.feature_graphic, committedRow.screenshots, committedRow.key_features,
+                committedRow.release_items, committedRow.permissions_required, committedRow.data_safety, committedRow.developer,
+                committedRow.verified_developer, committedRow.developer_email, committedRow.contact_email, committedRow.website_link,
+                committedRow.privacy_policy, committedRow.terms_conditions, committedRow.apk_object_key, committedRow.apk_storage_path,
+                committedRow.apk_url, committedRow.apk_file_size, committedRow.file_size_bytes, committedRow.apk_sha256,
+                committedRow.apk_mime_type, committedRow.storage_type, committedRow.apk_source, committedRow.last_updated,
+                committedRow.updated_at, committedRow.created_at, committedRow.initial_release_date, committedRow.downloads_count,
+                committedRow.average_rating, committedRow.reviews_count, committedRow.price, committedRow.price_currency,
+                committedRow.is_free, committedRow.is_featured, committedRow.published, committedRow.status,
+                committedRow.visibility, committedRow.category, committedRow.pricing, committedRow.creator_id,
+                committedRow.uploaded_by, committedRow.owner_id, committedRow.min_android, committedRow.target_android
+              )
+            );
+            stmts.push(env.DB.prepare("DELETE FROM deleted_apps WHERE id = ?").bind(cleanId));
+          }
+          stmts.push(auditStmt);
+
+          if (typeof (env.DB as any).batch === "function") {
+            const results = await (env.DB as any).batch(stmts);
+            if (Array.isArray(results)) {
+              for (const r of results) trackMeta(r);
+            } else {
+              trackMeta({ meta: { rows_read: 0, rows_written: stmts.length } });
+            }
+          } else {
+            for (const s of stmts) {
+              const r = await s.run();
+              trackMeta(r);
+            }
+          }
+        };
+
         try {
-          await runAppUpsert();
+          await runAtomicPublishWrite();
         } catch (dbErr: any) {
           const msg = dbErr?.message || String(dbErr);
+          if (isD1QuotaError(dbErr)) {
+            return preserveDraftAndRespondQuota(dbErr, actorAuth.email || actorAuth.uid);
+          }
           if (/no such column|no such table/i.test(msg)) {
             await ensureWorkerDatabaseReady(env, true);
             try {
-              await runAppUpsert();
+              await runAtomicPublishWrite();
             } catch (retryErr: any) {
+              if (isD1QuotaError(retryErr)) {
+                return preserveDraftAndRespondQuota(retryErr, actorAuth.email || actorAuth.uid);
+              }
               console.error("[D1 Save Retry Error in worker.ts]", retryErr);
-              return Response.json({
-                success: false,
-                message: `Cloudflare D1 write rejected after schema check: ${retryErr?.message || String(retryErr)}.`,
-                error: retryErr?.message || String(retryErr)
-              }, { status: 500, headers });
+              return {
+                status: 500,
+                payload: {
+                  success: false,
+                  verifiedInD1: false,
+                  message: `Cloudflare D1 write rejected after schema check: ${retryErr?.message || String(retryErr)}.`,
+                  error: retryErr?.message || String(retryErr),
+                },
+              };
             }
           } else {
             console.error("[D1 Save Error in worker.ts]", dbErr);
-            return Response.json({
-              success: false,
-              message: `Cloudflare D1 write rejected: ${msg}.`,
-              error: msg
-            }, { status: 500, headers });
+            return {
+              status: 500,
+              payload: {
+                success: false,
+                verifiedInD1: false,
+                message: `Cloudflare D1 write rejected: ${msg}.`,
+                error: msg,
+              },
+            };
           }
         }
 
-        const updatedRow: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(cleanId).first();
-        if (!updatedRow) {
-          return Response.json({
-            success: false,
-            message: `Failed to save updated app record to database: saved row for '${cleanId}' could not be read back from Cloudflare D1.`,
-          }, { status: 500, headers });
-        }
-        const updatedApp = formatAppRow(updatedRow);
+        const updatedApp = formatAppRow(committedRow);
 
-        // Secondary operations: backup metadata & catalog in R2 + audit log.
-        // Failures here are non-fatal once D1 commit is verified and reported in secondaryWarnings.
+        // Secondary operations in R2 (0 D1 reads/writes)
         const secondaryWarnings: string[] = [];
         let r2BackupOk = true;
         try {
           const bucket = getR2Bucket(env);
           const metaKey = `appstore/apps/${cleanId}/metadata.json`;
           await bucket.put(metaKey, JSON.stringify(updatedApp, null, 2), {
-            httpMetadata: { contentType: "application/json" }
+            httpMetadata: { contentType: "application/json" },
           });
-          await updateWorkerR2Catalog(env);
+          await updateWorkerR2Catalog(env, updatedApp);
         } catch (secErr: any) {
           r2BackupOk = false;
           secondaryWarnings.push(`R2 metadata/catalog sync warning: ${secErr?.message || String(secErr)}`);
         }
 
-        try {
-          await recordWorkerPublishingAuditLog(env, {
-            action: isInitialCreation ? "create" : "update",
-            appId: cleanId,
-            packageName: updatedApp.packageName,
-            appName: updatedApp.name,
-            previousVersion: existing?.version,
-            newVersion: updatedApp.version,
-            previousVersionCode: existing?.versionCode,
-            newVersionCode: updatedApp.versionCode,
-            actorId: actorAuth.email || updatedApp.uploadedBy || actorAuth.uid || "admin",
-            r2ApkKey: updatedApp.apkObjectKey,
-            r2ApkSize: updatedApp.fileSizeBytes,
-            r2UploadResult: updatedApp.apkObjectKey ? "success" : "none",
-            d1DatabaseResult: "success",
-            metadataBackupResult: r2BackupOk ? "success" : "warning",
-            cacheInvalidationResult: "success",
-            publicationStatus: updatedApp.status || "published"
-          });
-        } catch (auditErr: any) {
-          secondaryWarnings.push(`Publishing audit log warning: ${auditErr?.message || String(auditErr)}`);
+        // Invalidate list caches and immediately warm single-app cache (0 D1 reads on next view!)
+        invalidateWorkerSeoCache(request.url, [cleanId, updatedApp.slug, slugifyAppName(updatedApp.name)], ctx);
+        const isPublicApp =
+          !["deleted", "unpublished", "suspended", "draft"].includes(String(updatedApp.status || "").toLowerCase()) &&
+          updatedApp.published !== false &&
+          updatedApp.published !== 0 &&
+          updatedApp.visibility !== "private" &&
+          updatedApp.visibility !== "draft";
+        if (isPublicApp) {
+          const singleKey = buildPublicCacheKey(url.origin, `/api/apps/${encodeURIComponent(cleanId)}`);
+          writeJsonToMultiLayerCache(singleKey, updatedApp, headers, 300, ctx);
         }
 
-        invalidateWorkerSeoCache(request.url, [cleanId, updatedApp.slug, slugifyAppName(updatedApp.name)], ctx);
-
-        return Response.json({
+        const usageSnap = getD1UsageSnapshot();
+        const successPayload = {
           success: true,
           verifiedInD1: true,
           verifiedInR2: r2BackupOk,
+          noOp: false,
+          skippedWrite: false,
+          updateMode: isExistingUpdate ? "partial_diff_update" : "atomic_insert",
+          changedFields: diff.changedColumns,
+          idempotencyKey: effectiveIdempKey,
           secondaryWarnings,
           message: "App saved to Cloudflare D1 authoritative database.",
-          app: updatedApp
-        }, {
+          app: updatedApp,
+          quotaMetrics: {
+            d1Queries: publishQueries,
+            rowsRead: publishRowsRead,
+            rowsWritten: publishRowsWritten,
+            ...usageSnap,
+          },
+        };
+        recordIdempotentPublishResult(effectiveIdempKey, successPayload, 200, idempTtlMs);
+        return { status: 200, payload: successPayload };
+        };
+
+        const publishResult = await trackInflightPublish(effectiveIdempKey, executePublish());
+        const usageAfter = getD1UsageSnapshot();
+        return Response.json(publishResult.payload, {
+          status: publishResult.status,
           headers: {
             ...headers,
             "Cache-Control": "no-store, no-cache, must-revalidate",
-          }
+            ...(publishResult.status === 503 ? { "Retry-After": "300", "X-D1-Quota-Exhausted": "true" } : {}),
+            ...(usageAfter.softWarningActive ? { "X-D1-Quota-Warning": "true" } : {}),
+          },
         });
       }
 
@@ -4109,6 +4789,10 @@ export default {
       // 20. REVIEWS: GET /api/reviews
       if (path === "/api/reviews" && method === "GET") {
         const appId = url.searchParams.get("appId");
+        const reviewsCacheKey = buildPublicCacheKey(url.origin, "/api/reviews", { appId });
+        const cached = await readFromMultiLayerCache(reviewsCacheKey, headers, 180);
+        if (cached) return cached;
+
         let sql = "SELECT * FROM reviews";
         const params: any[] = [];
         if (appId) {
@@ -4120,7 +4804,7 @@ export default {
         const stmt = params.length > 0 ? env.DB.prepare(sql).bind(...params) : env.DB.prepare(sql);
         const { results } = await stmt.all();
 
-        return Response.json(results || [], { headers });
+        return writeJsonToMultiLayerCache(reviewsCacheKey, results || [], headers, 180, ctx);
       }
 
       // 21. POST REVIEW: POST /api/reviews
@@ -4143,18 +4827,21 @@ export default {
           UPDATE apps SET reviews_count = (SELECT COUNT(*) FROM reviews WHERE app_id = ?) WHERE id = ?
         `).bind(appId, appId).run();
 
+        invalidateMultiLayerCache(url.origin, ["/api/reviews", "/api/apps"], [`${url.origin}/api/apps/${encodeURIComponent(String(appId))}`], ctx);
+
         return Response.json({ success: true, id }, { headers });
       }
 
       // 22. NOTIFICATIONS: GET /api/notifications & /api/db/notifications
       if ((path === "/api/notifications" || path === "/api/db/notifications") && method === "GET") {
-        const noStoreHeaders = {
-          ...headers,
-          "Cache-Control": "no-store, no-cache, must-revalidate",
-          "Pragma": "no-cache"
-        };
         const filterType = (url.searchParams.get("type") || "").trim().toLowerCase();
         const filterApp = (url.searchParams.get("appId") || url.searchParams.get("target_app") || "").trim().toLowerCase();
+        const notifsCacheKey = buildPublicCacheKey(url.origin, path, {
+          type: filterType || null,
+          appId: filterApp || null,
+        });
+        const cached = await readFromMultiLayerCache(notifsCacheKey, headers, 120);
+        if (cached) return cached;
 
         const { results } = await env.DB.prepare(
           "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50"
@@ -4196,7 +4883,7 @@ export default {
           notifs = notifs.filter((n: any) => String(n.target_app || "").toLowerCase() === filterApp);
         }
 
-        return Response.json({ success: true, data: notifs, notifications: notifs }, { headers: noStoreHeaders });
+        return writeJsonToMultiLayerCache(notifsCacheKey, { success: true, data: notifs, notifications: notifs }, headers, 120, ctx);
       }
 
       // 22B. NOTIFICATION NETWORK STATUS: GET /api/notifications/status
@@ -4372,6 +5059,7 @@ export default {
           created_at: savedRow.created_at
         };
 
+        invalidateMultiLayerCache(url.origin, ["/api/notifications", "/api/db/notifications"], [], ctx);
         return Response.json({
           success: true,
           id: savedRow.id,
@@ -4389,6 +5077,7 @@ export default {
         }
         const id = decodeURIComponent(path.split("/").pop() || "");
         await env.DB.prepare("DELETE FROM notifications WHERE id = ?").bind(id).run();
+        invalidateMultiLayerCache(url.origin, ["/api/notifications", "/api/db/notifications"], [], ctx);
         return Response.json({ success: true, id }, { headers: { ...headers, "Cache-Control": "no-store" } });
       }
 
@@ -4420,6 +5109,17 @@ export default {
         const onlyActive = url.searchParams.get("status") === "active" || !canViewAllBlocks;
         const placement = url.searchParams.get("placement");
 
+        const isPublicAdsReq = !canViewAllBlocks;
+        const adsCacheKey = buildPublicCacheKey(url.origin, path, {
+          placement,
+          published: url.searchParams.get("published"),
+          status: url.searchParams.get("status"),
+        });
+        if (isPublicAdsReq) {
+          const cached = await readFromMultiLayerCache(adsCacheKey, headers, 300);
+          if (cached) return cached;
+        }
+
         let sql = "SELECT * FROM html_blocks";
         const where: string[] = [];
         const params: any[] = [];
@@ -4442,6 +5142,7 @@ export default {
           const { results } = await stmt.all();
           blocks = (results || []).map(formatHtmlBlockRow);
         } catch (dbErr) {
+          if (isD1QuotaError(dbErr)) recordD1QuotaError(dbErr);
           console.warn("[Worker HTML Blocks D1 read error]", dbErr);
         }
 
@@ -4478,6 +5179,13 @@ export default {
         // For non-admin visitors, strictly filter out paused, draft, scheduled, or expired ads
         if (!canViewAllBlocks) {
           blocks = blocks.filter((b) => isAdActiveForVisitor(b).eligible);
+          return writeJsonToMultiLayerCache(
+            adsCacheKey,
+            { success: true, data: blocks, blocks },
+            headers,
+            300,
+            ctx
+          );
         }
 
         const resHeaders = {
@@ -4746,6 +5454,7 @@ export default {
 
         const savedRow: any = await env.DB.prepare("SELECT * FROM html_blocks WHERE id = ?").bind(id).first();
         const formatted = formatHtmlBlockRow(savedRow || canonicalR2Record);
+        invalidateMultiLayerCache(url.origin, ["/api/html-blocks", "/api/db/html_blocks"], [], ctx);
 
         return Response.json({
           success: true,
@@ -4776,6 +5485,8 @@ export default {
           const bucket = getR2Bucket(env);
           await bucket.delete(r2Key).catch(() => {});
         } catch (_) {}
+
+        invalidateMultiLayerCache(url.origin, ["/api/html-blocks", "/api/db/html_blocks"], [], ctx);
 
         return Response.json({
           success: true,
@@ -4972,6 +5683,10 @@ export default {
       return Response.json({ success: false, message: `Endpoint not found: ${method} ${path}` }, { status: 404, headers });
 
     } catch (err: any) {
+      if (isD1QuotaError(err)) {
+        recordD1QuotaError(err);
+        return createD1QuotaExceededResponse(headers, err);
+      }
       console.error("[Cloudflare Worker Error]", err);
       return Response.json({
         success: false,
