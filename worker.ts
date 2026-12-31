@@ -308,8 +308,14 @@ function formatHtmlBlockRow(row: any): any {
   const code = row.html_code !== undefined ? row.html_code : (row.htmlContent !== undefined ? row.htmlContent : (row.html_content || row.code || ""));
   const name = row.title || row.name || "HTML Block";
   const placement = row.placement || row.placement_location || row.placementLocation || "homepage";
-  const status = row.status === "inactive" ? "inactive" : row.status === "paused" ? "paused" : "active";
-  const published = row.published === 1 || row.published === true || row.visibility === "published";
+  const rawStatus = String(row.status ?? "active").trim().toLowerCase();
+  const status = rawStatus === "inactive" ? "inactive" : rawStatus === "paused" ? "paused" : "active";
+  const published =
+    row.published === 1 ||
+    row.published === "1" ||
+    row.published === true ||
+    String(row.published ?? "").trim().toLowerCase() === "true" ||
+    String(row.visibility ?? "").trim().toLowerCase() === "published";
   const now = new Date().toISOString();
   return {
     id: row.id,
@@ -4419,14 +4425,10 @@ export default {
         const params: any[] = [];
 
         if (onlyPublished) {
-          where.push("(published = 1 OR visibility = 'published')");
+          where.push("(published = 1 OR published = '1' OR published = 'true' OR LOWER(COALESCE(visibility, '')) = 'published')");
         }
         if (onlyActive) {
-          where.push("(status IS NULL OR status = 'active')");
-        }
-        if (placement) {
-          where.push("(LOWER(placement) = LOWER(?) OR LOWER(placement_location) = LOWER(?))");
-          params.push(placement, placement);
+          where.push("(status IS NULL OR TRIM(status) = '' OR LOWER(status) = 'active')");
         }
 
         if (where.length > 0) {
@@ -4457,11 +4459,20 @@ export default {
                 if (!formatted) continue;
                 if (onlyPublished && !formatted.published) continue;
                 if (onlyActive && formatted.status !== "active") continue;
-                if (placement && normalizeAdPlacement(formatted.placement) !== normalizeAdPlacement(placement)) continue;
                 blocks.push(formatted);
               }
             }
           } catch (_) {}
+        }
+
+        // Filter placement via canonical mapping so BOTH legacy (`homepage`, `header`, `custom_page`) and new slots match
+        if (placement) {
+          const targetCanonical = normalizeAdPlacement(placement);
+          blocks = blocks.filter(
+            (b) =>
+              normalizeAdPlacement(b.placement || b.placement_location || b.placementLocation) === targetCanonical ||
+              String(b.placement || "").toLowerCase() === placement.toLowerCase()
+          );
         }
 
         // For non-admin visitors, strictly filter out paused, draft, scheduled, or expired ads

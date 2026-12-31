@@ -142,6 +142,7 @@ import SandboxedHtmlAd from "./SandboxedHtmlAd";
 import {
   AD_PLACEMENT_OPTIONS,
   AdDeviceTarget,
+  classifyAdRenderMode,
   detectAdProvider,
   getAdPlacementLabel,
   isAdActiveForVisitor,
@@ -11284,7 +11285,13 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                           <div className="flex items-center justify-between px-3 py-1.5 bg-slate-100 dark:bg-slate-800/60 rounded-lg text-[10px] text-slate-500 font-mono">
                             <span className="flex items-center gap-1.5 font-bold">
                               <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                              Isolated Sandboxed Preview (No Same-Origin Host Access)
+                              {(() => {
+                                const m = classifyAdRenderMode({ title: htmlFormName, html_code: htmlFormCode });
+                                if (m === "head_or_floating") return "Live Page / Floating Script (Runs on User Storefront)";
+                                if (m === "inline_ad_script") return "Inline Ad Unit Preview (Isolated Sandbox)";
+                                if (m === "iframe_banner_script") return "Banner Frame Preview (Scaled & Isolated)";
+                                return "Isolated Sandboxed Preview (No Same-Origin Host Access)";
+                              })()}
                             </span>
                             <span>Slot: {getAdPlacementLabel(htmlFormPlacement)}</span>
                           </div>
@@ -11489,6 +11496,15 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
                                         <span className="font-extrabold text-slate-900 dark:text-white">{block.title || "Unnamed Ad"}</span>
                                         <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300">
                                           {provider}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                          {(() => {
+                                            const mode = classifyAdRenderMode(block);
+                                            if (mode === "head_or_floating") return "Live Page Script";
+                                            if (mode === "inline_ad_script") return "Inline Live Ad";
+                                            if (mode === "iframe_banner_script") return "Banner Frame";
+                                            return "Sandboxed HTML";
+                                          })()}
                                         </span>
                                         <span className={`px-2 py-0.5 text-[9px] rounded-full font-black sm:hidden ${statusColor}`}>
                                           {statusLabel}

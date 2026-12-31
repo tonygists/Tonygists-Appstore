@@ -45,8 +45,8 @@ import { DownloadProvider } from "./context/DownloadContext";
 import AndroidInstallerModal from "./components/AndroidInstallerModal";
 import AppSandboxOverlay from "./components/AppSandboxOverlay";
 import { PublicWebsitePopup } from "./components/PublicWebsitePopup";
-import SandboxedHtmlAd from "./components/SandboxedHtmlAd";
-import { matchesPlacementSlot, isAdActiveForVisitor } from "./lib/htmlAdSecurity";
+import SandboxedHtmlAd, { LivePageAdScripts } from "./components/SandboxedHtmlAd";
+import { classifyAdRenderMode, matchesPlacementSlot, isAdActiveForVisitor } from "./lib/htmlAdSecurity";
 import { 
   signInWithPopup, 
   signInWithRedirect, 
@@ -197,17 +197,35 @@ function AppContent() {
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   });
 
-  // Dynamic HTML Advertisement & Block renderer — isolated sandboxed iframe with schedule & device target checks
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.innerWidth < 768;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const update = () => setIsMobileViewport(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    return undefined;
+  }, []);
+
+  // Dynamic HTML Advertisement & Block renderer — handles static sandboxed HTML, responsive banner frames, and inline ad units
+  // (Global/floating scripts like Adsterra Social Bar, HB Agency header, and AdSense Auto Ads mount via <LivePageAdScripts />.)
   const renderHtmlBlocksByPlacement = (placement: string) => {
     if (!Array.isArray(htmlBlocks) || htmlBlocks.length === 0) return null;
-    const isMobile = typeof window !== "undefined" ? window.innerWidth < 768 : false;
     const activePublishedBlocks = htmlBlocks.filter((b) => {
       if (!matchesPlacementSlot(b.placement || (b as any).placementLocation, placement)) {
         return false;
       }
       const code = b.html_code || (b as any).htmlContent || (b as any).code || "";
       if (!code.trim()) return false;
-      return isAdActiveForVisitor(b, { isMobileViewport: isMobile }).eligible;
+      if (classifyAdRenderMode(b) === "head_or_floating") return false;
+      return isAdActiveForVisitor(b, { isMobileViewport }).eligible;
     });
     if (activePublishedBlocks.length === 0) return null;
     return (
@@ -712,12 +730,28 @@ function AppContent() {
         })
         .catch(() => {});
     };
+    const handleStorageChange = (ev: StorageEvent) => {
+      if (ev.key === "html_blocks_cache") {
+        handleHtmlBlocksChanged();
+      }
+    };
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === "visible") {
+        handleHtmlBlocksChanged();
+      }
+    };
     window.addEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
+    window.addEventListener("storage", handleStorageChange);
+    window.addEventListener("focus", handleHtmlBlocksChanged);
+    document.addEventListener("visibilitychange", handleVisibilityRefresh);
 
     return () => {
       unsubscribe();
       window.removeEventListener("tonygists_download_updated", handleDownloadUpdated);
       window.removeEventListener("tonygists:html-blocks-changed", handleHtmlBlocksChanged);
+      window.removeEventListener("storage", handleStorageChange);
+      window.removeEventListener("focus", handleHtmlBlocksChanged);
+      document.removeEventListener("visibilitychange", handleVisibilityRefresh);
     };
   }, []);
 
@@ -1221,7 +1255,7 @@ function AppContent() {
       }
 
       try {
-        const hBlocks = await getHtmlBlocks();
+        const hBlocks = await getHtmlBlocks(true);
         if (hBlocks) {
           setHtmlBlocks(hBlocks);
         }
@@ -2456,6 +2490,7 @@ function AppContent() {
         </nav>
       </header>
 
+      <LivePageAdScripts blocks={htmlBlocks} enabled={activeView !== "admin"} />
       {activeView !== "landing" && activeView !== "admin" && renderHtmlBlocksByPlacement("top_of_dashboard")}
 
       {/* CORE VIEWPORT CANVAS CONTAINER */}

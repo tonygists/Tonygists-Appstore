@@ -6642,8 +6642,14 @@ async function startServer() {
     const code = row.html_code !== undefined ? row.html_code : (row.htmlContent !== undefined ? row.htmlContent : (row.html_content || row.code || ""));
     const name = row.title || row.name || "HTML Block";
     const placement = row.placement || row.placement_location || row.placementLocation || "below_welcome";
-    const status = row.status === "paused" ? "paused" : (row.status === "inactive" ? "inactive" : "active");
-    const published = row.published === 1 || row.published === true || row.visibility === "published";
+    const rawStatus = String(row.status ?? "active").trim().toLowerCase();
+    const status = rawStatus === "paused" ? "paused" : rawStatus === "inactive" ? "inactive" : "active";
+    const published =
+      row.published === 1 ||
+      row.published === "1" ||
+      row.published === true ||
+      String(row.published ?? "").trim().toLowerCase() === "true" ||
+      String(row.visibility ?? "").trim().toLowerCase() === "published";
     const deviceTarget = normalizeAdDeviceTarget(row.device_target || row.deviceTarget);
     const startDate = row.start_date || row.startDate || null;
     const expiryDate = row.expiry_date || row.expiryDate || null;
