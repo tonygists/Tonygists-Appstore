@@ -46,6 +46,7 @@ import {
 import {
   isD1QuotaError,
   recordD1QuotaError,
+  isD1QuotaCooldownActive,
   createD1QuotaExceededResponse,
   buildPublicCacheKey,
   readFromMultiLayerCache,
@@ -53,6 +54,17 @@ import {
   invalidateMultiLayerCache,
   isLikelyBotUserAgent,
   shouldThrottleKey,
+  getCachedAuthUserRow,
+  setCachedAuthUserRow,
+  invalidateAuthUserCache,
+  getCachedMfaRow,
+  setCachedMfaRow,
+  invalidateMfaUserCache,
+  getCachedKvValue,
+  setCachedKvValue,
+  invalidateKvValueCache,
+  getCachedAppOwnership,
+  setCachedAppOwnership,
 } from "./src/lib/d1Optimization";
 import bcryptjs from "bcryptjs";
 import {
@@ -311,13 +323,25 @@ export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
   return {
     getMasterKeyFromEnv: () => String(env.MFA_ENCRYPTION_KEY || env.TOTP_ENCRYPTION_SECRET || "").trim(),
     getKvValue: async (col, id) => {
-      const row: any = await env.DB.prepare("SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1")
-        .bind(col, id)
-        .first()
-        .catch(() => null);
-      return row?.data ? String(row.data) : null;
+      const cached = getCachedKvValue(col, id);
+      if (cached.hit) return cached.value;
+      if (isD1QuotaCooldownActive()) return null;
+      try {
+        const row: any = await env.DB.prepare("SELECT data FROM kv_documents WHERE collection = ? AND id = ? LIMIT 1")
+          .bind(col, id)
+          .first();
+        const val = row?.data ? String(row.data) : null;
+        if (val !== null || col === "_internal") {
+          setCachedKvValue(col, id, val, col === "_internal" ? 300_000 : 60_000);
+        }
+        return val;
+      } catch (err) {
+        if (isD1QuotaError(err)) recordD1QuotaError(err);
+        return null;
+      }
     },
     setKvValue: async (col, id, data) => {
+      invalidateKvValueCache(col, id);
       const now = new Date().toISOString();
       await env.DB.prepare(
         `INSERT INTO kv_documents (collection, id, data, updated_at)
@@ -326,8 +350,10 @@ export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
       )
         .bind(col, id, data, now)
         .run();
+      setCachedKvValue(col, id, data, col === "_internal" ? 300_000 : 60_000);
     },
     setKvValueIfAbsent: async (col, id, data) => {
+      invalidateKvValueCache(col, id);
       const now = new Date().toISOString();
       await env.DB.prepare(
         `INSERT INTO kv_documents (collection, id, data, updated_at)
@@ -338,16 +364,25 @@ export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
         .run();
     },
     getTwoFactorByUser: async (uid, email) => {
+      const cached = getCachedMfaRow(uid, email);
+      if (cached.hit) return (cached.row as UserTwoFactorRow) || null;
+      if (isD1QuotaCooldownActive()) return null;
       const normEmail = String(email || "").trim().toLowerCase();
-      const row: any = await env.DB.prepare(
-        "SELECT * FROM user_two_factor WHERE user_id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
-      )
-        .bind(uid, normEmail)
-        .first()
-        .catch(() => null);
-      return (row as UserTwoFactorRow) || null;
+      try {
+        const row: any = await env.DB.prepare(
+          "SELECT * FROM user_two_factor WHERE user_id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+        )
+          .bind(uid, normEmail)
+          .first();
+        setCachedMfaRow(uid, normEmail, row || null, 60_000);
+        return (row as UserTwoFactorRow) || null;
+      } catch (err) {
+        if (isD1QuotaError(err)) recordD1QuotaError(err);
+        return null;
+      }
     },
     upsertTwoFactorRow: async (row) => {
+      invalidateMfaUserCache(row.user_id, row.email);
       await env.DB.prepare(
         `INSERT INTO user_two_factor (
           user_id, email, enabled, method, firebase_mfa_uid,
@@ -395,6 +430,7 @@ export function createWorkerMfaAdapter(env: WorkerEnv): MfaStorageAdapter {
           row.updated_at || new Date().toISOString()
         )
         .run();
+      setCachedMfaRow(row.user_id, row.email, row, 60_000);
     },
     getChallengeById: async (id) => {
       const row: any = await env.DB.prepare("SELECT * FROM mfa_challenges WHERE id = ? LIMIT 1")
@@ -1274,17 +1310,45 @@ export async function verifyWorkerUser(
     } catch (err: any) {
       return { ok: false, status: 401, message: err?.message || "Invalid or expired authentication token." };
     }
-    userRow = await env.DB.prepare(
-      "SELECT * FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
-    )
-      .bind(uid, email)
-      .first()
-      .catch(() => null);
+    const cachedUser = getCachedAuthUserRow(uid, email);
+    if (cachedUser.hit) {
+      userRow = cachedUser.row;
+    } else if (!isD1QuotaCooldownActive()) {
+      try {
+        userRow = await env.DB.prepare(
+          "SELECT id, email, role, display_name, photo_url, permissions, admin_privileges, account_status, email_verified, is_premium, bio, website, developer_name, wishlist, downloads, purchases, created_at, updated_at FROM users WHERE id = ? OR (email != '' AND LOWER(email) = LOWER(?)) LIMIT 1"
+        )
+          .bind(uid, email)
+          .first();
+        setCachedAuthUserRow(uid, email, userRow || null, 60_000);
+      } catch (dbErr) {
+        if (isD1QuotaError(dbErr)) {
+          recordD1QuotaError(dbErr);
+          return { ok: false, status: 503, code: "D1_QUOTA_EXHAUSTED", message: "Cloudflare D1 daily quota has been reached. Please wait for quota reset." };
+        }
+        userRow = null;
+      }
+    }
   } else if (token.startsWith("user_")) {
-    userRow = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
-      .bind(token)
-      .first()
-      .catch(() => null);
+    const cachedUser = getCachedAuthUserRow(token, null);
+    if (cachedUser.hit) {
+      userRow = cachedUser.row;
+    } else if (!isD1QuotaCooldownActive()) {
+      try {
+        userRow = await env.DB.prepare(
+          "SELECT id, email, role, display_name, photo_url, permissions, admin_privileges, account_status, email_verified, is_premium, bio, website, developer_name, wishlist, downloads, purchases, created_at, updated_at FROM users WHERE id = ? LIMIT 1"
+        )
+          .bind(token)
+          .first();
+        setCachedAuthUserRow(token, userRow?.email, userRow || null, 60_000);
+      } catch (dbErr) {
+        if (isD1QuotaError(dbErr)) {
+          recordD1QuotaError(dbErr);
+          return { ok: false, status: 503, code: "D1_QUOTA_EXHAUSTED", message: "Cloudflare D1 daily quota has been reached. Please wait for quota reset." };
+        }
+        userRow = null;
+      }
+    }
     if (!userRow) {
       return { ok: false, status: 401, message: "Invalid or expired user session." };
     }
@@ -1381,16 +1445,33 @@ export async function checkWorkerAppOwnership(
 ): Promise<boolean> {
   const cleanAppId = String(appId || "").trim().toLowerCase();
   if (!cleanAppId) return allowCreateIfMissing;
-  const row: any = await env.DB.prepare(
-    "SELECT id, creator_id, owner_id, uploaded_by, developer_email, contact_email FROM apps WHERE id = ? OR LOWER(id) = ? OR slug = ? LIMIT 1"
-  )
-    .bind(appId, cleanAppId, appId)
-    .first()
-    .catch(() => null);
-  if (!row) {
-    return allowCreateIfMissing;
+
+  const cached = getCachedAppOwnership(uid, email, cleanAppId);
+  if (cached) {
+    return cached.exists ? cached.owned : allowCreateIfMissing;
   }
-  return isAppOwnedByUser(row, uid, email);
+  if (isD1QuotaCooldownActive()) {
+    return false;
+  }
+
+  try {
+    const row: any = await env.DB.prepare(
+      "SELECT id, creator_id, owner_id, uploaded_by, developer_email, contact_email FROM apps WHERE id = ? OR LOWER(id) = ? OR LOWER(slug) = ? LIMIT 1"
+    )
+      .bind(appId, cleanAppId, cleanAppId)
+      .first();
+    if (!row) {
+      // Cache non-existent app briefly (15s) so multi-asset/multipart uploads before POST /api/apps don't hammer D1
+      setCachedAppOwnership(uid, email, cleanAppId, { exists: false, owned: false }, 15_000);
+      return allowCreateIfMissing;
+    }
+    const owned = isAppOwnedByUser(row, uid, email);
+    setCachedAppOwnership(uid, email, cleanAppId, { exists: true, owned }, 45_000);
+    return owned;
+  } catch (err) {
+    if (isD1QuotaError(err)) recordD1QuotaError(err);
+    return false;
+  }
 }
 
 export async function requireWorkerPermission(
@@ -2536,15 +2617,18 @@ export async function handleExtendedWorkerRoutes(
       return Response.json({ success: true, exists: false, existingAsset: null }, { headers });
     }
     const found: any = await env.DB.prepare(
-      "SELECT * FROM app_assets WHERE sha256_hash = ? LIMIT 1"
+      `SELECT a.id, a.app_id, a.asset_type, a.r2_key, a.r2_url, a.filename, a.file_size, p.name AS app_name
+       FROM app_assets a
+       LEFT JOIN apps p ON p.id = a.app_id
+       WHERE a.sha256_hash = ?
+       LIMIT 1`
     ).bind(hash).first().catch(() => null);
     if (found) {
-      const appRow: any = await env.DB.prepare("SELECT name FROM apps WHERE id = ? LIMIT 1").bind(found.app_id).first().catch(() => null);
       return Response.json({
         success: true,
         exists: true,
         message: "This picture already exists in the store asset repository.",
-        existingAsset: { ...found, appName: appRow?.name || found.app_id }
+        existingAsset: { ...found, appName: found.app_name || found.app_id }
       }, { headers });
     }
     return Response.json({ success: true, exists: false, message: "Image is unique.", existingAsset: null }, { headers });
@@ -3641,6 +3725,7 @@ export async function handleExtendedWorkerRoutes(
     const nowIso = new Date().toISOString();
     await env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
       .bind(newHash, nowIso, userRow.id).run();
+    invalidateAuthUserCache(userRow.id, cleanEmail);
     await env.DB.prepare("UPDATE auth_tokens SET used = 1 WHERE id = ?")
       .bind(tokenRow.id).run().catch(() => {});
 
@@ -3827,6 +3912,9 @@ export async function handleExtendedWorkerRoutes(
       .bind(currentTargetProfile.uid)
       .first()
       .catch(() => null);
+
+    invalidateAuthUserCache(currentTargetProfile.uid, targetEmail);
+    invalidateAuthUserCache(currentTargetProfile.uid, nextEmail);
 
     const updatedProfile = formatUserProfileRow(
       refreshedRow || {

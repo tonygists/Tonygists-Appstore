@@ -88,6 +88,9 @@ import {
   listPendingPublishesInR2,
   getPendingPublishFromR2,
   deletePendingPublishFromR2,
+  invalidateAuthUserCache,
+  invalidateMfaUserCache,
+  invalidateAppOwnershipCache,
 } from "./src/lib/d1Optimization";
 
 export interface Env {
@@ -819,8 +822,10 @@ async function dispatchFcmBroadcast(
 }
 
 const seoAppLookupCache = new Map<string, { expiresAt: number; app: any | null }>();
+let seoAppsListCache: { expiresAt: number; apps: any[] } | null = null;
 
 function clearSeoAppLookupCache(identifiers?: Array<string | undefined | null>) {
+  seoAppsListCache = null;
   if (!identifiers || identifiers.length === 0) {
     seoAppLookupCache.clear();
     return;
@@ -909,7 +914,13 @@ export async function findWorkerAppByIdOrSlug(env: Env, rawIdentifier: string): 
 }
 
 export async function listWorkerPublicAppsForSeo(env: Env): Promise<any[]> {
-  if (!env.DB || isD1QuotaCooldownActive()) return [];
+  const now = Date.now();
+  if (seoAppsListCache && seoAppsListCache.expiresAt > now) {
+    return seoAppsListCache.apps;
+  }
+  if (!env.DB || isD1QuotaCooldownActive()) {
+    return seoAppsListCache ? seoAppsListCache.apps : [];
+  }
   try {
     const { results } = await env.DB.prepare(`
       SELECT id, name, slug, short_description, description, category, updated_at
@@ -921,10 +932,12 @@ export async function listWorkerPublicAppsForSeo(env: Env): Promise<any[]> {
       ORDER BY updated_at DESC
       LIMIT 80
     `).all();
-    return (results || []).map(formatAppRow).filter(Boolean);
+    const formatted = (results || []).map(formatAppRow).filter(Boolean);
+    seoAppsListCache = { expiresAt: now + 180_000, apps: formatted };
+    return formatted;
   } catch (err) {
     if (isD1QuotaError(err)) recordD1QuotaError(err);
-    return [];
+    return seoAppsListCache ? seoAppsListCache.apps : [];
   }
 }
 
@@ -2586,7 +2599,8 @@ export default {
           secondaryWarnings.push(`R2 metadata/catalog sync warning: ${secErr?.message || String(secErr)}`);
         }
 
-        // Invalidate list caches and immediately warm single-app cache (0 D1 reads on next view!)
+        // Invalidate list/ownership caches and immediately warm single-app cache (0 D1 reads on next view!)
+        invalidateAppOwnershipCache(cleanId);
         invalidateWorkerSeoCache(request.url, [cleanId, updatedApp.slug, slugifyAppName(updatedApp.name)], ctx);
         const isPublicApp =
           !["deleted", "unpublished", "suspended", "draft"].includes(String(updatedApp.status || "").toLowerCase()) &&
@@ -2727,6 +2741,7 @@ export default {
             uid: permAuth.uid,
             email: permAuth.email,
           });
+          invalidateAppOwnershipCache(appId);
           invalidateWorkerSeoCache(request.url, [appId], ctx);
           return Response.json(result, { status: result.status, headers });
         } else {
@@ -2740,6 +2755,7 @@ export default {
             "UPDATE apps SET status = 'deleted', published = 0, updated_at = ? WHERE id = ? OR LOWER(id) = ?"
           ).bind(now, appId, appId).run();
 
+          invalidateAppOwnershipCache(appId);
           invalidateWorkerSeoCache(request.url, [appId], ctx);
           return Response.json({
             success: true,
@@ -3526,7 +3542,11 @@ export default {
         };
 
         const commitAssetToD1 = async () => {
-          let existingRow: any = await env.DB.prepare("SELECT * FROM apps WHERE LOWER(id) = LOWER(?) LIMIT 1").bind(appId).first();
+          let existingRow: any = await env.DB.prepare(
+            `SELECT id, name, slug, package_name, version, version_code, release_items, apk_sha256,
+                    min_android, target_android, screenshots, status, published, visibility
+             FROM apps WHERE id = ? OR LOWER(id) = ? LIMIT 1`
+          ).bind(appId, appId).first();
           const targetId = existingRow?.id || appId;
 
           if (fileType === "apk") {
@@ -3617,14 +3637,17 @@ export default {
               ).run();
             }
           } else if (fileType === "icon") {
-            const stubStmt = env.DB.prepare(`
-              INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO NOTHING
-            `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid);
+            const stmts: any[] = [];
+            if (!existingRow) {
+              stmts.push(env.DB.prepare(`
+                INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+              `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid));
+            }
 
             const assetId = `${targetId}-icon`;
-            const assetStmt = env.DB.prepare(`
+            stmts.push(env.DB.prepare(`
               INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
               VALUES (?, ?, 'icon', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
@@ -3633,26 +3656,29 @@ export default {
                 sha256_hash = excluded.sha256_hash,
                 file_size = excluded.file_size,
                 updated_at = excluded.updated_at
-            `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "icon.png", actualMime, size, serverIso, serverIso);
+            `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "icon.png", actualMime, size, serverIso, serverIso));
 
-            const updateAppStmt = env.DB.prepare(`
+            stmts.push(env.DB.prepare(`
               UPDATE apps SET
                 icon = ?,
                 icon_url = ?,
                 updated_at = ?
               WHERE id = ?
-            `).bind(publicUrl, publicUrl, serverIso, targetId);
+            `).bind(publicUrl, publicUrl, serverIso, targetId));
 
-            await runStatements([stubStmt, assetStmt, updateAppStmt]);
+            await runStatements(stmts);
           } else if (fileType === "banner" || fileType === "feature") {
-            const stubStmt = env.DB.prepare(`
-              INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO NOTHING
-            `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid);
+            const stmts: any[] = [];
+            if (!existingRow) {
+              stmts.push(env.DB.prepare(`
+                INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+              `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid));
+            }
 
             const assetId = `${targetId}-${fileType}`;
-            const assetStmt = env.DB.prepare(`
+            stmts.push(env.DB.prepare(`
               INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
               VALUES (?, ?, ?, 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
@@ -3661,22 +3687,17 @@ export default {
                 sha256_hash = excluded.sha256_hash,
                 file_size = excluded.file_size,
                 updated_at = excluded.updated_at
-            `).bind(assetId, targetId, fileType, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "banner.png", actualMime, size, serverIso, serverIso);
+            `).bind(assetId, targetId, fileType, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "banner.png", actualMime, size, serverIso, serverIso));
 
-            const updateAppStmt = fileType === "banner"
-              ? env.DB.prepare(`UPDATE apps SET promo_banner = ?, feature_graphic = ?, updated_at = ? WHERE id = ?`).bind(publicUrl, publicUrl, serverIso, targetId)
-              : env.DB.prepare(`UPDATE apps SET feature_graphic = ?, updated_at = ? WHERE id = ?`).bind(publicUrl, serverIso, targetId);
+            stmts.push(
+              fileType === "banner"
+                ? env.DB.prepare(`UPDATE apps SET promo_banner = ?, feature_graphic = ?, updated_at = ? WHERE id = ?`).bind(publicUrl, publicUrl, serverIso, targetId)
+                : env.DB.prepare(`UPDATE apps SET feature_graphic = ?, updated_at = ? WHERE id = ?`).bind(publicUrl, serverIso, targetId)
+            );
 
-            await runStatements([stubStmt, assetStmt, updateAppStmt]);
+            await runStatements(stmts);
           } else if (fileType === "screenshot") {
-            await env.DB.prepare(`
-              INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO NOTHING
-            `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid).run();
-
-            const appRow: any = await env.DB.prepare("SELECT screenshots FROM apps WHERE id = ?").bind(targetId).first();
-            const currentScreenshots = parseJsonField<string[]>(appRow?.screenshots, []);
+            const currentScreenshots = parseJsonField<string[]>(existingRow?.screenshots, []);
             const updatedScreenshots = [...currentScreenshots];
             const sIdx = slotIndex !== undefined ? Number(slotIndex) : -1;
 
@@ -3688,10 +3709,18 @@ export default {
 
             const slotSuffix = sIdx >= 0 ? `-${sIdx + 1}` : `-${updatedScreenshots.length}`;
             const assetId = `${targetId}-screenshot${slotSuffix}`;
-            const updateScStmt = env.DB.prepare(`
+            const stmts: any[] = [];
+            if (!existingRow) {
+              stmts.push(env.DB.prepare(`
+                INSERT INTO apps (id, name, slug, created_at, updated_at, status, published, visibility, creator_id, uploaded_by, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+              `).bind(targetId, targetId, targetId, serverIso, serverIso, initialStatus, initialPublished, initialVisibility, actorUid, actorEmail, actorUid));
+            }
+            stmts.push(env.DB.prepare(`
               UPDATE apps SET screenshots = ?, updated_at = ? WHERE id = ?
-            `).bind(JSON.stringify(updatedScreenshots), serverIso, targetId);
-            const assetStmt = env.DB.prepare(`
+            `).bind(JSON.stringify(updatedScreenshots), serverIso, targetId));
+            stmts.push(env.DB.prepare(`
               INSERT INTO app_assets (id, app_id, asset_type, r2_bucket, r2_key, r2_url, sha256_hash, filename, mime_type, file_size, created_at, updated_at)
               VALUES (?, ?, 'screenshot', 'tonygists-apps', ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
@@ -3700,9 +3729,9 @@ export default {
                 sha256_hash = excluded.sha256_hash,
                 file_size = excluded.file_size,
                 updated_at = excluded.updated_at
-            `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "screenshot.png", actualMime, size, serverIso, serverIso);
+            `).bind(assetId, targetId, cleanKey, publicUrl, sha256 || "", cleanKey.split("/").pop() || "screenshot.png", actualMime, size, serverIso, serverIso));
 
-            await runStatements([updateScStmt, assetStmt]);
+            await runStatements(stmts);
           }
 
           return { existingRow, targetId };
@@ -3715,6 +3744,10 @@ export default {
           existingRow = res.existingRow;
           targetId = res.targetId;
         } catch (dbErr: any) {
+          if (isD1QuotaError(dbErr)) {
+            recordD1QuotaError(dbErr);
+            return createD1QuotaExceededResponse(headers, dbErr);
+          }
           const msg = dbErr?.message || String(dbErr);
           if (/no such table|no such column/i.test(msg)) {
             await ensureWorkerDatabaseReady(env, true);
@@ -3730,7 +3763,7 @@ export default {
           }
         }
 
-        const row: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ?").bind(targetId).first();
+        const row: any = await env.DB.prepare("SELECT * FROM apps WHERE id = ? LIMIT 1").bind(targetId).first();
         if (!row) {
           return Response.json({
             success: false,
@@ -3738,6 +3771,7 @@ export default {
           }, { status: 500, headers });
         }
         const updatedApp = formatAppRow(row);
+        invalidateAppOwnershipCache(targetId);
 
         const secondaryWarnings: string[] = [];
         try {
@@ -3745,7 +3779,8 @@ export default {
           await bucket.put(metaKey, JSON.stringify(updatedApp, null, 2), {
             httpMetadata: { contentType: "application/json" }
           });
-          await updateWorkerR2Catalog(env);
+          // Incremental patch avoids a full `SELECT * FROM apps` table scan per asset upload
+          await updateWorkerR2Catalog(env, updatedApp);
         } catch (secErr: any) {
           secondaryWarnings.push(`R2 metadata/catalog sync warning: ${secErr?.message || String(secErr)}`);
         }
@@ -4550,6 +4585,8 @@ export default {
         ).run();
 
         const savedRow: any = await env.DB.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").bind(targetId).first().catch(() => null);
+        invalidateAuthUserCache(targetId, email);
+        invalidateAuthUserCache(uid, email);
         const formatted = formatUserProfileRow(savedRow || { id: targetId, email, role: authoritativeRole, display_name: displayName, photo_url: photoURL });
         await syncUserToR2Worker(env, formatted).catch(() => {});
         await rebuildR2UsersIndexWorker(env).catch(() => {});
@@ -4578,6 +4615,8 @@ export default {
           ).bind(uid, String(targetRow.email || ""), new Date().toISOString(), permAuth.uid).run().catch(() => {});
         }
         await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(uid).run();
+        invalidateAuthUserCache(uid, targetRow?.email);
+        invalidateMfaUserCache(uid, targetRow?.email);
         await deleteUserFromR2Worker(env, uid).catch(() => {});
         await rebuildR2UsersIndexWorker(env).catch(() => {});
         return Response.json({ success: true, message: `User ${uid} deleted.` }, { headers });
@@ -4708,6 +4747,7 @@ export default {
         const profile = formatUserProfileRow(userRow);
         if (profile.role !== userRow.role) {
           await env.DB.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").bind(profile.role, new Date().toISOString(), userRow.id).run().catch(() => {});
+          invalidateAuthUserCache(userRow.id, profile.email);
         }
 
         const mfaAdapter = createWorkerMfaAdapter(env);

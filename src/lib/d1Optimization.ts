@@ -747,3 +747,206 @@ export async function deletePendingPublishFromR2(
   await bucket.delete(`${PENDING_PUBLISH_R2_PREFIX}${cleanId}.json`).catch(() => {});
 }
 
+// ---------------------------------------------------------------------------
+// AUTH, MFA, KV & OWNERSHIP ISOLATE CACHES (with strict mutation invalidation)
+// ---------------------------------------------------------------------------
+
+interface TimedValueEntry<T> {
+  expiresAt: number;
+  value: T;
+}
+
+const MAX_AUTH_CACHE_ENTRIES = 300;
+const authUserCache = new Map<string, TimedValueEntry<any | null>>();
+const mfaUserCache = new Map<string, TimedValueEntry<any | null>>();
+const kvValueCache = new Map<string, TimedValueEntry<string | null>>();
+const appOwnershipCache = new Map<string, TimedValueEntry<{ exists: boolean; owned: boolean }>>();
+
+function pruneTimedMap<T>(map: Map<string, TimedValueEntry<T>>, limit = MAX_AUTH_CACHE_ENTRIES): void {
+  if (map.size < limit) return;
+  const now = Date.now();
+  for (const [k, v] of map) {
+    if (v.expiresAt <= now) map.delete(k);
+  }
+  while (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (!oldest) break;
+    map.delete(oldest);
+  }
+}
+
+function buildIdentityKeys(uid?: string | null, email?: string | null): string[] {
+  const keys: string[] = [];
+  const u = String(uid || "").trim();
+  const e = String(email || "").trim().toLowerCase();
+  if (u) keys.push(`uid:${u}`);
+  if (e) keys.push(`email:${e}`);
+  return keys;
+}
+
+export function getCachedAuthUserRow(uid?: string | null, email?: string | null): { hit: boolean; row: any | null } {
+  const now = Date.now();
+  for (const key of buildIdentityKeys(uid, email)) {
+    const entry = authUserCache.get(key);
+    if (entry && entry.expiresAt > now) {
+      return { hit: true, row: entry.value };
+    }
+    if (entry && entry.expiresAt <= now) {
+      authUserCache.delete(key);
+    }
+  }
+  return { hit: false, row: null };
+}
+
+export function setCachedAuthUserRow(
+  uid?: string | null,
+  email?: string | null,
+  row: any | null = null,
+  ttlMs = 60_000
+): void {
+  const keys = buildIdentityKeys(uid, email);
+  if (row?.id) keys.push(`uid:${String(row.id).trim()}`);
+  if (row?.email) keys.push(`email:${String(row.email).trim().toLowerCase()}`);
+  const uniqueKeys = Array.from(new Set(keys));
+  if (uniqueKeys.length === 0) return;
+  pruneTimedMap(authUserCache);
+  const expiresAt = Date.now() + ttlMs;
+  for (const k of uniqueKeys) {
+    authUserCache.set(k, { expiresAt, value: row });
+  }
+}
+
+export function invalidateAuthUserCache(uid?: string | null, email?: string | null): void {
+  const keys = buildIdentityKeys(uid, email);
+  if (keys.length === 0) {
+    authUserCache.clear();
+    return;
+  }
+  for (const k of keys) {
+    authUserCache.delete(k);
+  }
+}
+
+export function getCachedMfaRow(uid?: string | null, email?: string | null): { hit: boolean; row: any | null } {
+  const now = Date.now();
+  for (const key of buildIdentityKeys(uid, email)) {
+    const entry = mfaUserCache.get(key);
+    if (entry && entry.expiresAt > now) {
+      return { hit: true, row: entry.value };
+    }
+    if (entry && entry.expiresAt <= now) {
+      mfaUserCache.delete(key);
+    }
+  }
+  return { hit: false, row: null };
+}
+
+export function setCachedMfaRow(
+  uid?: string | null,
+  email?: string | null,
+  row: any | null = null,
+  ttlMs = 60_000
+): void {
+  const keys = buildIdentityKeys(uid, email);
+  if (row?.user_id) keys.push(`uid:${String(row.user_id).trim()}`);
+  if (row?.email) keys.push(`email:${String(row.email).trim().toLowerCase()}`);
+  const uniqueKeys = Array.from(new Set(keys));
+  if (uniqueKeys.length === 0) return;
+  pruneTimedMap(mfaUserCache);
+  const expiresAt = Date.now() + ttlMs;
+  for (const k of uniqueKeys) {
+    mfaUserCache.set(k, { expiresAt, value: row });
+  }
+}
+
+export function invalidateMfaUserCache(uid?: string | null, email?: string | null): void {
+  const keys = buildIdentityKeys(uid, email);
+  if (keys.length === 0) {
+    mfaUserCache.clear();
+    return;
+  }
+  for (const k of keys) {
+    mfaUserCache.delete(k);
+  }
+}
+
+export function getCachedKvValue(collection: string, id: string): { hit: boolean; value: string | null } {
+  const key = `${collection}:${id}`;
+  const entry = kvValueCache.get(key);
+  if (entry && entry.expiresAt > Date.now()) {
+    return { hit: true, value: entry.value };
+  }
+  if (entry) kvValueCache.delete(key);
+  return { hit: false, value: null };
+}
+
+export function setCachedKvValue(collection: string, id: string, value: string | null, ttlMs = 300_000): void {
+  pruneTimedMap(kvValueCache);
+  kvValueCache.set(`${collection}:${id}`, {
+    expiresAt: Date.now() + ttlMs,
+    value,
+  });
+}
+
+export function invalidateKvValueCache(collection: string, id?: string): void {
+  if (id) {
+    kvValueCache.delete(`${collection}:${id}`);
+    return;
+  }
+  for (const k of Array.from(kvValueCache.keys())) {
+    if (k.startsWith(`${collection}:`)) kvValueCache.delete(k);
+  }
+}
+
+export function getCachedAppOwnership(
+  uid: string,
+  email: string,
+  appId: string
+): { exists: boolean; owned: boolean } | null {
+  const cleanApp = String(appId || "").trim().toLowerCase();
+  if (!cleanApp) return null;
+  const key = `${String(uid || "").trim()}|${String(email || "").trim().toLowerCase()}|${cleanApp}`;
+  const entry = appOwnershipCache.get(key);
+  if (entry && entry.expiresAt > Date.now()) {
+    return entry.value;
+  }
+  if (entry) appOwnershipCache.delete(key);
+  return null;
+}
+
+export function setCachedAppOwnership(
+  uid: string,
+  email: string,
+  appId: string,
+  result: { exists: boolean; owned: boolean },
+  ttlMs = 45_000
+): void {
+  const cleanApp = String(appId || "").trim().toLowerCase();
+  if (!cleanApp) return;
+  pruneTimedMap(appOwnershipCache);
+  const key = `${String(uid || "").trim()}|${String(email || "").trim().toLowerCase()}|${cleanApp}`;
+  appOwnershipCache.set(key, {
+    expiresAt: Date.now() + ttlMs,
+    value: result,
+  });
+}
+
+export function invalidateAppOwnershipCache(appId?: string | null): void {
+  const cleanApp = String(appId || "").trim().toLowerCase();
+  if (!cleanApp) {
+    appOwnershipCache.clear();
+    return;
+  }
+  const suffix = `|${cleanApp}`;
+  for (const k of Array.from(appOwnershipCache.keys())) {
+    if (k.endsWith(suffix)) appOwnershipCache.delete(k);
+  }
+}
+
+export function clearAllWorkerAuthCaches(): void {
+  authUserCache.clear();
+  mfaUserCache.clear();
+  kvValueCache.clear();
+  appOwnershipCache.clear();
+}
+

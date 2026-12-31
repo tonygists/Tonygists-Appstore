@@ -11,7 +11,7 @@ import {
   DATE_UNAVAILABLE_LABEL,
 } from "./src/lib/dateFormat";
 import { handleExtendedWorkerRoutes } from "./workerExtraRoutes";
-import worker from "./worker";
+import worker, { listWorkerPublicAppsForSeo } from "./worker";
 import {
   ALL_PERMISSIONS,
   PRIMARY_OWNER_EMAIL,
@@ -45,6 +45,7 @@ import {
   resetD1QuotaCooldown,
   resetD1UsageTracker,
   clearIdempotentPublishKey,
+  clearAllWorkerAuthCaches,
   recordD1QuotaError,
   diffAppColumnsForUpdate,
   validateAppPublishPayload,
@@ -2120,6 +2121,7 @@ async function runTests() {
 
   // Clear lockout timer on test record cleanly & restart enrollment
   realSqlite.prepare("UPDATE user_two_factor SET failed_attempts = 0, locked_until = NULL WHERE user_id = ?").run(mfaUserId);
+  clearAllWorkerAuthCaches();
   const startRes2 = await worker.fetch(
     new Request("https://appstore.tonygists.name.ng/api/2fa/enroll/start", {
       method: "POST",
@@ -4290,10 +4292,12 @@ async function runTests() {
     resetD1QuotaCooldown();
     resetD1UsageTracker();
     clearIdempotentPublishKey();
+    clearAllWorkerAuthCaches();
 
     let queryCount = 0;
     let batchCallCount = 0;
     let lastUpdateSql = "";
+    const sqlLog: string[] = [];
     const wrappedT31Db: any = {
       prepare(sql: string) {
         const makeStmt = (bound: any[] = []) => ({
@@ -4302,15 +4306,18 @@ async function runTests() {
           },
           async first() {
             queryCount++;
+            sqlLog.push(sql);
             const row = realSqlite.prepare(sql).get(...bound);
             return row ?? null;
           },
           async all() {
             queryCount++;
+            sqlLog.push(sql);
             return { results: realSqlite.prepare(sql).all(...bound), success: true };
           },
           async run() {
             queryCount++;
+            sqlLog.push(sql);
             if (/^\s*UPDATE\s+apps\s+SET/i.test(sql)) {
               lastUpdateSql = sql;
             }
@@ -4334,17 +4341,51 @@ async function runTests() {
       },
     };
 
-    const t31R2 = new Map<string, string>();
+    const t31R2 = new Map<string, { data: Uint8Array; text: string; contentType: string }>();
     const t31Env: any = {
       DB: wrappedT31Db,
+      ASSETS: {
+        async fetch() {
+          return new Response("<!DOCTYPE html><html><head><title>Tonygists App Store</title></head><body><div id='root'></div></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        },
+      },
       APPS_BUCKET: {
-        async put(key: string, val: any) {
-          t31R2.set(key, typeof val === "string" ? val : new TextDecoder().decode(val));
+        async put(key: string, val: any, opts?: { httpMetadata?: { contentType?: string } }) {
+          const data =
+            typeof val === "string"
+              ? new TextEncoder().encode(val)
+              : val instanceof ArrayBuffer
+                ? new Uint8Array(val)
+                : new Uint8Array(val);
+          const text = typeof val === "string" ? val : new TextDecoder().decode(data);
+          t31R2.set(key, {
+            data,
+            text,
+            contentType: opts?.httpMetadata?.contentType || "application/octet-stream",
+          });
+        },
+        async head(key: string) {
+          const entry = t31R2.get(key);
+          if (!entry) return null;
+          return {
+            key,
+            size: entry.data.byteLength,
+            httpMetadata: { contentType: entry.contentType },
+          };
         },
         async get(key: string) {
-          const text = t31R2.get(key);
-          if (text === undefined) return null;
-          return { text: async () => text, json: async () => JSON.parse(text), size: text.length };
+          const entry = t31R2.get(key);
+          if (!entry) return null;
+          return {
+            text: async () => entry.text,
+            json: async () => JSON.parse(entry.text),
+            arrayBuffer: async () => entry.data.buffer.slice(entry.data.byteOffset, entry.data.byteOffset + entry.data.byteLength),
+            size: entry.data.byteLength,
+            httpMetadata: { contentType: entry.contentType },
+          };
         },
         async list(opts?: { prefix?: string }) {
           const p = opts?.prefix || "";
@@ -4580,15 +4621,171 @@ async function runTests() {
     assert.equal(resumeJson.app?.id, "t31-quota-app");
     assert.equal(t31R2.has(`appstore/pending-publishes/${quotaJson.pendingPublishId}.json`), false, "Resumed draft must be removed from R2 queue");
 
+    // 9. Multi-asset R2 upload (icon + APK) + POST /api/apps avoids full-table scans and caches auth/ownership lookups
+    clearAllWorkerAuthCaches();
+    sqlLog.length = 0;
+
+    // Upload Icon: request-upload -> upload -> verify-and-save
+    const iconReqRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/request-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({ appId: "t31-multi-asset", fileType: "icon", fileName: "icon.png", fileSize: 128 }),
+      }),
+      t31Env
+    );
+    assert.equal(iconReqRes.status, 200);
+    const iconReqJson: any = await iconReqRes.json();
+
+    const iconUpRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng${iconReqJson.url}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/png", Authorization: "Bearer user_t31_super" },
+        body: new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]),
+      }),
+      t31Env
+    );
+    assert.equal(iconUpRes.status, 200);
+
+    const iconVerifyRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/verify-and-save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({ appId: "t31-multi-asset", key: iconReqJson.key, fileType: "icon", fileName: "icon.png" }),
+      }),
+      t31Env
+    );
+    assert.equal(iconVerifyRes.status, 200);
+
+    // Upload APK: request-upload -> upload -> verify-and-save
+    const apkReqRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/request-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({ appId: "t31-multi-asset", fileType: "apk", fileName: "multi-v1.0.0.apk", versionCode: 1, fileSize: 256 }),
+      }),
+      t31Env
+    );
+    assert.equal(apkReqRes.status, 200);
+    const apkReqJson: any = await apkReqRes.json();
+
+    const apkUpRes = await worker.fetch(
+      new Request(`https://appstore.tonygists.name.ng${apkReqJson.url}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/vnd.android.package-archive", Authorization: "Bearer user_t31_super" },
+        body: new Uint8Array([80, 75, 3, 4, 10, 20, 30, 40]),
+      }),
+      t31Env
+    );
+    assert.equal(apkUpRes.status, 200);
+
+    const apkVerifyRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/verify-and-save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({
+          appId: "t31-multi-asset",
+          key: apkReqJson.key,
+          fileType: "apk",
+          fileName: "multi-v1.0.0.apk",
+          versionName: "1.0.0",
+          versionCode: 1,
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(apkVerifyRes.status, 200);
+
+    // Finalize app details via POST /api/apps
+    const multiPubRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/apps", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer user_t31_super",
+          "Idempotency-Key": "t31-multi-pub",
+        },
+        body: JSON.stringify({
+          id: "t31-multi-asset",
+          name: "T31 Multi Asset",
+          packageName: "com.tonygists.t31multi",
+          version: "1.0.0",
+          versionCode: 1,
+          shortDescription: "Multi asset test",
+          description: "Full multi asset publish description",
+          category: "Utilities",
+        }),
+      }),
+      t31Env
+    );
+    assert.equal(multiPubRes.status, 200);
+
+    const fullAppsScans = sqlLog.filter((s) => /SELECT\s+\*\s+FROM\s+apps\b/i.test(s) && !/\bWHERE\b/i.test(s));
+    assert.equal(fullAppsScans.length, 0, `Expected 0 full-table apps scans during multi-asset publish, saw: ${fullAppsScans.join(" | ")}`);
+
+    const userAuthReads = sqlLog.filter((s) => /SELECT\b[\s\S]*\bFROM\s+users\b/i.test(s));
+    assert.equal(userAuthReads.length, 1, `Expected cached user auth row across 7 upload/publish requests (got ${userAuthReads.length} reads)`);
+
+    // 10. Immediate cache invalidation on role change (/api/auth/update-role)
+    realSqlite.prepare(
+      `INSERT OR REPLACE INTO users (id, email, password_hash, role, display_name, permissions, admin_privileges, account_status, email_verified, is_premium, created_at, updated_at)
+       VALUES ('user_t31_dev', 't31dev@example.com', 'hashed', 'developer', 'T31 Dev', '{}', '{}', 'active', 1, 0, ?, ?)`
+    ).run(isoSample, isoSample);
+
+    const devAllowedRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/request-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_dev" },
+        body: JSON.stringify({ appId: "t31-dev-app", fileType: "icon", fileName: "icon.png" }),
+      }),
+      t31Env
+    );
+    assert.equal(devAllowedRes.status, 200, "Developer should initially be authorized for request-upload");
+
+    const demoteRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/auth/update-role", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_super" },
+        body: JSON.stringify({ targetUid: "user_t31_dev", role: "user" }),
+      }),
+      t31Env
+    );
+    assert.equal(demoteRes.status, 200);
+
+    const devRevokedRes = await worker.fetch(
+      new Request("https://appstore.tonygists.name.ng/api/admin/r2/request-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer user_t31_dev" },
+        body: JSON.stringify({ appId: "t31-dev-app", fileType: "icon", fileName: "icon.png" }),
+      }),
+      t31Env
+    );
+    assert.equal(devRevokedRes.status, 403, "Role demotion must immediately invalidate auth cache and return 403");
+
+    // 11. SSR listWorkerPublicAppsForSeo caches app catalog across consecutive SSR page hits
+    sqlLog.length = 0;
+    const ssrList1 = await listWorkerPublicAppsForSeo(t31Env);
+    assert(Array.isArray(ssrList1));
+    const ssrQueriesAfterFirst = sqlLog.filter((s) => /\bFROM\s+apps\b/i.test(s)).length;
+    assert(ssrQueriesAfterFirst >= 1, "First SSR catalog lookup should query D1");
+
+    sqlLog.length = 0;
+    const ssrList2 = await listWorkerPublicAppsForSeo(t31Env);
+    assert.equal(ssrList2.length, ssrList1.length);
+    const ssrQueriesAfterSecond = sqlLog.filter((s) => /\bFROM\s+apps\b/i.test(s)).length;
+    assert.equal(ssrQueriesAfterSecond, 0, "Repeated SSR catalog lookup within TTL must serve from isolate cache with 0 D1 queries");
+
     // Cleanup Test 31 rows & reset singleton states
+    realSqlite.prepare("DELETE FROM app_assets WHERE app_id LIKE 't31-%'").run();
     realSqlite.prepare("DELETE FROM publishing_audit_logs WHERE app_id LIKE 't31-%'").run();
     realSqlite.prepare("DELETE FROM apps WHERE id LIKE 't31-%'").run();
-    realSqlite.prepare("DELETE FROM users WHERE id = 'user_t31_super'").run();
+    realSqlite.prepare("DELETE FROM users WHERE id IN ('user_t31_super', 'user_t31_dev')").run();
     resetD1QuotaCooldown();
     resetD1UsageTracker();
     clearIdempotentPublishKey();
+    clearAllWorkerAuthCaches();
   }
-  console.log("  ✓ Pre-validation, minimal batch writes, idempotency, no-op skip, partial diff updates & R2 quota recovery verified.");
+  console.log("  ✓ Pre-validation, minimal batch writes, idempotency, no-op skip, partial diff updates, auth/SSR caching & R2 quota recovery verified.");
 
   realSqlite.close();
 

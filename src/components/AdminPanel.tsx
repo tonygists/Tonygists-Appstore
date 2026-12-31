@@ -184,7 +184,7 @@ const ADMIN_TAB_TO_ROUTE: { [key: string]: string } = {
 
 interface AdminPanelProps {
   userEmail: string;
-  onAppModified: () => void | Promise<void>;
+  onAppModified: (patch?: { updatedApp?: AppDetails; deletedAppId?: string; forceReload?: boolean }) => void | Promise<void>;
   onNotificationsUpdated?: () => void | Promise<void>;
   activeTab: "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings";
   onTabChange: (tab: "dashboard" | "analytics" | "download-monitoring" | "apps-manager" | "add-app" | "users" | "notifications" | "reviews" | "about-settings" | "play-store" | "fraud-reports" | "countdowns" | "popups" | "html-code" | "apk-versions" | "r2-settings") => void;
@@ -1646,6 +1646,48 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     return () => clearInterval(interval);
   }, [userEmail, effectiveRole, isAdmin, currentUserProfile?.updatedAt]);
 
+  async function loadAdminReviewsForModeration() {
+    try {
+      const headers = await getClientAuthHeaders();
+      const res = await fetch("/api/admin/reviews?status=published&limit=100", {
+        headers,
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      const rows = Array.isArray(data?.reviews) ? data.reviews : [];
+      const rMap: Record<string, Review[]> = {};
+      for (const rev of rows) {
+        const aid = String(rev?.appId || rev?.app_id || "").trim();
+        if (!aid) continue;
+        if (!rMap[aid]) rMap[aid] = [];
+        rMap[aid].push(rev);
+      }
+      setReviewsMap(rMap);
+      try {
+        localStorage.setItem("admin_reviews_cache", JSON.stringify(rMap));
+      } catch {}
+    } catch (e) {
+      console.warn("loadAdminReviewsForModeration error:", e);
+    }
+  }
+
+  function upsertLocalAppState(savedApp: AppDetails) {
+    const savedIdLower = String(savedApp.id || "").toLowerCase();
+    setApps((prev) => {
+      const idx = prev.findIndex((a) => String(a.id || "").toLowerCase() === savedIdLower);
+      const nextList =
+        idx >= 0
+          ? prev.map((a, i) => (i === idx ? { ...a, ...savedApp } : a))
+          : [savedApp, ...prev];
+      try {
+        localStorage.setItem("admin_apps_cache", JSON.stringify(nextList));
+        localStorage.setItem("admin_dashboard_cache_time", Date.now().toString());
+      } catch {}
+      return nextList;
+    });
+  }
+
   async function loadData(silent: boolean = false) {
     let isFresh = false;
     try {
@@ -1724,21 +1766,9 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         localStorage.setItem("html_blocks_cache", JSON.stringify(allHtmlBlocks));
       }
 
-      // Avoid N+1 D1 read storm on silent background refreshes; only load full review map on explicit loads
-      if (canFetchReviews && !silent) {
-        const rMap: Record<string, Review[]> = {};
-        await Promise.all(
-          allApps.map(async (appItem) => {
-            try {
-              const revs = await getReviews(appItem.id);
-              rMap[appItem.id] = revs;
-            } catch {
-              rMap[appItem.id] = [];
-            }
-          })
-        );
-        setReviewsMap(rMap);
-        localStorage.setItem("admin_reviews_cache", JSON.stringify(rMap));
+      // Single-query lazy review fetch ONLY while viewing Reviews tab (eliminates N+1 D1 read storm)
+      if (canFetchReviews && !silent && activeTab === "reviews") {
+        await loadAdminReviewsForModeration();
       }
 
       // Cache elements
@@ -2369,6 +2399,8 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       fetchR2Status();
     } else if (activeTab === "notifications") {
       loadNotificationsConsole();
+    } else if (activeTab === "reviews" && tabVisibility["reviews"]) {
+      loadAdminReviewsForModeration();
     }
   }, [activeTab]);
 
@@ -2614,10 +2646,11 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
         ...app,
         isFeatured: !app.isFeatured
       };
-      await addOrUpdateApp(updatedApp);
-      setSuccessMsg(`Updated featured status for "${app.name}": ${!app.isFeatured ? "Featured" : "Not Featured"}`);
-      await onAppModified();
-      await loadData();
+      const saveRes: any = await addOrUpdateApp(updatedApp);
+      const authoritativeApp: AppDetails = saveRes?.app ? { ...updatedApp, ...saveRes.app } : updatedApp;
+      upsertLocalAppState(authoritativeApp);
+      setSuccessMsg(`Updated featured status for "${app.name}": ${authoritativeApp.isFeatured ? "Featured" : "Not Featured"}`);
+      await onAppModified({ updatedApp: authoritativeApp });
     } catch (err: any) {
       setErrorMsg(err?.message || "Failed to update featured status.");
     }
@@ -2641,11 +2674,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setActionStatus("deleting");
     try {
       await deleteApp(id, true);
-      setApps(prev => prev.filter(a => a.id !== id));
+      setApps((prev) => {
+        const nextList = prev.filter((a) => a.id !== id);
+        try {
+          localStorage.setItem("admin_apps_cache", JSON.stringify(nextList));
+          localStorage.setItem("admin_dashboard_cache_time", Date.now().toString());
+        } catch {}
+        return nextList;
+      });
       setActionStatus("deleted");
       setSuccessMsg(`App "${id}" permanently deleted from Cloudflare R2 and store database.`);
-      await onAppModified();
-      loadData();
+      await onAppModified({ deletedAppId: id });
     } catch (err: any) {
       setActionStatus(null);
       setErrorMsg(err?.message || "Failed to permanently delete app.");
@@ -2930,9 +2969,18 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
     setErrorMsg(null);
     try {
       await updateAppStatusTransaction(id, status);
+      if (targetApp) {
+        const updatedTarget: AppDetails = {
+          ...targetApp,
+          status,
+          published: status === "published",
+        };
+        upsertLocalAppState(updatedTarget);
+        await onAppModified({ updatedApp: updatedTarget });
+      } else {
+        await onAppModified();
+      }
       setSuccessMsg(`Successfully updated application status to: ${status}`);
-      await onAppModified();
-      await loadData();
     } catch (err: any) {
       setErrorMsg(err?.message || `Failed to update status to ${status}.`);
     } finally {
@@ -3848,7 +3896,14 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       } catch (saveErr: any) {
         console.error("Database save failed:", saveErr);
         setActionStatus("save_failed");
-        setErrorMsg(`Failed to save application record to database: ${saveErr?.message || String(saveErr)}.`);
+        if (saveErr?.code === "D1_QUOTA_EXHAUSTED" || saveErr?.quotaExhausted) {
+          setErrorMsg(
+            saveErr.message ||
+              "Cloudflare D1 daily limit has been reached. Your app was NOT published yet; your draft was safely saved so you can resume once quota resets."
+          );
+        } else {
+          setErrorMsg(`Failed to save application record to database: ${saveErr?.message || String(saveErr)}.`);
+        }
         setIsPublishing(false);
         return;
       }
@@ -3923,25 +3978,17 @@ export default function AdminPanel({ userEmail, onAppModified, onNotificationsUp
       setScreenshotFiles([]);
       setPromoBannerFile(null);
       setPromoBannerFileName(null);
+      const authoritativeSavedApp: AppDetails = saveRes?.app
+        ? { ...newApp, ...saveRes.app }
+        : newApp;
+      if (Array.isArray(authoritativeSavedApp.screenshots) && authoritativeSavedApp.screenshots.length > 0) {
+        setScreenshotsList(authoritativeSavedApp.screenshots);
+      }
+      upsertLocalAppState(authoritativeSavedApp);
       try {
-        await onAppModified();
+        await onAppModified({ updatedApp: authoritativeSavedApp });
       } catch (e) {
         console.warn("onAppModified error:", e);
-      }
-      try {
-        await loadData();
-      } catch (e) {
-        console.warn("loadData error:", e);
-      }
-
-      try {
-        const reloadedApps = await getApps(true, true);
-        const verifiedApp = reloadedApps.find(a => a.id === cleanAppId);
-        if (verifiedApp && verifiedApp.screenshots && verifiedApp.screenshots.length > 0) {
-          setScreenshotsList(verifiedApp.screenshots);
-        }
-      } catch (e) {
-        console.warn("Reload apps error:", e);
       }
 
       setActiveTab("apps-manager");

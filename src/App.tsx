@@ -1229,7 +1229,67 @@ function AppContent() {
     }
   }, [userProfile, authLoading]);
 
-  async function syncStoreData() {
+  async function syncStoreData(patch?: { updatedApp?: AppDetails; deletedAppId?: string; forceReload?: boolean }) {
+    if (patch?.updatedApp && !patch.forceReload) {
+      const saved = patch.updatedApp;
+      const savedIdLower = String(saved.id || "").toLowerCase();
+      setApps((prev) => {
+        const idx = prev.findIndex((a) => String(a.id || "").toLowerCase() === savedIdLower);
+        const nextList =
+          idx >= 0
+            ? prev.map((a, i) => (i === idx ? { ...a, ...saved } : a))
+            : [saved, ...prev];
+        try {
+          const isUserAdmin = Boolean(hasConsoleAccess(userProfile) || localStorage.getItem("admin_logged_in") === "true");
+          localStorage.setItem(isUserAdmin ? "admin_apps_cache" : "public_apps_cache", JSON.stringify(nextList));
+          if (isUserAdmin) {
+            const pubCached = localStorage.getItem("public_apps_cache");
+            if (pubCached) {
+              const parsedPub = JSON.parse(pubCached);
+              if (Array.isArray(parsedPub)) {
+                const isPub = saved.published !== false && (saved.status || "published") === "published";
+                const pubIdx = parsedPub.findIndex((a: any) => String(a?.id || "").toLowerCase() === savedIdLower);
+                const nextPub = isPub
+                  ? pubIdx >= 0
+                    ? parsedPub.map((a: any, i: number) => (i === pubIdx ? { ...a, ...saved } : a))
+                    : [saved, ...parsedPub]
+                  : parsedPub.filter((a: any) => String(a?.id || "").toLowerCase() !== savedIdLower);
+                localStorage.setItem("public_apps_cache", JSON.stringify(nextPub));
+              }
+            }
+          }
+        } catch {}
+        return nextList;
+      });
+      setStoreLoading(false);
+      setLoadingTimedOut(false);
+      setLoadingError(null);
+      return;
+    }
+
+    if (patch?.deletedAppId && !patch.forceReload) {
+      const delIdLower = String(patch.deletedAppId).toLowerCase();
+      setApps((prev) => {
+        const nextList = prev.filter((a) => String(a.id || "").toLowerCase() !== delIdLower);
+        try {
+          for (const key of ["admin_apps_cache", "public_apps_cache"]) {
+            const cached = localStorage.getItem(key);
+            if (cached) {
+              const parsed = JSON.parse(cached);
+              if (Array.isArray(parsed)) {
+                localStorage.setItem(
+                  key,
+                  JSON.stringify(parsed.filter((a: any) => String(a?.id || "").toLowerCase() !== delIdLower))
+                );
+              }
+            }
+          }
+        } catch {}
+        return nextList;
+      });
+      return;
+    }
+
     const hasCachedData = apps.length > 0;
     if (!hasCachedData) {
       setStoreLoading(true);
