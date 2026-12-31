@@ -1226,10 +1226,16 @@ export default function AppDetailsView({
             <h3 className="text-md font-extrabold text-slate-950 dark:text-white">{t("More Apps from", "More Apps from")} {app.developer}</h3>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4" id="developer-apps-grid">
               {devApps.map((a) => (
-                <div
+                <a
                   key={a.id}
-                  onClick={() => onSelectApp(a.id)}
-                  className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800/60 hover:border-indigo-200 dark:hover:border-indigo-900 shadow-sm hover:shadow-md cursor-pointer transition-all hover:-translate-y-1 flex flex-col gap-3"
+                  href={`/app/${encodeURIComponent(String(a.slug || a.id))}`}
+                  onClick={(e) => {
+                    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      onSelectApp(a.id);
+                    }
+                  }}
+                  className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800/60 hover:border-indigo-200 dark:hover:border-indigo-900 shadow-sm hover:shadow-md cursor-pointer transition-all hover:-translate-y-1 flex flex-col gap-3 no-underline"
                   id={`shelf-dev-app-${a.id}`}
                 >
                   <AppIcon app={a} className="h-14 w-14 rounded-xl object-cover border border-slate-100 dark:border-slate-800" />
@@ -1237,7 +1243,7 @@ export default function AppDetailsView({
                     <h5 className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{a.name}</h5>
                     <span className="text-[10px] text-slate-400 font-bold block mt-0.5">{t(a.category, a.category)}</span>
                   </div>
-                </div>
+                </a>
               ))}
             </div>
           </div>
@@ -1249,10 +1255,16 @@ export default function AppDetailsView({
             <h3 className="text-md font-extrabold text-slate-950 dark:text-white">{t("Similar Apps You Might Enjoy", "Similar Apps You Might Enjoy")}</h3>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4" id="similar-apps-grid">
               {similarApps.slice(0, 4).map((a) => (
-                <div
+                <a
                   key={a.id}
-                  onClick={() => onSelectApp(a.id)}
-                  className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800/60 hover:border-indigo-200 dark:hover:border-indigo-900 shadow-sm hover:shadow-md cursor-pointer transition-all hover:-translate-y-1 flex flex-col gap-3"
+                  href={`/app/${encodeURIComponent(String(a.slug || a.id))}`}
+                  onClick={(e) => {
+                    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      onSelectApp(a.id);
+                    }
+                  }}
+                  className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-100 dark:border-slate-800/60 hover:border-indigo-200 dark:hover:border-indigo-900 shadow-sm hover:shadow-md cursor-pointer transition-all hover:-translate-y-1 flex flex-col gap-3 no-underline"
                   id={`shelf-similar-app-${a.id}`}
                 >
                   <AppIcon app={a} className="h-14 w-14 rounded-xl object-cover border border-slate-100 dark:border-slate-800" />
@@ -1260,7 +1272,7 @@ export default function AppDetailsView({
                     <h5 className="text-xs font-black text-slate-900 dark:text-white line-clamp-1">{a.name}</h5>
                     <span className="text-[10px] text-slate-400 font-bold block mt-0.5">{t(a.category, a.category)}</span>
                   </div>
-                </div>
+                </a>
               ))}
             </div>
           </div>

@@ -223,6 +223,14 @@ export default function LandingPage({
     document.getElementById("catalog-listing-section")?.scrollIntoView({ behavior: "smooth" });
   };
 
+  const getAppHref = (app: AppDetails) => `/app/${encodeURIComponent(String(app.slug || app.id))}`;
+  const handleAppLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, appId: string) => {
+    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      onSelectApp(appId);
+    }
+  };
+
   const topDashboardAds = renderHtmlBlocks?.("top_of_dashboard");
   const belowWelcomeAds = renderHtmlBlocks?.("below_welcome");
   const betweenListingsAds = renderHtmlBlocks?.("between_listings");
@@ -294,7 +302,12 @@ export default function LandingPage({
             {/* Right: Featured Application Spotlight Card (crisp, non-bleeding card) */}
             {featuredApp && (
               <div className="lg:col-span-5" id="hero-image-frame">
-                <div className="bg-slate-950/60 backdrop-blur-md rounded-2xl border border-white/15 p-5 space-y-4 shadow-2xl">
+                <a
+                  href={getAppHref(featuredApp)}
+                  onClick={(e) => handleAppLinkClick(e, featuredApp.id)}
+                  className="block bg-slate-950/60 backdrop-blur-md rounded-2xl border border-white/15 hover:border-white/35 p-5 space-y-4 shadow-2xl transition-colors cursor-pointer no-underline"
+                  id="hero-featured-app-card"
+                >
                   <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-widest text-amber-300">
                     <span>{t("Featured Android App", "Featured Android App")}</span>
                     <span className="text-violet-200 font-mono">v{featuredApp.version || "1.0.0"}</span>
@@ -334,16 +347,14 @@ export default function LandingPage({
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onSelectApp(featuredApp.id)}
+                  <span
                     className="w-full py-2.5 px-4 bg-white text-violet-950 hover:bg-violet-50 font-black rounded-xl text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                     id="hero-view-details-btn"
                   >
                     {t("Browse Specifications", "View App Details")}
                     <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                  </span>
+                </a>
               </div>
             )}
           </div>
@@ -447,13 +458,18 @@ export default function LandingPage({
                     const displayCategory = normalizeStoreCategory(app.category);
                     const hasRealRatings = Number(app.reviewsCount || 0) > 0;
                     return (
-                      <div
+                      <article
                         key={app.id}
-                        onClick={() => onSelectApp(app.id)}
-                        className="group bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs hover:shadow-md cursor-pointer transition-all hover:-translate-y-0.5 hover:border-violet-300 dark:hover:border-violet-700 flex flex-col justify-between min-h-[240px] text-left"
+                        className="group relative bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs hover:shadow-md cursor-pointer transition-all hover:-translate-y-0.5 hover:border-violet-300 dark:hover:border-violet-700 flex flex-col justify-between min-h-[240px] text-left"
                         id={`app-card-${app.id}`}
                       >
-                        <div className="space-y-3">
+                        <a
+                          href={getAppHref(app)}
+                          onClick={(e) => handleAppLinkClick(e, app.id)}
+                          aria-label={app.name}
+                          className="block space-y-3 cursor-pointer no-underline focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-600 rounded-xl after:content-[''] after:absolute after:inset-0 after:rounded-2xl"
+                          id={`app-card-link-${app.id}`}
+                        >
                           <div className="flex items-start justify-between gap-2">
                             <AppIcon app={app} size="md" className="rounded-2xl shrink-0" />
                             <div className="flex items-center gap-1.5 flex-wrap justify-end">
@@ -482,10 +498,10 @@ export default function LandingPage({
                               {app.shortDescription || app.description}
                             </p>
                           </div>
-                        </div>
+                        </a>
 
                         <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800 pt-3 gap-2">
-                          <div className="flex items-center gap-2 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          <div className="flex items-center gap-2 text-[11px] font-bold text-slate-500 dark:text-slate-400 pointer-events-none">
                             {hasRealRatings ? (
                               <span className="flex items-center gap-0.5">
                                 <Star className="h-3.5 w-3.5 text-amber-400 fill-amber-400" /> {app.averageRating}
@@ -508,14 +524,14 @@ export default function LandingPage({
                                 setTimeout(() => setDownloadingAppId(null), 1500);
                               }
                             }}
-                            className="px-3.5 py-1.5 bg-violet-700 hover:bg-violet-800 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
+                            className="relative z-10 px-3.5 py-1.5 bg-violet-700 hover:bg-violet-800 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
                             id={`card-install-apk-${app.id}`}
                           >
                             <Download className={`h-3.5 w-3.5 ${downloadingAppId === app.id ? "animate-bounce" : ""}`} />
                             <span>{downloadingAppId === app.id ? t("Downloading...", "Downloading...") : t("Download APK", "Download APK")}</span>
                           </button>
                         </div>
-                      </div>
+                      </article>
                     );
                   })}
                 </div>
@@ -600,10 +616,12 @@ export default function LandingPage({
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {tonygistsExclusives.map((app) => (
-                      <div
+                      <a
                         key={`exc-${app.id}`}
-                        onClick={() => onSelectApp(app.id)}
-                        className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-violet-200/70 dark:border-violet-900/50 hover:border-violet-500 transition-all flex items-center gap-3.5 cursor-pointer shadow-xs"
+                        href={getAppHref(app)}
+                        onClick={(e) => handleAppLinkClick(e, app.id)}
+                        className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-violet-200/70 dark:border-violet-900/50 hover:border-violet-500 transition-all flex items-center gap-3.5 cursor-pointer shadow-xs no-underline"
+                        id={`exclusive-app-card-${app.id}`}
                       >
                         <AppIcon app={app} size="sm" className="rounded-xl shrink-0" />
                         <div className="min-w-0 flex-1">
@@ -612,7 +630,7 @@ export default function LandingPage({
                           <span className="text-[10px] font-bold text-violet-700 dark:text-violet-400">{normalizeStoreCategory(app.category)}</span>
                         </div>
                         <ArrowRight className="h-4 w-4 text-slate-400 shrink-0" />
-                      </div>
+                      </a>
                     ))}
                   </div>
                 </section>
@@ -627,10 +645,12 @@ export default function LandingPage({
                   </h2>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {recommendedApps.map((app) => (
-                      <div
+                      <a
                         key={`rec-${app.id}`}
-                        onClick={() => onSelectApp(app.id)}
-                        className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800 hover:border-violet-400 transition-all flex items-center gap-3.5 cursor-pointer shadow-xs"
+                        href={getAppHref(app)}
+                        onClick={(e) => handleAppLinkClick(e, app.id)}
+                        className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800 hover:border-violet-400 transition-all flex items-center gap-3.5 cursor-pointer shadow-xs no-underline"
+                        id={`recommended-app-card-${app.id}`}
                       >
                         <AppIcon app={app} size="sm" className="rounded-xl shrink-0" />
                         <div className="min-w-0 flex-1">
@@ -641,7 +661,7 @@ export default function LandingPage({
                           </span>
                         </div>
                         <ArrowRight className="h-4 w-4 text-slate-400 shrink-0" />
-                      </div>
+                      </a>
                     ))}
                   </div>
                 </section>
